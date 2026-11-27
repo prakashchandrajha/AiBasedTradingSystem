@@ -1,5 +1,6 @@
 # Developer & AI agent tooling (kept outside trading project)
-[Tt]ools/
+tools/
+Tools/
 .codegraph/
 graphify-out/
 .understand-anything/

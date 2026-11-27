@@ -4,13 +4,21 @@ import sys
 import time
 from pathlib import Path
 
-# Ensure workspace root is in sys.path
-WORKSPACE = Path(__file__).resolve().parent.parent.parent
-if str(WORKSPACE) not in sys.path:
-    sys.path.insert(0, str(WORKSPACE))
+# Dynamic Trading-System root discovery
+curr = Path(__file__).resolve()
+while curr != curr.parent:
+    if (curr / "common").exists() and (curr / "SmartTrading").exists():
+        if str(curr) not in sys.path:
+            sys.path.insert(0, str(curr))
+        break
+    curr = curr.parent
 
-from desk_usaability.agent_interface import AgentDeskInterface
-from connector.desk_bridge import DeskBridge, ExecutionPlan, TradePermission
+AI_ROOT = curr / "AiBasedTradingSystem"
+if str(AI_ROOT) not in sys.path:
+    sys.path.insert(0, str(AI_ROOT))
+
+from desk_integration.agent_interface import AgentDeskInterface
+from desk_integration.connector import DeskBridge, ExecutionPlan, TradePermission
 
 
 def test_bridge_lifecycle() -> None:

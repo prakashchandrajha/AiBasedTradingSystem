@@ -8,10 +8,14 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# Ensure Trading-System root is in sys.path
-_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+# Traverse up to find Trading-System root (where 'common' exists)
+curr = Path(__file__).resolve()
+while curr != curr.parent:
+    if (curr / "common").exists() and (curr / "SmartTrading").exists():
+        if str(curr) not in sys.path:
+            sys.path.insert(0, str(curr))
+        break
+    curr = curr.parent
 
 from common.connector.agent_interface import AgentDeskInterface, main
 

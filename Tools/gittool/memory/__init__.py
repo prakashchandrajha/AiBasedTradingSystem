@@ -1,0 +1,1 @@
+"""gittool.memory package initialization."""

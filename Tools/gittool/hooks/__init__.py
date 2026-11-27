@@ -1,0 +1,1 @@
+"""gittool.hooks package initialization."""

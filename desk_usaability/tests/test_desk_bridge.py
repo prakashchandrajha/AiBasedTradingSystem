@@ -10,7 +10,7 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
 from desk_usaability.agent_interface import AgentDeskInterface
-from desk_usaability.connector.desk_bridge import DeskBridge, ExecutionPlan, TradePermission
+from connector.desk_bridge import DeskBridge, ExecutionPlan, TradePermission
 
 
 def test_bridge_lifecycle() -> None:

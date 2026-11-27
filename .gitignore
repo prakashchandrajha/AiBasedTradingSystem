@@ -1,0 +1,33 @@
+# Developer & AI agent tooling (kept outside trading project)
+[Tt]ools/
+.codegraph/
+graphify-out/
+.understand-anything/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+build/
+dist/
+
+# Runtime state, databases, logs, secrets
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example

@@ -1,1 +1,0 @@
-"""gittool.bootstrap package initialization."""

@@ -1,1 +1,0 @@
-"""gittool.daemon package initialization."""

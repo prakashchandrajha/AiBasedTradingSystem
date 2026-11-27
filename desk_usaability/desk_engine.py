@@ -111,11 +111,13 @@ class DeskEngine:
         min_rr: float = 1.5,
     ) -> dict[str, Any]:
         """Calculates tick-aligned profit target and stop loss respecting the fee floor."""
+        canonical_tick = TradingCalcy.get_tick_size(entry_price)
         return TradingCalcy.calculate_executable_target(
             entry_price=entry_price,
             direction=direction,
             atr=atr,
             qty=qty,
+            tick_size=canonical_tick,
             min_rr=min_rr,
         )
 

@@ -17,8 +17,7 @@ AI_ROOT = curr / "AiBasedTradingSystem"
 if str(AI_ROOT) not in sys.path:
     sys.path.insert(0, str(AI_ROOT))
 
-from desk_integration.agent_interface import AgentDeskInterface
-from desk_integration.connector import DeskBridge, ExecutionPlan, TradePermission
+from modules.desk import DeskBridge, ExecutionPlan, TradePermission, AgentDeskInterface
 
 
 def test_bridge_lifecycle() -> None:

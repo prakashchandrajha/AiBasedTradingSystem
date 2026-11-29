@@ -24,6 +24,7 @@ dist/
 # Runtime state, databases, logs, secrets
 data/
 logs/
+execution/runtime/
 *.db
 *.db-wal
 *.db-shm

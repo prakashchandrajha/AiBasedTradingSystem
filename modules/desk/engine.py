@@ -150,23 +150,131 @@ class DeskTelemetryEngine:
                 return candidate
         return None
 
+    def _classify_vix(self, vix: float) -> Tuple[str, bool]:
+        if vix < self.min_vix:
+            return "COMPRESSED_LOW_VOL", False
+        if vix <= 22.0:
+            return "NORMAL_EXPANSION", True
+        if vix <= self.max_vix:
+            return "ELEVATED_VOL", True
+        return "EXTREME_TAIL_RISK", False
+
+    def calculate_friction_2026(
+        self,
+        entry_price: float,
+        exit_price: float,
+        qty: int,
+    ) -> FrictionEstimate:
+        """April 2026 NSE F&O statutory fee breakdown (STT 0.15% sell, NSE 0.03553%, Rs 20/leg brokerage)."""
+        buy_val = float(entry_price) * qty
+        sell_val = float(exit_price) * qty
+        gross_turnover = buy_val + sell_val
+        brokerage = 40.0
+        stt = sell_val * 0.0015
+        exchange_charges = gross_turnover * 0.0003553
+        sebi_charges = gross_turnover * 0.000001
+        stamp_duty = buy_val * 0.00003
+        gst = (brokerage + exchange_charges + sebi_charges) * 0.18
+        total_friction = round(brokerage + stt + exchange_charges + sebi_charges + stamp_duty + gst, 2)
+        fps = round(total_friction / max(1, qty), 4)
+        return FrictionEstimate(
+            entry_price=entry_price,
+            exit_price=exit_price,
+            qty=qty,
+            gross_turnover=round(gross_turnover, 2),
+            brokerage=brokerage,
+            stt=round(stt, 2),
+            exchange_charges=round(exchange_charges, 2),
+            sebi_charges=round(sebi_charges, 2),
+            stamp_duty=round(stamp_duty, 2),
+            gst=round(gst, 2),
+            total_friction=total_friction,
+            friction_per_share=fps,
+            breakeven_exit_price=round(entry_price + fps, 2),
+            hurdle_3x_pts=round(fps * 3.0, 2),
+        )
+
     def get_open_desk_symbols(self) -> List[str]:
-        """Reads open positions directly from desk SQLite database without mutation."""
+        """Reads open positions directly from desk SQLite database (and optional bridge) without mutation."""
+        symbols: List[str] = []
         db_path = self.resolve_master_db()
-        if not db_path or not db_path.exists():
-            return []
+        if db_path and db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+                cursor = conn.cursor()
+                for table_name, col_name in (
+                    ("positions", "underlying"),
+                    ("paper_trades", "ticker"),
+                    ("live_trades", "ticker"),
+                ):
+                    try:
+                        cursor.execute(
+                            f"SELECT DISTINCT {col_name} FROM {table_name} WHERE status IN ('OPEN', 'ACTIVE', 'TRIGGERED')"
+                        )
+                        for r in cursor.fetchall():
+                            if r[0]:
+                                sym = str(r[0]).upper().strip()
+                                if sym not in symbols:
+                                    symbols.append(sym)
+                    except sqlite3.OperationalError:
+                        continue
+                conn.close()
+            except Exception as exc:
+                logger.debug("Non-critical collision query note: %s", exc)
+
+        if self.bridge is not None and hasattr(self.bridge, "get_open_positions"):
+            try:
+                for pos in self.bridge.get_open_positions() or []:
+                    sym = str(pos.get("underlying") or pos.get("ticker") or pos.get("symbol") or "").upper().strip()
+                    if sym and sym not in symbols:
+                        symbols.append(sym)
+            except Exception as exc:
+                logger.debug("Bridge open positions fallback note: %s", exc)
+        return symbols
+
+    def _pulse_from_bridge(self, now: float) -> Optional[DeskPulse]:
+        """Reads live/cached Desk telemetry via common.connector.DeskBridge when pulse file is absent."""
+        if self.bridge is None or not hasattr(self.bridge, "get_market_pulse"):
+            return None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT DISTINCT underlying FROM positions WHERE status IN ('OPEN', 'ACTIVE', 'TRIGGERED')"
-            )
-            rows = cursor.fetchall()
-            conn.close()
-            return [str(r[0]).upper().strip() for r in rows if r[0]]
+            raw_data = self.bridge.get_market_pulse() or {}
         except Exception as exc:
-            logger.debug("Non-critical collision query note: %s", exc)
-            return []
+            logger.debug("DeskBridge pulse fetch failed: %s", exc)
+            return None
+
+        if not raw_data or str(raw_data.get("status", "")).upper() in ("DISCONNECTED", "NO_FILE", "ERROR"):
+            return None
+
+        ts = float(raw_data.get("timestamp", raw_data.get("ts", 0.0)) or 0.0)
+        if ts <= 0:
+            return None
+        age = max(0.0, round(now - ts, 3))
+        vix = float(raw_data.get("india_vix", raw_data.get("vix", 14.5)) or 14.5)
+        nifty = float(raw_data.get("nifty_ltp", raw_data.get("spot", 0.0)) or 0.0)
+        bnf = float(raw_data.get("banknifty_ltp", raw_data.get("bnf_spot", 0.0)) or 0.0)
+        regime = str(raw_data.get("macro_regime", raw_data.get("regime", "NEUTRAL")) or "NEUTRAL").upper()
+        conf = float(raw_data.get("macro_confidence", raw_data.get("confidence", 0.0)) or 0.0)
+        vix_regime, is_vix_viable = self._classify_vix(vix)
+        return DeskPulse(
+            timestamp=ts,
+            iso_time=datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).isoformat(),
+            age_seconds=age,
+            is_fresh=age <= self.max_pulse_age_seconds,
+            nifty_ltp=nifty,
+            banknifty_ltp=bnf,
+            india_vix=vix,
+            macro_regime=regime,
+            macro_confidence=conf,
+            vix_regime=vix_regime,
+            is_vix_viable=is_vix_viable,
+            open_desk_symbols=self.get_open_desk_symbols(),
+            metadata={
+                "source": "desk_bridge",
+                "daily_regime": raw_data.get("daily_regime"),
+                "frontier": raw_data.get("frontier"),
+                "journal": raw_data.get("journal"),
+            },
+        )
 
     def read_pulse(self, now_timestamp: Optional[float] = None) -> DeskPulse:
         """
@@ -177,6 +285,10 @@ class DeskTelemetryEngine:
         pulse_file = self.resolve_pulse_file()
 
         if not pulse_file or not pulse_file.exists():
+            if self.pulse_path is None:
+                bridge_pulse = self._pulse_from_bridge(now)
+                if bridge_pulse is not None:
+                    return bridge_pulse
             # Missing pulse -> fail close
             return DeskPulse(
                 timestamp=0.0,
@@ -212,19 +324,7 @@ class DeskTelemetryEngine:
             regime = str(raw_data.get("macro_regime", raw_data.get("regime", "NEUTRAL"))).upper()
             conf = float(raw_data.get("macro_confidence", raw_data.get("confidence", 0.0)))
 
-            # VIX regime classification
-            if vix < self.min_vix:
-                vix_regime = "COMPRESSED_LOW_VOL"
-                is_vix_viable = False
-            elif vix <= 22.0:
-                vix_regime = "NORMAL_EXPANSION"
-                is_vix_viable = True
-            elif vix <= self.max_vix:
-                vix_regime = "ELEVATED_VOL"
-                is_vix_viable = True
-            else:
-                vix_regime = "EXTREME_TAIL_RISK"
-                is_vix_viable = False
+            vix_regime, is_vix_viable = self._classify_vix(vix)
 
             open_symbols = raw_data.get("open_desk_symbols")
             if open_symbols is None:

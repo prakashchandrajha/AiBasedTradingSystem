@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ai-trader": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/home/vvd/prakash/Trading-System/AiBasedTradingSystem/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONPATH": "/home/vvd/prakash/Trading-System:/home/vvd/prakash/Trading-System/AiBasedTradingSystem:/home/vvd/prakash/Trading-System/AiBasedTradingSystem/execution"
+      }
+    }
+  }
+}

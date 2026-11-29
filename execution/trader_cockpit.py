@@ -1,0 +1,1416 @@
+#!/usr/bin/env python3
+"""
+AI Trader Cockpit — Slim Execution, Pre-Move Scanning & Discretionary Control Plane.
+
+Design:
+- External IDE Agent (Antigravity / Codex / Claude) is Master & Sole Trader.
+- This module is the helping hand ("slave"): sub-second breadth -> top-N deep
+  synthesis (Desk + Varuma + Coiled EMA + Sensibull + Nuvama/GEX + NSE MCP + Screener),
+  deterministic safety validation, order routing, position management, and journaling.
+- ZERO autonomous auto-entry or autonomous profit-booking.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+    IST = ZoneInfo("Asia/Kolkata")
+except Exception:  # pragma: no cover
+    IST = timezone.utc
+
+EXECUTION_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = EXECUTION_DIR.parent
+REPO_ROOT = PROJECT_ROOT.parent
+RUNTIME_DIR = EXECUTION_DIR / "runtime"
+
+
+def _ensure_paths() -> None:
+    for p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+_ensure_paths()
+
+from common.connector.desk_bridge import DeskBridge as SmartTradingBridge  # noqa: E402
+from common.connector.desk_engine import DeskEngine  # noqa: E402
+
+from broker_execution import (  # noqa: E402
+    BaseExecutionBroker,
+    _spread_net_mark_from_quotes,
+    get_execution_broker,
+    round_nse_tick,
+)
+from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
+from live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
+from paper_ledger import AIPaperLedger  # noqa: E402
+import screener_bridge  # noqa: E402
+from technical_lens import TechnicalLensEngine  # noqa: E402
+from trading_policy import TradingPolicy, get_trading_policy  # noqa: E402
+
+from modules.coiled_ema.engine import CandleBar, CoiledEmaEngine  # noqa: E402
+from modules.desk.engine import DeskTelemetryEngine  # noqa: E402
+from modules.sensibull.engine import OptionStrikeData as SensibullStrikeData, SensibullEngine  # noqa: E402
+from modules.varuma.engine import NseOfficialMcpClient, VarumaEngine  # noqa: E402
+
+INDEX_UNDERLYINGS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"})
+
+BRIEFING_CACHE_PATH = RUNTIME_DIR / "cockpit_briefing.json"
+MORNING_PREP_PATH = RUNTIME_DIR / "morning_prep.json"
+NSE_MOVERS_CACHE_PATH = RUNTIME_DIR / "nse_movers_cache.json"
+ALERTS_LOG_PATH = RUNTIME_DIR / "alerts.jsonl"
+ALERTS_CURSOR_PATH = RUNTIME_DIR / "alerts_cursor.json"
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
+    tmp.replace(path)
+
+
+def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        if not path.exists():
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def append_alert(level: str, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Appends a timestamped alert event to `execution/runtime/alerts.jsonl`."""
+    ALERTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime.now(timezone.utc).astimezone(IST)
+    entry = {
+        "ts": time.time(),
+        "timestamp_ist": now_dt.isoformat(),
+        "level": str(level).upper(),
+        "code": str(code).upper(),
+        "message": message,
+        "details": details or {},
+    }
+    with open(ALERTS_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    return entry
+
+
+def check_alerts(mark_read: bool = False, limit: int = 25, alerts_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Reads recent Guardian/execution alerts, optionally advancing the unread cursor."""
+    path = alerts_path or ALERTS_LOG_PATH
+    cursor_path = path.with_name("alerts_cursor.json")
+    if not path.exists():
+        return {"unread_count": 0, "total_count": 0, "alerts": []}
+
+    with open(path, "r", encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+
+    cursor_data = _read_json_safe(cursor_path) or {}
+    last_read_line = int(cursor_data.get("last_read_line", 0) or 0)
+    if last_read_line > len(lines):
+        last_read_line = 0
+
+    parsed: List[Dict[str, Any]] = []
+    for idx, ln in enumerate(lines, start=1):
+        try:
+            item = json.loads(ln)
+            item["seq"] = idx
+            item["unread"] = idx > last_read_line
+            parsed.append(item)
+        except Exception:
+            continue
+
+    unread = [a for a in parsed if a.get("unread")]
+    if mark_read and parsed:
+        _atomic_write_json(cursor_path, {"last_read_line": len(lines), "updated_ist": datetime.now(IST).isoformat()})
+
+    return {
+        "unread_count": len(unread),
+        "total_count": len(parsed),
+        "alerts": parsed[-max(1, int(limit)):],
+    }
+
+
+def count_trading_days(
+    start_date: date,
+    end_date: date,
+    holidays: Optional[frozenset[date]] = None,
+) -> int:
+    """Counts NSE trading days between start_date (exclusive) and end_date (inclusive)."""
+    if start_date >= end_date:
+        return 0
+    h = holidays or frozenset()
+    cur = start_date + timedelta(days=1)
+    count = 0
+    while cur <= end_date:
+        if cur.weekday() < 5 and cur not in h:
+            count += 1
+        cur += timedelta(days=1)
+    return count
+
+
+def compute_trading_days_to_expiry(expiry_str: Optional[str], today: Optional[date] = None) -> Optional[int]:
+    if not expiry_str:
+        return None
+    try:
+        exp_d = datetime.strptime(str(expiry_str)[:10], "%Y-%m-%d").date()
+        ref = today or datetime.now(IST).date()
+        return count_trading_days(ref, exp_d)
+    except Exception:
+        return None
+
+
+def is_delivery_restricted_stock(symbol: str, expiry_str: Optional[str], today: Optional[date] = None) -> Tuple[bool, Optional[int]]:
+    """
+    Physical delivery ban rule for single-stock options:
+    - Cash-settled index underlyings: allowed until expiry.
+    - Stock options: blocked from new entry when trading_days_to_expiry <= 4 (E-4).
+    """
+    sym = str(symbol or "").upper().strip()
+    if sym in INDEX_UNDERLYINGS:
+        t_days = compute_trading_days_to_expiry(expiry_str, today)
+        return False, t_days
+    t_days = compute_trading_days_to_expiry(expiry_str, today)
+    if t_days is not None and t_days <= 4:
+        return True, t_days
+    return False, t_days
+
+
+def evaluate_session_clock(
+    policy: Optional[TradingPolicy] = None,
+    now_ist: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Computes live IST session phase, entry cutoff, and CAS-aware EOD square-off schedule."""
+    pol = policy or get_trading_policy()
+    now = now_ist or datetime.now(timezone.utc).astimezone(IST)
+    today = now.date()
+    is_exp = pol.is_expiry_day(today)
+    close_t = pol.get_market_close(today)
+    eod_t = pol.get_eod_square_off(today, is_expiry=is_exp)
+    cutoff_t = pol.entry_cutoff
+
+    hhmm = now.strftime("%H:%M")
+    eod_str = f"{eod_t[0]:02d}:{eod_t[1]:02d}"
+    close_str = f"{close_t[0]:02d}:{close_t[1]:02d}"
+    cutoff_str = f"{cutoff_t[0]:02d}:{cutoff_t[1]:02d}"
+
+    if now.weekday() >= 5:
+        phase = "WEEKEND_CLOSED"
+        entries_allowed = False
+    elif hhmm < "09:00":
+        phase = "PRE_MARKET"
+        entries_allowed = False
+    elif hhmm < "09:15":
+        phase = "OPEN_AUCTION"
+        entries_allowed = False
+    elif hhmm < "09:45":
+        phase = "OPEN_DISCOVERY"
+        entries_allowed = True
+    elif hhmm < "11:30":
+        phase = "MORNING_FLOW"
+        entries_allowed = True
+    elif hhmm < "13:30":
+        phase = "MIDDAY_CHOP"
+        entries_allowed = True
+    elif hhmm <= cutoff_str:
+        phase = "AFTERNOON_TREND"
+        entries_allowed = True
+    elif hhmm < eod_str:
+        phase = "NO_NEW_ENTRIES"
+        entries_allowed = False
+    elif hhmm <= close_str:
+        phase = "EOD_SQUARE_OFF"
+        entries_allowed = False
+    else:
+        phase = "POST_MARKET_CLOSED"
+        entries_allowed = False
+
+    return {
+        "now_ist": now.isoformat(),
+        "date_ist": today.isoformat(),
+        "hhmm_ist": hhmm,
+        "phase": phase,
+        "entries_allowed": entries_allowed,
+        "entry_start_hhmm": "09:15",
+        "entry_cutoff_hhmm": cutoff_str,
+        "eod_square_off_hhmm": eod_str,
+        "market_close_hhmm": close_str,
+        "is_expiry_day": is_exp,
+        "expiry_regime": "EXPIRY_DAY" if is_exp else "NORMAL_DAY",
+        "cas_regime_active": today >= date(2026, 12, 7),
+    }
+
+
+def _snapshot_to_bars(snap: LiveMarketSnapshot, hist_bars: Optional[List[Dict[str, Any]]] = None) -> List[CandleBar]:
+    if hist_bars and len(hist_bars) >= 42:
+        bars: List[CandleBar] = []
+        for idx, b in enumerate(hist_bars):
+            c = float(b.get("close") or 0.0)
+            if c <= 0:
+                continue
+            bars.append(
+                CandleBar(
+                    timestamp=str(b.get("date") or b.get("timestamp") or idx),
+                    open=float(b.get("open") or c),
+                    high=float(b.get("high") or c),
+                    low=float(b.get("low") or c),
+                    close=c,
+                    volume=int(b.get("volume") or 0),
+                )
+            )
+        if len(bars) >= 42:
+            return bars
+
+    closes = list(snap.price_history or [])
+    highs = list(snap.high_history or [])
+    lows = list(snap.low_history or [])
+    vols = list(snap.volume_history or [])
+    bars = []
+    for i, c in enumerate(closes):
+        prev_c = closes[i - 1] if i > 0 else c
+        hi = highs[i] if i < len(highs) and highs[i] > 0 else round(max(prev_c, c) * 1.0005, 2)
+        lo = lows[i] if i < len(lows) and lows[i] > 0 else round(min(prev_c, c) * 0.9995, 2)
+        vol = int(vols[i]) if i < len(vols) else 0
+        bars.append(CandleBar(timestamp=str(i), open=prev_c, high=hi, low=lo, close=c, volume=vol))
+    return bars
+
+
+def _to_sensibull_chain(chain: List[Any]) -> List[SensibullStrikeData]:
+    return [
+        SensibullStrikeData(
+            strike=float(s.strike),
+            call_oi=int(s.call_oi),
+            put_oi=int(s.put_oi),
+            call_ltp=float(s.call_ltp),
+            put_ltp=float(s.put_ltp),
+            call_change_oi=int(s.call_change_oi),
+            put_change_oi=int(s.put_change_oi),
+            call_volume=int(s.call_volume),
+            put_volume=int(s.put_volume),
+            call_bid=float(s.call_bid),
+            call_ask=float(s.call_ask),
+            put_bid=float(s.put_bid),
+            put_ask=float(s.put_ask),
+            call_iv=float(getattr(s, "call_iv", 0.0) or 0.0),
+            put_iv=float(getattr(s, "put_iv", 0.0) or 0.0),
+            call_delta=float(getattr(s, "call_delta", 0.50) or 0.50),
+            put_delta=float(getattr(s, "put_delta", -0.50) or -0.50),
+        )
+        for s in chain
+    ]
+
+
+class TraderCockpit:
+    """
+    Coordinated execution & intelligence layer owned by the AI Trader.
+    Accepts dependency injection so unit tests run cleanly offline without touching live Kite.
+    """
+
+    def __init__(
+        self,
+        policy: Optional[TradingPolicy] = None,
+        ledger: Optional[AIPaperLedger] = None,
+        feed: Optional[LiveKiteFeed] = None,
+        broker: Optional[BaseExecutionBroker] = None,
+        bridge: Optional[SmartTradingBridge] = None,
+        desk_engine: Optional[DeskTelemetryEngine] = None,
+        varuma: Optional[VarumaEngine] = None,
+        coiled: Optional[CoiledEmaEngine] = None,
+        sensibull: Optional[SensibullEngine] = None,
+        desk_solver: Optional[DeskEngine] = None,
+        nse_mcp: Optional[NseOfficialMcpClient] = None,
+        now_fn: Optional[Callable[[], Optional[datetime]]] = None,
+    ) -> None:
+        self.policy = policy or get_trading_policy()
+        self.bridge = bridge or SmartTradingBridge()
+        self.ledger = ledger or AIPaperLedger()
+        self.feed = feed or LiveKiteFeed(bridge=self.bridge)
+        self.broker = broker or get_execution_broker(policy=self.policy, ledger=self.ledger, feed=self.feed)
+        self.desk_engine = desk_engine or DeskTelemetryEngine(bridge=self.bridge)
+        self.nse_mcp = nse_mcp or NseOfficialMcpClient()
+        self.varuma = varuma or VarumaEngine(mcp_client=self.nse_mcp)
+        self.coiled = coiled or CoiledEmaEngine()
+        self.sensibull = sensibull or SensibullEngine()
+        self._desk_solver = desk_solver
+        self._desk_solver_attempted = desk_solver is not None
+        self.now_fn = now_fn
+
+    def _current_ist(self) -> Optional[datetime]:
+        return self.now_fn() if self.now_fn else None
+
+    def _get_desk_solver(self) -> Optional[DeskEngine]:
+        if not self._desk_solver_attempted:
+            self._desk_solver_attempted = True
+            try:
+                self._desk_solver = DeskEngine(reader=self.bridge.reader)
+            except Exception:
+                self._desk_solver = None
+        return self._desk_solver
+
+    # ------------------------------------------------------------------
+    # 1. Authority & Session Control
+    # ------------------------------------------------------------------
+    def get_trading_authority(self) -> Dict[str, Any]:
+        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        open_trades = self.ledger.get_open_trades()
+        today_pnl = self.ledger.get_today_pnl()
+        drawdown_limit = round(-float(self.policy.daily_loss_limit_inr), 2)
+
+        from armed_triggers import list_triggers
+        active_triggers = list_triggers(active_only=True)
+
+        desk_pulse = self.desk_engine.read_pulse()
+        return {
+            "execution_authority_mode": self.policy.execution_mode,
+            "master_trader": "IDE_AGENT_SOLE_TRADER",
+            "autonomous_entry_enabled": False,
+            "autonomous_management_enabled": False,
+            "venue": self.policy.target_venue,
+            "product": self.policy.exchange_product,
+            "session": clock,
+            "budget": {
+                "demat_budget_inr": self.policy.demat_budget_inr,
+                "tier_1_super_setup_budget_inr": self.policy.tier_1_super_setup_budget_inr,
+                "max_single_trade_risk_inr": self.policy.max_single_trade_risk_inr,
+                "max_concurrent_positions": self.policy.max_concurrent_positions,
+                "daily_drawdown_hard_halt_inr": drawdown_limit,
+                "today_realized_pnl_inr": today_pnl,
+                "drawdown_halted": today_pnl <= drawdown_limit,
+            },
+            "state": {
+                "open_positions_count": len(open_trades),
+                "open_symbols": [t["underlying"] for t in open_trades],
+                "active_armed_triggers": len(active_triggers),
+                "desk_open_symbols": desk_pulse.open_desk_symbols,
+                "india_vix": desk_pulse.india_vix,
+                "desk_macro_regime": desk_pulse.macro_regime,
+            },
+            "guardian_safety_rules": [
+                "HARD_OPTION_STOP_LOSS",
+                "HARD_SPOT_STOP_LOSS",
+                "E5_T4_PHYSICAL_DELIVERY_EXIT",
+                f"CAS_EOD_SQUARE_OFF_{clock['eod_square_off_hhmm']}",
+                "ARMED_SPOT_TRIGGER_DISPATCH_ONLY",
+            ],
+        }
+
+    # ------------------------------------------------------------------
+    # 2. Cached NSE MCP Sector/Movers & Morning Prep
+    # ------------------------------------------------------------------
+    def _get_cached_nse_sector_movers(self, ttl_seconds: float = 60.0, force: bool = False) -> Dict[str, Any]:
+        cached = _read_json_safe(NSE_MOVERS_CACHE_PATH)
+        if not force and cached:
+            age = time.time() - float(cached.get("ts") or 0.0)
+            if 0.0 <= age <= ttl_seconds:
+                return cached
+
+        out: Dict[str, Any] = {
+            "ts": time.time(),
+            "fetched_ist": datetime.now(IST).isoformat(),
+            "index_movers": None,
+            "live_indices": None,
+            "market_movers": None,
+        }
+        try:
+            out["index_movers"] = self.nse_mcp.get_index_movers()
+        except Exception:
+            pass
+        try:
+            out["live_indices"] = self.nse_mcp.get_live_indices(group="sectoral")
+        except Exception:
+            pass
+        try:
+            out["market_movers"] = self.nse_mcp.get_market_movers(index_name="", limit=15)
+        except Exception:
+            pass
+        _atomic_write_json(NSE_MOVERS_CACHE_PATH, out)
+        return out
+
+    def build_morning_prep(self, force_refresh_nse: bool = False) -> Dict[str, Any]:
+        """Combines Desk morning_intel + daily_regime + Varuma delivery + NSE Open Bell + Screener."""
+        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        pulse = self.bridge.get_market_pulse()
+        daily_regime = self.bridge.get_daily_regime()
+        morning_intel = self.bridge.get_morning_intel()
+        screener = screener_bridge.load_latest_screener_intel()
+
+        varuma_res = None
+        try:
+            varuma_res = self.varuma.scan(allow_live_call_auction=force_refresh_nse)
+        except Exception:
+            varuma_res = None
+
+        open_bell = None
+        call_auction = None
+        market_mood = None
+        sector_movers = self._get_cached_nse_sector_movers(ttl_seconds=120.0, force=force_refresh_nse)
+        try:
+            open_bell = self.nse_mcp.get_open_bell()
+        except Exception:
+            pass
+        try:
+            call_auction = self.nse_mcp.get_call_auction(limit=30)
+        except Exception:
+            pass
+        try:
+            market_mood = self.nse_mcp.get_market_mood()
+        except Exception:
+            pass
+
+        top_varuma = [c.to_dict() for c in (varuma_res.top_candidates[:8] if varuma_res else [])]
+        top_screener = (screener.get("screen_candidates") or [])[:8]
+
+        prep = {
+            "status": "OK",
+            "generated_at_ist": datetime.now(IST).isoformat(),
+            "session": clock,
+            "desk": {
+                "macro_regime": pulse.get("macro_regime") or pulse.get("regime"),
+                "india_vix": pulse.get("india_vix") or pulse.get("vix"),
+                "nifty_ltp": pulse.get("nifty_ltp") or pulse.get("spot"),
+                "banknifty_ltp": pulse.get("banknifty_ltp") or pulse.get("bnf_spot"),
+                "daily_regime": daily_regime,
+                "morning_intel": morning_intel,
+                "open_desk_symbols": self.desk_engine.get_open_desk_symbols(),
+            },
+            "varuma": {
+                "status": varuma_res.status if varuma_res else "UNAVAILABLE",
+                "regime": varuma_res.regime if varuma_res else "UNKNOWN",
+                "candidates": top_varuma,
+                "formatted_report": varuma_res.formatted_report if varuma_res else "",
+            },
+            "nse_mcp": {
+                "open_bell": open_bell,
+                "call_auction": call_auction,
+                "market_mood": market_mood,
+                "sector_movers": sector_movers,
+            },
+            "screener": {
+                "source_path": screener.get("source_path"),
+                "top_candidates": top_screener,
+            },
+        }
+        prep["formatted_text"] = self._format_morning_prep(prep)
+        _atomic_write_json(MORNING_PREP_PATH, prep)
+        return prep
+
+    # ------------------------------------------------------------------
+    # 3. Single-Symbol Deep Setup Synthesis (Modules + Execution Engines)
+    # ------------------------------------------------------------------
+    def _extract_contract_candidates(
+        self,
+        snap: LiveMarketSnapshot,
+        direction: str,
+        spot: float,
+        lot_size: int,
+        atr_5m: float,
+        dte_days: float,
+    ) -> List[Dict[str, Any]]:
+        """Collects ATM & 1-2 strikes OTM for the chosen direction with April 2026 friction math."""
+        d_upper = direction.upper()
+        chain_sorted = sorted(snap.chain, key=lambda s: abs(s.strike - spot))
+        if not chain_sorted:
+            return []
+
+        atm_strike = chain_sorted[0].strike
+        candidates: List[Dict[str, Any]] = []
+        solver = self._get_desk_solver()
+
+        for row in snap.chain:
+            if d_upper == "CE":
+                if row.strike < atm_strike - snap.strike_step:
+                    continue
+                if row.strike > atm_strike + (3 * snap.strike_step):
+                    continue
+                tsym = snap.contract_map.get((row.strike, "CE"))
+                ltp = float(row.call_ltp or 0.0)
+                bid = float(row.call_bid or 0.0)
+                ask = float(row.call_ask or 0.0)
+                oi = int(row.call_oi or 0)
+                oi_chg = int(row.call_change_oi or 0)
+                iv = float(getattr(row, "call_iv", 0.0) or 0.0)
+                delta = float(getattr(row, "call_delta", 0.50) or 0.50)
+            else:
+                if row.strike > atm_strike + snap.strike_step:
+                    continue
+                if row.strike < atm_strike - (3 * snap.strike_step):
+                    continue
+                tsym = snap.contract_map.get((row.strike, "PE"))
+                ltp = float(row.put_ltp or 0.0)
+                bid = float(row.put_bid or 0.0)
+                ask = float(row.put_ask or 0.0)
+                oi = int(row.put_oi or 0)
+                oi_chg = int(row.put_change_oi or 0)
+                iv = float(getattr(row, "put_iv", 0.0) or 0.0)
+                delta = float(getattr(row, "put_delta", -0.50) or -0.50)
+
+            ref_px = ask if ask > 0 else ltp
+            if not tsym or ref_px <= 0:
+                continue
+
+            spread_pts = round(max(0.0, ask - bid), 2) if (ask > 0 and bid > 0) else 0.0
+            mid_px = ((ask + bid) / 2.0) if (ask > 0 and bid > 0) else ref_px
+            spread_pct = round((spread_pts / max(0.05, mid_px)) * 100.0, 2)
+
+            fric = self.desk_engine.calculate_friction_2026(ref_px, ref_px, lot_size)
+            solved_iv = iv
+            if solved_iv <= 0 and solver is not None:
+                try:
+                    t_yr = max(1.0 / 365.0, float(dte_days) / 365.0)
+                    iv_val = solver.solve_iv(ref_px, spot, row.strike, t_yr, option_type=d_upper)
+                    if iv_val:
+                        solved_iv = round(float(iv_val), 4)
+                except Exception:
+                    pass
+
+            ticket_1lot = round(ref_px * lot_size, 2)
+            moneyness = "ATM" if abs(row.strike - atm_strike) < 1e-6 else ("ITM" if ((d_upper == "CE" and row.strike < atm_strike) or (d_upper == "PE" and row.strike > atm_strike)) else "OTM")
+
+            candidates.append({
+                "tradingsymbol": tsym,
+                "underlying": snap.symbol,
+                "contract_id": tsym,
+                "direction": d_upper,
+                "strike": row.strike,
+                "moneyness": moneyness,
+                "lot_size": lot_size,
+                "ltp": round(ltp, 2),
+                "bid": round(bid, 2),
+                "ask": round(ask, 2),
+                "premium": round(ref_px, 2),
+                "spread_pts": spread_pts,
+                "spread_pct": spread_pct,
+                "oi": oi,
+                "oi_chg": oi_chg,
+                "iv": round(solved_iv, 4),
+                "delta": round(delta, 3),
+                "ticket_1lot_inr": ticket_1lot,
+                "within_super_budget": ticket_1lot <= self.policy.tier_1_super_setup_budget_inr,
+                "friction_1lot_inr": fric.total_friction,
+                "breakeven_pts": fric.friction_per_share,
+                "hurdle_3x_pts": fric.hurdle_3x_pts,
+                "spot_atr_ratio": round(atr_5m * abs(delta) / max(0.05, fric.friction_per_share), 2),
+            })
+
+        # Rank with Desk's FrictionAwareContractSelector when available
+        if candidates and solver is not None:
+            try:
+                res = solver.select_optimal_contract(
+                    candidates,
+                    lots=1,
+                    e_df_pts=max(1.0, atr_5m * 1.5),
+                    sigma_f_pts=max(1.0, atr_5m),
+                    capital_cap_rs=self.policy.tier_1_super_setup_budget_inr,
+                )
+                best_id = getattr(getattr(res, "best_contract", None), "contract_id", None) if res else None
+                for c in candidates:
+                    c["desk_recommended"] = c["tradingsymbol"] == best_id
+            except Exception:
+                pass
+
+        # Suggest vertical hedge leg (1-2 strikes further OTM) if debit reduction helps
+        candidates.sort(key=lambda c: (not c.get("desk_recommended", False), c["spread_pct"], abs(c["strike"] - atm_strike)))
+        return candidates[:4]
+
+    def _suggest_vertical_spread(
+        self,
+        snap: LiveMarketSnapshot,
+        primary: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        d_upper = primary["direction"]
+        p_strike = float(primary["strike"])
+        for row in sorted(snap.chain, key=lambda s: abs(s.strike - p_strike)):
+            if d_upper == "CE" and row.strike <= p_strike:
+                continue
+            if d_upper == "PE" and row.strike >= p_strike:
+                continue
+            tsym = snap.contract_map.get((row.strike, d_upper))
+            short_bid = float((row.call_bid if d_upper == "CE" else row.put_bid) or 0.0)
+            short_ltp = float((row.call_ltp if d_upper == "CE" else row.put_ltp) or 0.0)
+            ref_bid = short_bid if short_bid > 0 else short_ltp
+            if tsym and ref_bid > 0:
+                net_debit = round(max(0.05, primary["premium"] - ref_bid), 2)
+                return {
+                    "long_contract": primary["tradingsymbol"],
+                    "short_contract": tsym,
+                    "short_strike": row.strike,
+                    "short_bid": round(ref_bid, 2),
+                    "net_debit": net_debit,
+                    "net_ticket_1lot_inr": round(net_debit * snap.lot_size, 2),
+                }
+        return None
+
+    def analyze_symbol_setup(
+        self,
+        symbol: str,
+        snapshot: Optional[LiveMarketSnapshot] = None,
+        hist_bars: Optional[List[Dict[str, Any]]] = None,
+        breadth_row: Optional[Dict[str, Any]] = None,
+        screener_intel: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Runs Coiled EMA + TechnicalLens + Sensibull + Nuvama/GEX + Desk selection on a single symbol."""
+        sym = str(symbol or "").upper().strip()
+        snap = snapshot or self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
+        if snap is None or snap.spot_price <= 0:
+            return None
+
+        meta = self.feed.get_symbol_meta(sym) or {}
+        dte_days = float(meta.get("dte_days") if meta.get("dte_days") is not None else 5.0)
+        expiry = snap.expiry or meta.get("expiry")
+        t_days = compute_trading_days_to_expiry(expiry)
+        delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry)
+
+        bars = _snapshot_to_bars(snap, hist_bars=hist_bars)
+        coiled_eval = self.coiled.evaluate(sym, bars) if len(bars) >= 42 else None
+
+        tech = TechnicalLensEngine.analyze_technicals(
+            symbol=sym,
+            current_price=snap.spot_price,
+            price_history=snap.price_history,
+            volume_history=snap.volume_history,
+            vwap_override=snap.vwap_live or None,
+            high_history=snap.high_history or None,
+            low_history=snap.low_history or None,
+        )
+
+        atr_5m = float(coiled_eval.atr_5m if coiled_eval and coiled_eval.atr_5m > 0 else max(tech.atr_5m, snap.spot_price * 0.002))
+        sensi_chain = _to_sensibull_chain(snap.chain)
+        spot_chg = round(snap.spot_price - snap.prev_close, 2) if snap.prev_close > 0 else 0.0
+        sensi = self.sensibull.analyze(
+            symbol=sym,
+            spot_price=snap.spot_price,
+            chain=sensi_chain,
+            lot_size=snap.lot_size,
+            atr_5m=atr_5m,
+            dte=dte_days,
+            spot_px_chg=spot_chg,
+        )
+        frontier = FrontierAnalyticsEngine.evaluate_frontier_landscape(
+            symbol=sym,
+            underlying_price=snap.spot_price,
+            chain=snap.chain,
+            dte=dte_days,
+            lot_size=snap.lot_size,
+            strike_step=snap.strike_step,
+        )
+
+        # Bias synthesis
+        chg_pct = round(((snap.spot_price - snap.prev_close) / snap.prev_close) * 100.0, 2) if snap.prev_close > 0 else 0.0
+        bull_pts = 0
+        bear_pts = 0
+        if coiled_eval:
+            if coiled_eval.is_fan_opening_bullish:
+                bull_pts += 2
+            if coiled_eval.is_fan_opening_bearish:
+                bear_pts += 2
+        if tech.is_above_vwap and tech.is_golden_ema_cross:
+            bull_pts += 1
+        elif (not tech.is_above_vwap) and (not tech.is_golden_ema_cross):
+            bear_pts += 1
+        if sensi:
+            if sensi.is_viable_ce:
+                bull_pts += 1
+            if sensi.is_viable_pe:
+                bear_pts += 1
+        if frontier.actionable_signal == "BUY_CE":
+            bull_pts += 1
+        elif frontier.actionable_signal == "BUY_PE":
+            bear_pts += 1
+
+        if bull_pts > bear_pts:
+            bias = "CE"
+        elif bear_pts > bull_pts:
+            bias = "PE"
+        else:
+            bias = "CE" if chg_pct >= 0 else "PE"
+
+        # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs OVEREXTENDED vs WATCH
+        is_coiled = bool(coiled_eval and coiled_eval.is_compressed and not coiled_eval.is_overextended)
+        is_overextended = bool((coiled_eval and coiled_eval.is_overextended) or abs(chg_pct) >= 3.2)
+        if is_overextended:
+            setup_type = "OVEREXTENDED"
+        elif is_coiled:
+            setup_type = "COILED_READY"
+        elif abs(tech.z_vwap) <= 1.8 and ((coiled_eval and (coiled_eval.is_fan_opening_bullish or coiled_eval.is_fan_opening_bearish)) or frontier.gamma_squeeze_score >= 55.0):
+            setup_type = "FLOW_BREAKOUT"
+        else:
+            setup_type = "WATCH"
+
+        # Spot barriers & SL hints for trigger/entry
+        if coiled_eval:
+            ce_barrier = coiled_eval.spot_ceiling
+            pe_barrier = coiled_eval.spot_floor
+        else:
+            ce_barrier = round(snap.spot_price + (0.20 * atr_5m), 2)
+            pe_barrier = round(snap.spot_price - (0.20 * atr_5m), 2)
+        spot_sl_hint = round(snap.spot_price - atr_5m, 2) if bias == "CE" else round(snap.spot_price + atr_5m, 2)
+
+        ce_contracts = self._extract_contract_candidates(snap, "CE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
+        pe_contracts = self._extract_contract_candidates(snap, "PE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
+        primary_list = ce_contracts if bias == "CE" else pe_contracts
+        spread_hint = self._suggest_vertical_spread(snap, primary_list[0]) if primary_list else None
+
+        sc_match = screener_bridge.lookup_symbol_intel(sym, screener_intel)
+        score = 50.0
+        if setup_type == "COILED_READY":
+            score += 22.0
+        elif setup_type == "FLOW_BREAKOUT":
+            score += 18.0
+        elif setup_type == "OVEREXTENDED":
+            score -= 20.0
+        if sensi and ((bias == "CE" and sensi.is_viable_ce) or (bias == "PE" and sensi.is_viable_pe)):
+            score += 12.0
+        if frontier.gex_regime == "SHORT_GAMMA_VOL":
+            score += 8.0
+        score += min(10.0, frontier.gamma_squeeze_score * 0.1)
+        if primary_list and primary_list[0]["spread_pct"] <= 1.5:
+            score += 5.0
+        elif not primary_list or primary_list[0]["spread_pct"] > 3.5:
+            score -= 10.0
+        if sc_match and sc_match.get("risk_bucket") == "BLOCKED":
+            score -= 40.0
+        if delivery_blocked:
+            score -= 35.0
+
+        return {
+            "symbol": sym,
+            "score": round(max(0.0, min(100.0, score)), 1),
+            "setup_type": setup_type,
+            "bias": bias,
+            "spot": round(snap.spot_price, 2),
+            "prev_close": round(snap.prev_close, 2),
+            "chg_pct": chg_pct,
+            "vwap": round(coiled_eval.vwap if coiled_eval else tech.vwap, 2),
+            "atr_5m": round(atr_5m, 2),
+            "expiry": expiry,
+            "trading_days_to_expiry": t_days,
+            "delivery_blocked": delivery_blocked,
+            "lot_size": snap.lot_size,
+            "spot_barriers": {
+                "ce_trigger": ce_barrier,
+                "pe_trigger": pe_barrier,
+                "spot_sl_hint": spot_sl_hint,
+            },
+            "coiled_ema": coiled_eval.to_dict() if coiled_eval else None,
+            "technicals": {
+                "trend_regime": tech.trend_regime,
+                "z_vwap": coiled_eval.z_vwap if coiled_eval else tech.z_vwap,
+                "ribbon_width_atr": coiled_eval.ribbon_width_atr if coiled_eval else tech.ribbon_spread_atr,
+                "is_above_vwap": tech.is_above_vwap,
+                "is_golden_ema_cross": tech.is_golden_ema_cross,
+                "ema_9": coiled_eval.ema_9 if coiled_eval else tech.ema_9,
+                "ema_20": coiled_eval.ema_20 if coiled_eval else tech.ema_20,
+                "ema_40": coiled_eval.ema_40 if coiled_eval else tech.ema_40,
+                "spot_l1_imb": breadth_row.get("spot_l1_imb") if breadth_row else None,
+            },
+            "sensibull": {
+                "call_wall": sensi.call_wall_strike,
+                "put_wall": sensi.put_wall_strike,
+                "call_headroom_atr": sensi.call_wall_headroom_atr,
+                "put_headroom_atr": sensi.put_wall_headroom_atr,
+                "max_pain": sensi.max_pain_strike,
+                "pcr": sensi.pcr,
+                "ce_state": sensi.ce_state,
+                "pe_state": sensi.pe_state,
+                "is_viable_ce": sensi.is_viable_ce,
+                "is_viable_pe": sensi.is_viable_pe,
+                "veto_reasons": sensi.veto_reasons,
+            } if sensi else None,
+            "gex_nuvama": {
+                "net_gex_crores": frontier.net_gex_crores,
+                "gex_regime": frontier.gex_regime,
+                "gex_flip_strike": frontier.gex_flip_strike,
+                "gamma_squeeze_score": frontier.gamma_squeeze_score,
+                "actionable_signal": frontier.actionable_signal,
+                "atm_straddle_premium": frontier.nuvama.atm_straddle_premium,
+            },
+            "contracts": {
+                "recommended": primary_list[:2],
+                "ce_top": ce_contracts[:2],
+                "pe_top": pe_contracts[:2],
+                "vertical_spread_hint": spread_hint,
+            },
+            "screener": sc_match,
+        }
+
+    # ------------------------------------------------------------------
+    # 4. Fast Pre-Move Briefing (Stage 1: 80ms Kite batch -> Stage 2: top 8-10)
+    # ------------------------------------------------------------------
+    def _select_stage1_finalists(
+        self,
+        breadth: Dict[str, Any],
+        varuma_symbols: List[str],
+        desk_open: List[str],
+        max_finalists: int = 8,
+    ) -> List[Dict[str, Any]]:
+        moves = list(breadth.get("stock_moves") or [])
+        by_sym = {str(m["symbol"]).upper(): m for m in moves}
+        desk_set = set(s.upper() for s in desk_open)
+        varuma_set = set(s.upper() for s in varuma_symbols)
+
+        scored: List[Tuple[float, str, Dict[str, Any]]] = []
+        for sym, row in by_sym.items():
+            if sym in desk_set:
+                continue
+            chg = float(row.get("chg_pct") or 0.0)
+            ltp = float(row.get("ltp") or 0.0)
+            vwap = float(row.get("vwap") or ltp)
+            turnover = float(row.get("turnover_cr") or 0.0)
+            imb = float(row.get("spot_l1_imb") or 0.0)
+            vwap_dist = abs(ltp - vwap) / max(0.05, ltp)
+
+            # Ignore dead illiquid tails or already-exhausted +4% moves
+            if ltp <= 0 or turnover < 2.0 or abs(chg) > 3.8:
+                continue
+
+            stage1 = 0.0
+            # Pre-move coiled proxy: very close to VWAP with emerging volume & directional book imbalance
+            if vwap_dist <= 0.008:
+                stage1 += 30.0 * (1.0 - (vwap_dist / 0.008))
+            # Early flow ignition sweet spot (0.35% .. 2.4%)
+            if 0.35 <= abs(chg) <= 2.4:
+                stage1 += 20.0
+            elif abs(chg) < 0.35:
+                stage1 += 10.0  # tightly coiled waiting for bell/ignition
+            stage1 += min(20.0, turnover * 0.25)
+            stage1 += min(15.0, abs(imb) * 25.0)
+            if sym in varuma_set:
+                stage1 += 18.0
+            scored.append((stage1, sym, row))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        chosen: List[Dict[str, Any]] = []
+        seen: set = set()
+        for _, sym, row in scored:
+            if len(chosen) >= max_finalists:
+                break
+            chosen.append(row)
+            seen.add(sym)
+
+        # Guarantee Varuma leaders appear if liquidity row wasn't in scored (e.g. pre-move flat)
+        for vsym in varuma_symbols[:4]:
+            if len(chosen) >= max_finalists:
+                break
+            u = vsym.upper()
+            if u not in seen and u not in desk_set:
+                chosen.append(by_sym.get(u, {"symbol": u, "chg_pct": 0.0}))
+                seen.add(u)
+        return chosen
+
+    def build_briefing(
+        self,
+        top_n: int = 8,
+        force_refresh: bool = False,
+        max_cache_age_s: float = 12.0,
+        include_indices: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Builds a compact, pre-move ready market & setup briefing:
+        1. Returns fresh cached briefing (<12s) unless `force_refresh=True`.
+        2. Stage 1: single ~80ms batched LiveKiteFeed breadth scan across F&O universe + Desk + NSE sectors.
+        3. Stage 2: deep module scoring (Coiled EMA + Sensibull + GEX + Desk friction) ONLY on top finalists.
+        """
+        if not force_refresh:
+            cached = _read_json_safe(BRIEFING_CACHE_PATH)
+            if cached:
+                age = time.time() - float(cached.get("generated_ts") or 0.0)
+                if 0.0 <= age <= max_cache_age_s:
+                    cached["cache_hit"] = True
+                    cached["cache_age_s"] = round(age, 2)
+                    return cached
+
+        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        pulse = self.desk_engine.read_pulse()
+        screener_intel = screener_bridge.load_latest_screener_intel()
+        nse_sectors = self._get_cached_nse_sector_movers(ttl_seconds=60.0, force=False)
+
+        varuma_symbols: List[str] = []
+        try:
+            v_res = self.varuma.scan(allow_live_call_auction=False)
+            varuma_symbols = [c.symbol for c in v_res.top_candidates[:8]]
+        except Exception:
+            varuma_symbols = []
+
+        universe = self.feed.get_full_fno_universe(include_indices=False)
+        breadth = self.feed.fetch_live_market_breadth(universe) if universe else {"status": "NO_UNIVERSE", "stock_moves": []}
+        finalists = self._select_stage1_finalists(
+            breadth=breadth,
+            varuma_symbols=varuma_symbols,
+            desk_open=pulse.open_desk_symbols,
+            max_finalists=max(4, min(10, int(top_n))),
+        )
+
+        # Always keep NIFTY / BANKNIFTY visible if requested
+        symbols_to_inspect: List[Tuple[str, Optional[Dict[str, Any]]]] = [
+            (str(f["symbol"]).upper(), f) for f in finalists
+        ]
+        if include_indices:
+            seen_syms = {s for s, _ in symbols_to_inspect}
+            for idx_sym in ("NIFTY", "BANKNIFTY"):
+                if idx_sym not in seen_syms and idx_sym not in set(pulse.open_desk_symbols):
+                    symbols_to_inspect.append((idx_sym, None))
+
+        setups: List[Dict[str, Any]] = []
+        for sym, b_row in symbols_to_inspect:
+            res = self.analyze_symbol_setup(sym, breadth_row=b_row, screener_intel=screener_intel)
+            if res:
+                setups.append(res)
+
+        setups.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        coiled_ready = [s for s in setups if s["setup_type"] == "COILED_READY"]
+        flow_breakouts = [s for s in setups if s["setup_type"] == "FLOW_BREAKOUT"]
+
+        portfolio = self.get_portfolio_status()
+        alerts = check_alerts(mark_read=False, limit=5)
+
+        briefing = {
+            "status": "OK",
+            "cache_hit": False,
+            "generated_ts": time.time(),
+            "generated_at_ist": datetime.now(IST).isoformat(),
+            "session": clock,
+            "desk_macro": {
+                "nifty_ltp": pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp", 0.0),
+                "banknifty_ltp": pulse.banknifty_ltp or ((breadth.get("indices") or {}).get("NIFTY BANK") or {}).get("ltp", 0.0),
+                "india_vix": pulse.india_vix or ((breadth.get("indices") or {}).get("INDIA VIX") or {}).get("ltp", 0.0),
+                "macro_regime": pulse.macro_regime,
+                "macro_confidence": pulse.macro_confidence,
+                "is_vix_viable": pulse.is_vix_viable,
+                "desk_pulse_fresh": pulse.is_fresh,
+                "open_desk_symbols": pulse.open_desk_symbols,
+            },
+            "market_breadth": {
+                "status": breadth.get("status"),
+                "advances": breadth.get("advances", 0),
+                "declines": breadth.get("declines", 0),
+                "ad_ratio": breadth.get("ad_ratio", 1.0),
+                "scanned_count": len(breadth.get("stock_moves") or []),
+            },
+            "nse_sector_snapshot": nse_sectors.get("index_movers"),
+            "coiled_ready": coiled_ready,
+            "flow_breakouts": flow_breakouts,
+            "all_finalists": setups,
+            "portfolio_summary": {
+                "open_count": len(portfolio.get("open_trades") or []),
+                "today_realized_pnl": portfolio.get("today_realized_pnl_inr", 0.0),
+                "unrealized_pnl": portfolio.get("total_unrealized_pnl_inr", 0.0),
+                "active_triggers": portfolio.get("active_armed_triggers", 0),
+                "unread_alerts": alerts.get("unread_count", 0),
+            },
+        }
+        briefing["formatted_text"] = self._format_briefing(briefing)
+        _atomic_write_json(BRIEFING_CACHE_PATH, briefing)
+        return briefing
+
+    # ------------------------------------------------------------------
+    # 5. Deep Single-Symbol Inspection
+    # ------------------------------------------------------------------
+    def inspect_symbol(
+        self,
+        symbol: str,
+        query_screener_live: bool = False,
+        query_nse_mcp: bool = True,
+    ) -> Dict[str, Any]:
+        sym = str(symbol or "").upper().strip()
+        if not sym:
+            return {"status": "ERROR", "error": "INVALID_SYMBOL"}
+
+        hist_bars: Optional[List[Dict[str, Any]]] = None
+        if hasattr(self.feed, "fetch_historical_5m_bars"):
+            try:
+                hist_bars = self.feed.fetch_historical_5m_bars(sym, days=15, use_cache=True)
+            except Exception:
+                hist_bars = None
+
+        sc_intel = (
+            screener_bridge.query_company(sym)
+            if (query_screener_live and sym not in INDEX_UNDERLYINGS)
+            else screener_bridge.load_latest_screener_intel(symbol=sym)
+        )
+        setup = self.analyze_symbol_setup(sym, hist_bars=hist_bars, screener_intel=sc_intel)
+        if not setup:
+            return {"status": "NO_LIVE_FEED", "symbol": sym}
+
+        nse_deep: Dict[str, Any] = {}
+        if query_nse_mcp and sym not in INDEX_UNDERLYINGS:
+            for key, fn, kwargs in (
+                ("quote", self.nse_mcp.get_stock_quote, {"symbol": sym}),
+                ("relative_vs_nifty", self.nse_mcp.get_stock_vs_index, {"symbol": sym}),
+                ("volume_profile", self.nse_mcp.get_volume_analysis, {"symbol": sym, "days": 20}),
+                ("corporate_actions", self.nse_mcp.get_corporate_actions, {"symbol": sym}),
+                ("range_52w", self.nse_mcp.get_52w_range, {"symbol": sym}),
+            ):
+                try:
+                    nse_deep[key] = fn(**kwargs)
+                except Exception:
+                    nse_deep[key] = None
+
+        setup["status"] = "OK"
+        setup["nse_mcp"] = nse_deep
+        setup["desk_collision"] = sym in set(self.desk_engine.get_open_desk_symbols())
+        setup["formatted_text"] = self._format_symbol_inspection(setup)
+        return setup
+
+    # ------------------------------------------------------------------
+    # 6. Discretionary Trade Execution (Master Authorizes -> Slave Executes)
+    # ------------------------------------------------------------------
+    def _resolve_live_fill_and_book(
+        self,
+        contract: str,
+        short_contract: Optional[str],
+    ) -> Tuple[float, Optional[float], float, str]:
+        """Returns (net_exec_px, short_exec_px, spread_pct, err_msg)."""
+        syms = [contract] + ([short_contract] if short_contract else [])
+        quotes = self.feed.fetch_contract_quotes(syms) or {}
+        lq = quotes.get(contract)
+        if not lq:
+            return 0.0, None, 0.0, f"NO_LIVE_QUOTE_FOR_{contract}"
+
+        l_ask = float(lq.get("ask") or 0.0)
+        l_bid = float(lq.get("bid") or 0.0)
+        l_ltp = float(lq.get("ltp") or lq.get("mark") or 0.0)
+        long_exec = l_ask if l_ask > 0 else l_ltp
+        if long_exec <= 0:
+            return 0.0, None, 0.0, f"ZERO_PRICE_FOR_{contract}"
+
+        mid = ((l_ask + l_bid) / 2.0) if (l_ask > 0 and l_bid > 0) else long_exec
+        spread_pct = round(((l_ask - l_bid) / max(0.05, mid)) * 100.0, 2) if (l_ask > 0 and l_bid > 0) else 0.0
+
+        if short_contract:
+            sq = quotes.get(short_contract)
+            if not sq:
+                return 0.0, None, spread_pct, f"NO_LIVE_QUOTE_FOR_{short_contract}"
+            s_bid = float(sq.get("bid") or 0.0)
+            s_ltp = float(sq.get("ltp") or sq.get("mark") or 0.0)
+            short_exec = s_bid if s_bid > 0 else s_ltp
+            if short_exec <= 0:
+                return 0.0, None, spread_pct, f"ZERO_SHORT_BID_FOR_{short_contract}"
+            net_exec = round(max(0.05, long_exec - short_exec), 2)
+            return round_nse_tick(net_exec), round_nse_tick(short_exec), spread_pct, ""
+
+        return round_nse_tick(long_exec), None, spread_pct, ""
+
+    def authorize_entry(
+        self,
+        symbol: str,
+        direction: str,
+        contract: str,
+        lots: int = 1,
+        stop_loss_option: Optional[float] = None,
+        spot_stop_loss: Optional[float] = None,
+        target_option: Optional[float] = None,
+        short_contract: Optional[str] = None,
+        thesis: str = "",
+        allow_after_hours: bool = False,
+        allow_desk_overlap: bool = False,
+        max_spread_pct: float = 4.5,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Validates hard safety invariants and executes Master-authorized single or vertical-spread option trade."""
+        sym = str(symbol or "").upper().strip()
+        d_upper = str(direction or "").upper().strip()
+        long_tsym = str(contract or "").upper().strip()
+        short_tsym = str(short_contract or "").upper().strip() or None
+
+        if d_upper not in ("CE", "PE"):
+            return {"status": "REJECTED", "reason": f"INVALID_DIRECTION:{d_upper}"}
+        if not sym or not long_tsym:
+            return {"status": "REJECTED", "reason": "MISSING_SYMBOL_OR_CONTRACT"}
+        if int(lots) <= 0:
+            return {"status": "REJECTED", "reason": "INVALID_LOTS"}
+
+        active_now = now_ist or self._current_ist()
+        clock = evaluate_session_clock(self.policy, now_ist=active_now)
+        if not allow_after_hours and not clock["entries_allowed"]:
+            return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
+
+        # 1. Drawdown hard halt
+        today_pnl = self.ledger.get_today_pnl()
+        drawdown_limit = -float(self.policy.daily_loss_limit_inr)
+        if today_pnl <= drawdown_limit:
+            return {"status": "REJECTED", "reason": f"DAILY_DRAWDOWN_HARD_HALT:{today_pnl:.2f}<={drawdown_limit:.2f}"}
+
+        # 2. Max concurrent positions & same-underlying dedup
+        open_trades = self.ledger.get_open_trades()
+        if len(open_trades) >= self.policy.max_concurrent_positions:
+            return {"status": "REJECTED", "reason": f"MAX_CONCURRENT_POSITIONS:{len(open_trades)}/{self.policy.max_concurrent_positions}"}
+        if any(str(t["underlying"]).upper() == sym for t in open_trades):
+            return {"status": "REJECTED", "reason": f"DUPLICATE_OPEN_UNDERLYING:{sym}"}
+
+        # 3. Desk collision check
+        if not allow_desk_overlap:
+            desk_syms = set(self.desk_engine.get_open_desk_symbols())
+            if sym in desk_syms:
+                return {"status": "REJECTED", "reason": f"DESK_COLLISION:{sym}"}
+
+        # 4. E-4 single-stock physical delivery protection
+        meta = self.feed.get_symbol_meta(sym) or {}
+        lot_size = int(meta.get("lot_size") or 1)
+        expiry_str = meta.get("expiry")
+        ref_date = (active_now or datetime.now(IST)).date()
+        blocked_deliv, t_days = is_delivery_restricted_stock(sym, expiry_str, today=ref_date)
+        if blocked_deliv:
+            return {"status": "REJECTED", "reason": f"T_MINUS_{t_days}_PHYSICAL_DELIVERY_BAN:{sym}"}
+
+        # 5. Live quote & bid-ask liquidity verification
+        exec_px, short_exec_px, spread_pct, q_err = self._resolve_live_fill_and_book(long_tsym, short_tsym)
+        if q_err:
+            return {"status": "REJECTED", "reason": q_err}
+        if spread_pct > max_spread_pct:
+            return {"status": "REJECTED", "reason": f"WIDE_BID_ASK_SPREAD:{spread_pct:.2f}%>{max_spread_pct:.2f}%"}
+
+        # 6. Mandatory hard Option SL & Risk-Budget cap validation
+        if stop_loss_option is None or float(stop_loss_option) <= 0 or float(stop_loss_option) >= exec_px:
+            return {"status": "REJECTED", "reason": f"INVALID_OPTION_SL:{stop_loss_option}_FOR_ENTRY_{exec_px}"}
+
+        sl_px = round_nse_tick(float(stop_loss_option))
+        qty = int(lots) * lot_size
+        ticket = round(exec_px * qty, 2)
+        risk_per_share = max(0.05, exec_px - sl_px)
+        max_risk = round(risk_per_share * qty, 2)
+
+        if ticket > self.policy.demat_budget_inr:
+            return {"status": "REJECTED", "reason": f"EXCEEDS_DEMAT_BUDGET:{ticket:.2f}>{self.policy.demat_budget_inr:.2f}"}
+        if max_risk > (self.policy.max_single_trade_risk_inr * 1.05):
+            return {"status": "REJECTED", "reason": f"EXCEEDS_MAX_TRADE_RISK:{max_risk:.2f}>{self.policy.max_single_trade_risk_inr:.2f}"}
+
+        tgt_px = round_nse_tick(float(target_option)) if (target_option and float(target_option) > exec_px) else round_nse_tick(exec_px + (2.2 * risk_per_share))
+
+        # Validate spot stop loss on the right side of current spot if provided
+        if spot_stop_loss is not None:
+            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+            live_spot = float(spot_map.get(sym) or 0.0)
+            if live_spot > 0:
+                if d_upper == "CE" and float(spot_stop_loss) >= live_spot:
+                    return {"status": "REJECTED", "reason": f"CE_SPOT_SL_{spot_stop_loss}>=SPOT_{live_spot}"}
+                if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
+                    return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
+
+        result = self.broker.execute_entry(
+            symbol=sym,
+            direction=d_upper,
+            contract=long_tsym,
+            lots=int(lots),
+            lot_size=lot_size,
+            exec_px=exec_px,
+            sl=sl_px,
+            target=tgt_px,
+            thesis=thesis or f"Master discretionary {d_upper} entry on {long_tsym}",
+            clock=clock,
+            max_risk=max_risk,
+            ticket=ticket,
+            spot_stop_loss=round(float(spot_stop_loss), 2) if spot_stop_loss is not None else None,
+            short_contract=short_tsym,
+            short_exec_px=short_exec_px,
+        )
+        if result.get("status") == "OPENED_TRADE":
+            append_alert("INFO", "TRADE_OPENED", f"Opened #{result.get('trade_id')} {long_tsym} @ ₹{exec_px:.2f} SL ₹{sl_px:.2f}", result)
+        return result
+
+    # ------------------------------------------------------------------
+    # 7. Active Position Management & Stand-Aside Journal
+    # ------------------------------------------------------------------
+    def _live_mark_for_trade(self, trade: Dict[str, Any]) -> Tuple[float, Optional[float]]:
+        long_sym = trade["symbol"]
+        short_sym = trade.get("short_contract")
+        syms = [long_sym] + ([short_sym] if short_sym else [])
+        quotes = self.feed.fetch_contract_quotes(syms) or {}
+        if short_sym:
+            return _spread_net_mark_from_quotes(
+                quotes.get(long_sym),
+                quotes.get(short_sym),
+                fallback_net=float(trade["entry_price"]),
+                fallback_short=float(trade.get("short_entry_price") or 0.0),
+            )
+        lq = quotes.get(long_sym) or {}
+        mark = float(lq.get("mark") or lq.get("bid") or lq.get("ltp") or trade["entry_price"])
+        return round(mark, 2), None
+
+    def manage_position(
+        self,
+        trade_id: int,
+        action: str,
+        new_sl: Optional[float] = None,
+        exit_lots: Optional[int] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        open_trades = self.ledger.get_open_trades()
+        trade = next((t for t in open_trades if int(t["trade_id"]) == int(trade_id)), None)
+        if not trade:
+            return {"status": "REJECTED", "reason": f"OPEN_TRADE_NOT_FOUND:{trade_id}"}
+
+        act = str(action or "").upper().strip()
+        if act not in ("TRAIL_SL", "PARTIAL_BOOK", "BOOK_PROFIT", "EXIT"):
+            return {"status": "REJECTED", "reason": f"UNSUPPORTED_ACTION:{act}"}
+
+        mark, short_mark = self._live_mark_for_trade(trade)
+        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        res = self.broker.execute_exit(
+            trade=trade,
+            mark=mark,
+            action=act,
+            reason=reason or f"Master {act}",
+            regime=clock["expiry_regime"],
+            exit_lots=exit_lots,
+            new_sl=round_nse_tick(float(new_sl)) if new_sl is not None else None,
+            short_mark=short_mark,
+        )
+        return res
+
+    def log_stand_aside(
+        self,
+        reason: str,
+        symbol: str = "",
+        regime: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        did = self.ledger.log_cio_decision(
+            action="STAND_ASIDE",
+            reasoning=reason,
+            underlying=symbol.upper().strip() if symbol else None,
+            regime=regime or clock["expiry_regime"],
+            context=context or {},
+        )
+        return {"status": "LOGGED_STAND_ASIDE", "decision_id": did, "symbol": symbol.upper().strip() if symbol else None, "reason": reason}
+
+    # ------------------------------------------------------------------
+    # 8. Live Portfolio Valuation
+    # ------------------------------------------------------------------
+    def get_portfolio_status(self) -> Dict[str, Any]:
+        open_trades = self.ledger.get_open_trades()
+        syms_to_quote: List[str] = []
+        spot_underlyings: List[str] = []
+        for t in open_trades:
+            syms_to_quote.append(t["symbol"])
+            if t.get("short_contract"):
+                syms_to_quote.append(t["short_contract"])
+            spot_underlyings.append(t["underlying"])
+
+        quotes = self.feed.fetch_contract_quotes(list(dict.fromkeys(syms_to_quote))) if syms_to_quote else {}
+        spots = self.feed.fetch_spot_ltps(list(dict.fromkeys(spot_underlyings))) if spot_underlyings else {}
+
+        enriched: List[Dict[str, Any]] = []
+        total_unr = 0.0
+        capital_used = 0.0
+
+        for t in open_trades:
+            entry_p = float(t["entry_price"])
+            qty = int(t["quantity"])
+            short_sym = t.get("short_contract")
+            if short_sym:
+                mark, _ = _spread_net_mark_from_quotes(
+                    quotes.get(t["symbol"]),
+                    quotes.get(short_sym),
+                    fallback_net=entry_p,
+                    fallback_short=float(t.get("short_entry_price") or 0.0),
+                )
+            else:
+                q = quotes.get(t["symbol"]) or {}
+                mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or entry_p)
+
+            unr = round((mark - entry_p) * qty, 2)
+            total_unr += unr
+            capital_used += entry_p * qty
+            enriched.append({
+                **t,
+                "live_mark": round(mark, 2),
+                "live_spot": spots.get(t["underlying"]),
+                "unrealized_pnl_inr": unr,
+                "unrealized_pct": round(((mark - entry_p) / max(0.05, entry_p)) * 100.0, 2),
+            })
+
+        from armed_triggers import list_triggers
+        active_triggers = list_triggers(active_only=True)
+        summary = self.ledger.get_summary()
+        today_realized = self.ledger.get_today_pnl()
+
+        return {
+            "venue": self.policy.target_venue,
+            "open_trades": enriched,
+            "total_unrealized_pnl_inr": round(total_unr, 2),
+            "today_realized_pnl_inr": today_realized,
+            "capital_deployed_inr": round(capital_used, 2),
+            "remaining_budget_inr": round(max(0.0, self.policy.demat_budget_inr - capital_used), 2),
+            "active_armed_triggers": len(active_triggers),
+            "armed_triggers": active_triggers,
+            "recent_decisions": self.ledger.get_recent_cio_decisions(limit=8),
+            "ledger_summary": summary,
+        }
+
+    # ------------------------------------------------------------------
+    # 9. Concise Agent-Readable Formatters
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _format_morning_prep(prep: Dict[str, Any]) -> str:
+        desk = prep.get("desk", {})
+        s = prep.get("session", {})
+        cands = prep.get("varuma", {}).get("candidates") or []
+        lines = [
+            f"=== MORNING PREP ({s.get('date_ist')} {s.get('hhmm_ist')} IST | {s.get('expiry_regime')}) ===",
+            f"Desk Macro: {desk.get('macro_regime')} | VIX: {desk.get('india_vix')} | Nifty: {desk.get('nifty_ltp')} | BNF: {desk.get('banknifty_ltp')} | Desk Open: {desk.get('open_desk_symbols')}",
+            f"Top Varuma Candidates ({len(cands)}): " + ", ".join(f"{c['symbol']}({c.get('direction')},{c.get('conviction_score')})" for c in cands[:6]),
+            f"Screener Top ({len(prep.get('screener', {}).get('top_candidates') or [])}): " + ", ".join(str(x.get('symbol')) for x in (prep.get('screener', {}).get('top_candidates') or [])[:6]),
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_briefing(b: Dict[str, Any]) -> str:
+        s = b["session"]
+        dm = b["desk_macro"]
+        mb = b["market_breadth"]
+        ps = b["portfolio_summary"]
+        lines = [
+            f"=== TRADER BRIEFING ({s['hhmm_ist']} IST | {s['phase']} | EOD={s['eod_square_off_hhmm']}) ===",
+            f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']})",
+            f"Book: Open={ps['open_count']} | Unrealized=₹{ps['unrealized_pnl']} | Today Realized=₹{ps['today_realized_pnl']} | Triggers={ps['active_triggers']} | Alerts={ps['unread_alerts']}",
+        ]
+        for bucket_name, items in (("COILED_READY", b.get("coiled_ready") or []), ("FLOW_BREAKOUT", b.get("flow_breakouts") or [])):
+            if items:
+                lines.append(f"-- {bucket_name} --")
+                for st in items[:4]:
+                    rec = (st.get("contracts", {}).get("recommended") or [{}])[0]
+                    sens = st.get("sensibull") or {}
+                    lines.append(
+                        f"  {st['symbol']} [{st['bias']}] score={st['score']} spot={st['spot']} ({st['chg_pct']:+}%) "
+                        f"W_atr={st['technicals']['ribbon_width_atr']} Zvw={st['technicals']['z_vwap']} "
+                        f"GEX={st['gex_nuvama']['gex_regime']} Walls={sens.get('put_wall')}/{sens.get('call_wall')} "
+                        f"Best={rec.get('tradingsymbol','-')} @₹{rec.get('premium','-')} (3xHurdle={rec.get('hurdle_3x_pts','-')})"
+                    )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_symbol_inspection(st: Dict[str, Any]) -> str:
+        barriers = st.get("spot_barriers", {})
+        sens = st.get("sensibull") or {}
+        gex = st.get("gex_nuvama") or {}
+        lines = [
+            f"=== INSPECT {st['symbol']} ({st['setup_type']} | Bias={st['bias']} | Score={st['score']}) ===",
+            f"Spot: {st['spot']} ({st['chg_pct']:+}%) | VWAP: {st['vwap']} | 5m ATR: {st['atr_5m']} | Lot: {st['lot_size']} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
+            f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={st['technicals']['ribbon_width_atr']} | Z_vwap={st['technicals']['z_vwap']}",
+            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')})",
+        ]
+        for c in (st.get("contracts", {}).get("recommended") or [])[:2]:
+            lines.append(
+                f"  Opt {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['premium']} spread={c['spread_pct']}% IV={c['iv']} Δ={c['delta']} 1Lot=₹{c['ticket_1lot_inr']} 3xHurdle={c['hurdle_3x_pts']}pts"
+            )
+        return "\n".join(lines)
+
+
+_DEFAULT_COCKPIT: Optional[TraderCockpit] = None
+
+
+def get_cockpit() -> TraderCockpit:
+    global _DEFAULT_COCKPIT
+    if _DEFAULT_COCKPIT is None:
+        _DEFAULT_COCKPIT = TraderCockpit()
+    return _DEFAULT_COCKPIT

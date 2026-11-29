@@ -131,9 +131,78 @@ class NseOfficialMcpClient:
         """Queries official open bell brief via cm_get_open_bell on official NSE live server."""
         return self.call_tool(self.CM_LIVE_URL, "cm_get_open_bell", {})
 
+    def get_call_auction(self, limit: int = 100, symbol_filter: str = "") -> Optional[Dict[str, Any]]:
+        """Queries pre-open call auction leaders via cm_get_call_auction_stocks."""
+        return self.call_tool(
+            self.CM_LIVE_URL,
+            "cm_get_call_auction_stocks",
+            {"limit": limit, "symbolFilter": symbol_filter},
+        )
+
+    def get_live_indices(self, group: str = "sectoral", name_filter: str = "") -> Optional[Dict[str, Any]]:
+        """Queries live NSE sectoral/broad indices via cm_get_live_indices."""
+        return self.call_tool(
+            self.CM_LIVE_URL,
+            "cm_get_live_indices",
+            {"group": group, "nameFilter": name_filter},
+        )
+
+    def get_market_movers(self, index_name: str = "", limit: int = 20) -> Optional[Dict[str, Any]]:
+        """Queries live NSE gainers/losers via nse_get_market_movers."""
+        return self.call_tool(
+            self.CM_LIVE_URL,
+            "nse_get_market_movers",
+            {"indexName": index_name, "limit": limit},
+        )
+
     def get_52w_range(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Queries 52-week high/low range via get_52_week_high_low on official NSE Bhavcopy server."""
         return self.call_tool(self.BHAVCOPY_URL, "get_52_week_high_low", {"symbol": symbol.upper().strip()})
+
+    def get_index_movers(self, date: str = "today", period: str = "1D", n: int = 15, scope: str = "equity") -> Optional[Dict[str, Any]]:
+        """Queries top gaining and losing NSE indices via get_index_movers."""
+        return self.call_tool(
+            self.BHAVCOPY_URL,
+            "get_index_movers",
+            {"date": date, "period": period, "n": n, "scope": scope},
+        )
+
+    def get_stock_vs_index(self, symbol: str, index_name: str = "Nifty 50", months: int = 3, date: str = "today") -> Optional[Dict[str, Any]]:
+        """Queries relative strength vs benchmark index via get_stock_vs_index."""
+        return self.call_tool(
+            self.BHAVCOPY_URL,
+            "get_stock_vs_index",
+            {"symbol": symbol.upper().strip(), "indexName": index_name, "months": months, "date": date},
+        )
+
+    def get_volume_analysis(self, symbol: str, days: int = 20) -> Optional[Dict[str, Any]]:
+        """Queries NSE delivery/volume profile via get_volume_analysis."""
+        return self.call_tool(
+            self.BHAVCOPY_URL,
+            "get_volume_analysis",
+            {"symbol": symbol.upper().strip(), "days": days},
+        )
+
+    def get_corporate_actions(self, symbol: str, from_date: str = "", to_date: str = "") -> Optional[Dict[str, Any]]:
+        """Queries dividends/splits/bonus/rights via get_corporate_actions."""
+        args: Dict[str, Any] = {
+            "symbol": symbol.upper().strip(),
+            "fromDate": from_date or "2024-01-01",
+            "toDate": to_date or "today",
+        }
+        return self.call_tool(self.BHAVCOPY_URL, "get_corporate_actions", args)
+
+    def get_volatility(self, symbol: str, days: int = 30) -> Optional[Dict[str, Any]]:
+        """Queries historical realized volatility via get_volatility."""
+        return self.call_tool(
+            self.BHAVCOPY_URL,
+            "get_volatility",
+            {"symbol": symbol.upper().strip(), "days": days},
+        )
+
+    def get_market_mood(self, date: str = "today") -> Optional[Dict[str, Any]]:
+        """Queries NSE Bhavcopy market mood summary via get_market_mood."""
+        return self.call_tool(self.BHAVCOPY_URL, "get_market_mood", {"date": date})
 
 
 @dataclass
@@ -204,6 +273,7 @@ class VarumaEngine:
         Path("/home/vvd/prakash/Trading-System/SmartTrading/data/by_date"),
         Path("/home/vvd/prakash/Trading-System/SmartTrading/desk/desk/data/by_date"),
         Path("/home/vvd/prakash/Trading-System/SmartTrading/desk/data/by_date"),
+        Path("/home/vvd/prakash/Trading-System/common/data/by_date"),
     ]
 
     DEFAULT_AI_RUNTIME = Path("/home/vvd/prakash/AI-Trading/ai/runtime")

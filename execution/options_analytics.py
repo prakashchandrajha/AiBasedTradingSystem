@@ -28,6 +28,8 @@ class OptionStrikeData:
     call_ask: float = 0.0
     put_bid: float = 0.0
     put_ask: float = 0.0
+    call_prev_close: float = 0.0
+    put_prev_close: float = 0.0
 
 
 @dataclass

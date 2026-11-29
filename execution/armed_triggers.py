@@ -336,13 +336,17 @@ def evaluate_triggers_against_quotes(
         tid = str(trg["trigger_id"])
         sym = str(trg["symbol"])
         try:
+            sl_val = trg.get("stop_loss_option")
+            if sl_val is None and long_ask > 0.0:
+                sl_val = round(max(0.05, long_ask * 0.70), 2)
+
             exec_res = entry_executor(
                 symbol=sym,
                 direction=str(trg["direction"]),
                 contract=str(trg.get("contract") or ""),
                 short_contract=str(trg.get("short_contract") or "") or None,
                 lots=int(trg["lots"]),
-                stop_loss_option=trg.get("stop_loss_option"),
+                stop_loss_option=sl_val,
                 spot_stop_loss=trg.get("spot_stop_loss"),
                 target_option=trg.get("target_option"),
                 thesis=f"[ARMED_TRIGGER {tid} @ spot {trg.get('triggered_spot')}] {trg.get('thesis', '')}".strip(),

@@ -563,7 +563,9 @@ class ScreenerBridgeState:
                 "extension_connected": self.is_extension_connected(),
                 "last_extension_poll_age_s": poll_age,
                 "pending_jobs": pending,
+                "pending": pending,
                 "completed_jobs": done,
+                "results": done,
                 "intel_path": str(self.intel_path),
             }
 

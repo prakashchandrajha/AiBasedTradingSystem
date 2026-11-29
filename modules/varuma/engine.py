@@ -285,6 +285,29 @@ class VarumaSelectionResult:
             "generated_at": self.generated_at,
         }
 
+    @property
+    def top_candidates(self) -> List[VarumaCandidate]:
+        return self.candidates
+
+    @property
+    def status(self) -> str:
+        return "OK" if self.candidates else "NO_QUALIFIED_CANDIDATES"
+
+    @property
+    def regime(self) -> str:
+        return self.macro_regime
+
+    @property
+    def formatted_report(self) -> str:
+        lines = [
+            f"=== VARUMA INSTITUTIONAL PRE-MARKET ({self.trading_date}) ===",
+            f"Macro Regime: {self.macro_regime} ({self.macro_primary_bias})",
+            f"Scanned: {self.total_scanned} | Qualified: {self.total_qualified}",
+            f"Bullish Hopper: {', '.join(self.bullish_hopper_pool[:5]) or 'NONE'}",
+            f"Bearish Hopper: {', '.join(self.bearish_hopper_pool[:5]) or 'NONE'}",
+        ]
+        return "\n".join(lines)
+
 
 class VarumaEngine:
     """
@@ -535,6 +558,7 @@ class VarumaEngine:
         top_n: int = 10,
         fno_only: bool = True,
         enable_mcp_enrichment: bool = False,
+        **kwargs: Any,
     ) -> VarumaSelectionResult:
         """
         Executes the Varuma Institutional Selection pipeline.
@@ -677,6 +701,60 @@ class VarumaEngine:
                         reasons=reasons,
                     )
                 )
+
+        # Fallback if candidates empty: query live Official NSE MCP Call Auction stocks when permitted
+        if not candidates and kwargs.get("allow_live_call_auction", False) and self.mcp_client is not None:
+            try:
+                auc_res = self.mcp_client.get_call_auction(limit=30)
+                stocks = auc_res.get("stocks") if isinstance(auc_res, dict) else []
+                for st in (stocks or []):
+                    sym = str(st.get("symbol") or "").strip().upper()
+                    if not sym or sym in scanned_symbols:
+                        continue
+                    scanned_symbols.add(sym)
+                    scanned_count += 1
+                    ltp = float(st.get("lastTradedPrice") or st.get("openPrice") or 0.0)
+                    close = float(st.get("preClosePrice") or ltp)
+                    if ltp <= 0 or close <= 0:
+                        continue
+                    chg_pct = float(st.get("pChange") or (((ltp - close) / close) * 100.0))
+                    vol = int(st.get("totalTradedVolume") or 0)
+                    val_cr = (vol * ltp) / 10_000_000.0
+
+                    score, bias, buildup_state, reasons = self.compute_conviction(
+                        delivery_pct=50.0,
+                        delivery_val_cr=max(val_cr, 15.0),
+                        gap_pct=chg_pct,
+                        ato_imbalance=0.20 if chg_pct > 0 else -0.20,
+                        ato_val_cr=1.0,
+                        macro_bias=macro_primary_bias,
+                        in_fno_ban=sym in fno_ban_set,
+                        is_earnings_day=sym in self.today_event_blacklist,
+                    )
+                    candidates.append(
+                        VarumaCandidate(
+                            symbol=sym,
+                            close_price=round(close, 2),
+                            iep_price=round(ltp, 2),
+                            gap_pct=round(chg_pct, 2),
+                            deliverable_qty=vol,
+                            delivery_pct=50.0,
+                            delivery_value_cr=round(val_cr, 2),
+                            ato_buy_qty=vol // 2 if chg_pct > 0 else 0,
+                            ato_sell_qty=vol // 2 if chg_pct < 0 else 0,
+                            ato_imbalance=0.20 if chg_pct > 0 else -0.20,
+                            ato_value_cr=1.0,
+                            pre_open_volume=vol,
+                            in_fno_ban=sym in fno_ban_set,
+                            delivery_quality="NORMAL",
+                            directional_bias=bias,
+                            fno_buildup_state=buildup_state,
+                            conviction_score=score,
+                            reasons=reasons,
+                        )
+                    )
+            except Exception as exc:
+                logger.debug("Failed MCP call auction fallback in Varuma: %s", exc)
 
         # Filter out banned symbols and earnings day event blackouts from active hopper pools
         active_candidates = [

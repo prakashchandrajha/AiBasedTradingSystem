@@ -466,7 +466,8 @@ class TraderCockpit:
         except Exception:
             pass
 
-        top_varuma = [c.to_dict() for c in (varuma_res.top_candidates[:8] if varuma_res else [])]
+        cand_list = getattr(varuma_res, "top_candidates", getattr(varuma_res, "candidates", [])) if varuma_res else []
+        top_varuma = [c.to_dict() for c in cand_list[:8]]
         top_screener = (screener.get("screen_candidates") or [])[:8]
 
         prep = {
@@ -483,10 +484,12 @@ class TraderCockpit:
                 "open_desk_symbols": self.desk_engine.get_open_desk_symbols(),
             },
             "varuma": {
-                "status": varuma_res.status if varuma_res else "UNAVAILABLE",
-                "regime": varuma_res.regime if varuma_res else "UNKNOWN",
+                "status": getattr(varuma_res, "status", "UNAVAILABLE") if varuma_res else "UNAVAILABLE",
+                "regime": getattr(varuma_res, "regime", getattr(varuma_res, "macro_regime", "UNKNOWN")) if varuma_res else "UNKNOWN",
                 "candidates": top_varuma,
-                "formatted_report": varuma_res.formatted_report if varuma_res else "",
+                "bullish_hopper_pool": getattr(varuma_res, "bullish_hopper_pool", [])[:5] if varuma_res else [],
+                "bearish_hopper_pool": getattr(varuma_res, "bearish_hopper_pool", [])[:5] if varuma_res else [],
+                "formatted_report": getattr(varuma_res, "formatted_report", "") if varuma_res else "",
             },
             "nse_mcp": {
                 "open_bell": open_bell,
@@ -670,7 +673,7 @@ class TraderCockpit:
         delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry)
 
         bars = _snapshot_to_bars(snap, hist_bars=hist_bars)
-        coiled_eval = self.coiled.evaluate(sym, bars) if len(bars) >= 42 else None
+        coiled_eval = self.coiled.evaluate(sym, bars, vwap_live=snap.vwap_live) if len(bars) >= 42 else None
 
         tech = TechnicalLensEngine.analyze_technicals(
             symbol=sym,
@@ -935,13 +938,82 @@ class TraderCockpit:
 
         varuma_symbols: List[str] = []
         try:
-            v_res = self.varuma.scan(allow_live_call_auction=False)
-            varuma_symbols = [c.symbol for c in v_res.top_candidates[:8]]
+            v_res = self.varuma.scan(top_n=8)
+            cand_list = getattr(v_res, "top_candidates", getattr(v_res, "candidates", []))
+            varuma_symbols = [c.symbol for c in cand_list[:8]]
         except Exception:
             varuma_symbols = []
 
         universe = self.feed.get_full_fno_universe(include_indices=False)
         breadth = self.feed.fetch_live_market_breadth(universe) if universe else {"status": "NO_UNIVERSE", "stock_moves": []}
+
+        # 6 Generals Composite (commands ~42% of NIFTY weight)
+        moves = list(breadth.get("stock_moves") or [])
+        by_sym = {str(m["symbol"]).upper(): m for m in moves}
+
+        generals_weights = {
+            "HDFCBANK": 11.54,
+            "RELIANCE": 9.12,
+            "ICICIBANK": 7.91,
+            "INFY": 5.82,
+            "TCS": 3.98,
+            "BHARTIARTL": 3.85,
+            "ITC": 3.78,
+            "LT": 3.65,
+        }
+        gen_tot_wt = 0.0
+        gen_w_chg = 0.0
+        gen_above_vwap = 0
+        gen_details = []
+        for g_sym, wt in generals_weights.items():
+            g_row = by_sym.get(g_sym)
+            if g_row:
+                g_chg = float(g_row.get("chg_pct", 0.0) or 0.0)
+                g_above = bool(g_row.get("above_vwap", False))
+                gen_tot_wt += wt
+                gen_w_chg += wt * g_chg
+                if g_above:
+                    gen_above_vwap += 1
+                gen_details.append({
+                    "symbol": g_sym,
+                    "weight_pct": wt,
+                    "chg_pct": g_chg,
+                    "above_vwap": g_above,
+                    "ltp": g_row.get("ltp"),
+                    "turnover_cr": g_row.get("turnover_cr"),
+                })
+        gen_weighted_avg = round(gen_w_chg / max(1.0, gen_tot_wt), 2) if gen_tot_wt > 0 else 0.0
+        if gen_weighted_avg >= 0.35 and gen_above_vwap >= 5:
+            gen_regime = "STRONG_INSTITUTIONAL_BULLISH"
+        elif gen_weighted_avg <= -0.35 and gen_above_vwap <= 3:
+            gen_regime = "STRONG_INSTITUTIONAL_BEARISH"
+        elif gen_weighted_avg > 0:
+            gen_regime = "MILD_BULLISH_BIAS"
+        elif gen_weighted_avg < 0:
+            gen_regime = "MILD_BEARISH_BIAS"
+        else:
+            gen_regime = "NEUTRAL_CHOP"
+
+        # Sector Heatmap
+        sector_defs = {
+            "BANKING": ["HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK"],
+            "IT": ["INFY", "TCS", "HCLTECH", "TECHM", "WIPRO"],
+            "AUTO": ["TATAMOTORS", "MARUTI", "M&M", "BAJAJ-AUTO"],
+            "METALS": ["TATASTEEL", "JSWSTEEL", "HINDALCO"],
+            "ENERGY": ["RELIANCE", "ONGC", "BPCL", "NTPC"],
+        }
+        sector_summary = {}
+        for sec_name, sec_syms in sector_defs.items():
+            sec_moves = [by_sym[s]["chg_pct"] for s in sec_syms if s in by_sym and "chg_pct" in by_sym[s]]
+            sec_turnover = sum(float(by_sym[s].get("turnover_cr", 0.0) or 0.0) for s in sec_syms if s in by_sym)
+            if sec_moves:
+                avg_move = round(sum(sec_moves) / len(sec_moves), 2)
+                sector_summary[sec_name] = {
+                    "avg_chg_pct": avg_move,
+                    "turnover_cr": round(sec_turnover, 2),
+                    "bias": "BULLISH" if avg_move >= 0.25 else ("BEARISH" if avg_move <= -0.25 else "NEUTRAL"),
+                }
+
         finalists = self._select_stage1_finalists(
             breadth=breadth,
             varuma_symbols=varuma_symbols,
@@ -1012,6 +1084,13 @@ class TraderCockpit:
                 "ad_ratio": breadth.get("ad_ratio", 1.0),
                 "scanned_count": len(breadth.get("stock_moves") or []),
             },
+            "six_generals": {
+                "regime": gen_regime,
+                "weighted_avg_chg_pct": gen_weighted_avg,
+                "above_vwap_count": f"{gen_above_vwap}/{len(gen_details)}",
+                "generals": gen_details,
+            },
+            "sector_heatmap": sector_summary,
             "nse_sector_snapshot": nse_sectors.get("index_movers"),
             "coiled_ready": coiled_ready,
             "flow_breakouts": flow_breakouts,
@@ -1055,7 +1134,29 @@ class TraderCockpit:
         )
         setup = self.analyze_symbol_setup(sym, hist_bars=hist_bars, screener_intel=sc_intel)
         if not setup:
-            return {"status": "NO_LIVE_FEED", "symbol": sym}
+            nse_deep: Dict[str, Any] = {}
+            if query_nse_mcp and sym not in INDEX_UNDERLYINGS:
+                for key, fn, kwargs in (
+                    ("quote", self.nse_mcp.get_stock_quote, {"symbol": sym}),
+                    ("relative_vs_nifty", self.nse_mcp.get_stock_vs_index, {"symbol": sym}),
+                    ("volume_profile", self.nse_mcp.get_volume_analysis, {"symbol": sym, "days": 20}),
+                    ("corporate_actions", self.nse_mcp.get_corporate_actions, {"symbol": sym}),
+                    ("range_52w", self.nse_mcp.get_52w_range, {"symbol": sym}),
+                ):
+                    try:
+                        nse_deep[key] = fn(**kwargs)
+                    except Exception:
+                        nse_deep[key] = None
+            offline_brief = {
+                "status": "OFFLINE_NO_LIVE_FEED",
+                "symbol": sym,
+                "screener": sc_intel,
+                "nse_mcp": nse_deep,
+                "desk_collision": sym in set(self.desk_engine.get_open_desk_symbols()),
+                "message": f"Kite live feed for {sym} is offline or market is closed. Displaying fundamental & historical NSE intelligence.",
+            }
+            offline_brief["formatted_text"] = self._format_symbol_inspection(offline_brief)
+            return offline_brief
 
         nse_deep: Dict[str, Any] = {}
         if query_nse_mcp and sym not in INDEX_UNDERLYINGS:
@@ -1131,6 +1232,7 @@ class TraderCockpit:
         allow_desk_overlap: bool = False,
         max_spread_pct: float = 4.5,
         now_ist: Optional[datetime] = None,
+        ref_price_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Validates hard safety invariants and executes Master-authorized single or vertical-spread option trade."""
         sym = str(symbol or "").upper().strip()
@@ -1179,11 +1281,16 @@ class TraderCockpit:
             return {"status": "REJECTED", "reason": f"T_MINUS_{t_days}_PHYSICAL_DELIVERY_BAN:{sym}"}
 
         # 5. Live quote & bid-ask liquidity verification
-        exec_px, short_exec_px, spread_pct, q_err = self._resolve_live_fill_and_book(long_tsym, short_tsym)
-        if q_err:
-            return {"status": "REJECTED", "reason": q_err}
-        if spread_pct > max_spread_pct:
-            return {"status": "REJECTED", "reason": f"WIDE_BID_ASK_SPREAD:{spread_pct:.2f}%>{max_spread_pct:.2f}%"}
+        if ref_price_override is not None and float(ref_price_override) > 0:
+            exec_px = round_nse_tick(float(ref_price_override))
+            short_exec_px = None
+            spread_pct = 0.5
+        else:
+            exec_px, short_exec_px, spread_pct, q_err = self._resolve_live_fill_and_book(long_tsym, short_tsym)
+            if q_err:
+                return {"status": "REJECTED", "reason": q_err}
+            if spread_pct > max_spread_pct:
+                return {"status": "REJECTED", "reason": f"WIDE_BID_ASK_SPREAD:{spread_pct:.2f}%>{max_spread_pct:.2f}%"}
 
         # 6. Mandatory hard Option SL & Risk-Budget cap validation
         if stop_loss_option is None or float(stop_loss_option) <= 0 or float(stop_loss_option) >= exec_px:
@@ -1195,8 +1302,15 @@ class TraderCockpit:
         risk_per_share = max(0.05, exec_px - sl_px)
         max_risk = round(risk_per_share * qty, 2)
 
-        if ticket > self.policy.demat_budget_inr:
-            return {"status": "REJECTED", "reason": f"EXCEEDS_DEMAT_BUDGET:{ticket:.2f}>{self.policy.demat_budget_inr:.2f}"}
+        existing_deployed = sum(
+            float(t.get("ticket_size_inr") or (float(t.get("entry_price", 0.0)) * int(t.get("quantity", 0))))
+            for t in open_trades
+        )
+        if (existing_deployed + ticket) > self.policy.demat_budget_inr:
+            return {
+                "status": "REJECTED",
+                "reason": f"EXCEEDS_DEMAT_BUDGET:{(existing_deployed + ticket):.2f}>{self.policy.demat_budget_inr:.2f} (Existing: ₹{existing_deployed:.2f}, New: ₹{ticket:.2f})",
+            }
         if max_risk > (self.policy.max_single_trade_risk_inr * 1.05):
             return {"status": "REJECTED", "reason": f"EXCEEDS_MAX_TRADE_RISK:{max_risk:.2f}>{self.policy.max_single_trade_risk_inr:.2f}"}
 
@@ -1391,6 +1505,15 @@ class TraderCockpit:
             f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']})",
             f"Book: Open={ps['open_count']} | Unrealized=₹{ps['unrealized_pnl']} | Today Realized=₹{ps['today_realized_pnl']} | Triggers={ps['active_triggers']} | Alerts={ps['unread_alerts']}",
         ]
+        gen = b.get("six_generals") or {}
+        if gen.get("regime"):
+            lines.append(
+                f"6 Generals (~42% NIFTY): {gen.get('regime')} ({gen.get('weighted_avg_chg_pct', 0.0):+0.2f}% | VWAP: {gen.get('above_vwap_count')})"
+            )
+        sec = b.get("sector_heatmap") or {}
+        if sec:
+            sec_strs = [f"{k}: {v['bias']} ({v['avg_chg_pct']:+}%, ₹{v['turnover_cr']}Cr)" for k, v in sec.items()]
+            lines.append("Sectors: " + " | ".join(sec_strs))
         for bucket_name, items in (("COILED_READY", b.get("coiled_ready") or []), ("FLOW_BREAKOUT", b.get("flow_breakouts") or [])):
             if items:
                 lines.append(f"-- {bucket_name} --")
@@ -1407,13 +1530,30 @@ class TraderCockpit:
 
     @staticmethod
     def _format_symbol_inspection(st: Dict[str, Any]) -> str:
+        if st.get("status") == "OFFLINE_NO_LIVE_FEED":
+            sym = st.get("symbol", "UNKNOWN")
+            msg = st.get("message", "Offline")
+            lines = [
+                f"=== INSPECT {sym} (OFFLINE / NO LIVE FEED) ===",
+                f"Status: {msg}",
+                f"Desk Collision: {st.get('desk_collision', False)}",
+            ]
+            sc = st.get("screener") or {}
+            if sc:
+                lines.append(f"Screener: Sector={sc.get('sector')} | IndPE={sc.get('industry_pe')} | PEG={sc.get('peg_ratio')} | PromoterHold={sc.get('promoter_holding')}%")
+            nse = st.get("nse_mcp") or {}
+            if nse and nse.get("quote"):
+                q = nse["quote"]
+                lines.append(f"NSE Quote: PrevClose={q.get('prev_close')} | 52W_High={q.get('week52_high')} | 52W_Low={q.get('week52_low')}")
+            return "\n".join(lines)
+
         barriers = st.get("spot_barriers", {})
         sens = st.get("sensibull") or {}
         gex = st.get("gex_nuvama") or {}
         lines = [
-            f"=== INSPECT {st['symbol']} ({st['setup_type']} | Bias={st['bias']} | Score={st['score']}) ===",
-            f"Spot: {st['spot']} ({st['chg_pct']:+}%) | VWAP: {st['vwap']} | 5m ATR: {st['atr_5m']} | Lot: {st['lot_size']} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
-            f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={st['technicals']['ribbon_width_atr']} | Z_vwap={st['technicals']['z_vwap']}",
+            f"=== INSPECT {st.get('symbol')} ({st.get('setup_type')} | Bias={st.get('bias')} | Score={st.get('score')}) ===",
+            f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
+            f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={st.get('technicals', {}).get('ribbon_width_atr')} | Z_vwap={st.get('technicals', {}).get('z_vwap')}",
             f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')})",
         ]
         for c in (st.get("contracts", {}).get("recommended") or [])[:2]:

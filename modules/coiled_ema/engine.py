@@ -122,6 +122,7 @@ class CoiledEmaEngine:
         symbol: str,
         bars: List[CandleBar],
         tick_size: float = 0.05,
+        vwap_live: Optional[float] = None,
     ) -> Optional[CoiledEmaEvaluation]:
         """
         Evaluates 9/20/40 ribbon compression, VWAP confinement, and fan slopes on 5m bars.
@@ -153,7 +154,7 @@ class CoiledEmaEngine:
 
         # ATR & VWAP
         atr = self.calculate_atr(bars, period=14)
-        vwap = self.calculate_vwap(bars)
+        vwap = float(vwap_live) if (vwap_live is not None and float(vwap_live) > 0) else self.calculate_vwap(bars)
 
         # Volatility Normalizer
         norm_vol = max(atr, 0.001 * spot)

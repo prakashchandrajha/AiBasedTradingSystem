@@ -248,7 +248,21 @@ class DeskTelemetryEngine:
         ts = float(raw_data.get("timestamp", raw_data.get("ts", 0.0)) or 0.0)
         if ts <= 0:
             return None
-        age = max(0.0, round(now - ts, 3))
+
+        age_ts = max(0.0, round(now - ts, 3))
+        if "shm_age_sec" in raw_data:
+            shm_age = float(raw_data.get("shm_age_sec", 999.0) or 999.0)
+            is_live = bool(raw_data.get("is_market_live", False))
+            if not is_live or shm_age > self.max_pulse_age_seconds:
+                is_fresh = False
+                age = max(shm_age, age_ts)
+            else:
+                age = min(shm_age, age_ts)
+                is_fresh = age <= self.max_pulse_age_seconds
+        else:
+            age = age_ts
+            is_fresh = age <= self.max_pulse_age_seconds
+
         vix = float(raw_data.get("india_vix", raw_data.get("vix", 14.5)) or 14.5)
         nifty = float(raw_data.get("nifty_ltp", raw_data.get("spot", 0.0)) or 0.0)
         bnf = float(raw_data.get("banknifty_ltp", raw_data.get("bnf_spot", 0.0)) or 0.0)
@@ -259,7 +273,7 @@ class DeskTelemetryEngine:
             timestamp=ts,
             iso_time=datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).isoformat(),
             age_seconds=age,
-            is_fresh=age <= self.max_pulse_age_seconds,
+            is_fresh=is_fresh,
             nifty_ltp=nifty,
             banknifty_ltp=bnf,
             india_vix=vix,

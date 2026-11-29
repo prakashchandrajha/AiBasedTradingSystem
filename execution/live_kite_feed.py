@@ -21,10 +21,11 @@ from zoneinfo import ZoneInfo
 
 AI_DIR = Path(__file__).resolve().parent
 ROOT_DIR = AI_DIR.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-if str(AI_DIR) not in sys.path:
-    sys.path.insert(0, str(AI_DIR))
+REPO_ROOT = ROOT_DIR.parent
+
+for p in (str(REPO_ROOT), str(ROOT_DIR), str(AI_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 try:
     from common.connector.desk_bridge import DeskBridge as SmartTradingBridge
@@ -32,7 +33,11 @@ except ImportError:
     try:
         from connector.smart_trading_bridge import SmartTradingBridge
     except ImportError:
-        SmartTradingBridge = Any  # type: ignore
+        class SmartTradingBridge:  # type: ignore
+            def get_kite_session(self) -> dict:
+                return {}
+            def get_master_instruments_path(self) -> Path:
+                return Path("/tmp/instruments.json")
 
 from options_analytics import OptionStrikeData
 
@@ -136,14 +141,29 @@ class LiveKiteFeed:
             pass
 
     def _load_credentials(self) -> Tuple[str, str]:
-        api_key, access_token, _ = self.bridge.get_session_credentials()
+        if hasattr(self.bridge, "get_kite_session"):
+            try:
+                sess = self.bridge.get_kite_session() or {}
+                api_key = str(sess.get("api_key") or os.environ.get("KITE_API_KEY") or "")
+                access_token = str(sess.get("access_token") or os.environ.get("KITE_ACCESS_TOKEN") or "")
+                if api_key and access_token:
+                    return api_key, access_token
+            except Exception:
+                pass
+        if hasattr(self.bridge, "get_session_credentials"):
+            try:
+                creds = self.bridge.get_session_credentials()
+                if isinstance(creds, (list, tuple)) and len(creds) >= 2:
+                    return str(creds[0] or ""), str(creds[1] or "")
+            except Exception:
+                pass
+        api_key = os.environ.get("KITE_API_KEY", "")
+        access_token = os.environ.get("KITE_ACCESS_TOKEN", "")
         return api_key, access_token
 
     def _ensure_kite(self):
         if self._kite is not None:
             return self._kite
-        if self._kite_init_error:
-            return None
 
         try:
             from kiteconnect import KiteConnect
@@ -160,6 +180,7 @@ class LiveKiteFeed:
             kite = KiteConnect(api_key=api_key, timeout=6)
             kite.set_access_token(access_token)
             self._kite = kite
+            self._kite_init_error = None
             return self._kite
         except Exception as exc:
             self._kite_init_error = f"KiteConnect init failed: {exc}"
@@ -170,12 +191,36 @@ class LiveKiteFeed:
             return bool(self._nfo_opts)
 
         today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-        inst_path = self.bridge.get_instruments_path(today_str)
-        if inst_path is None or not inst_path.exists():
+        inst_path = None
+        if hasattr(self.bridge, "get_master_instruments_path"):
+            try:
+                inst_path = self.bridge.get_master_instruments_path()
+            except Exception:
+                inst_path = None
+        elif hasattr(self.bridge, "get_instruments_path"):
+            try:
+                inst_path = self.bridge.get_instruments_path(today_str)
+            except TypeError:
+                inst_path = self.bridge.get_instruments_path()
+            except Exception:
+                inst_path = None
+
+        if inst_path is None or not Path(inst_path).exists():
+            for cand in [
+                ROOT_DIR / "common" / "data" / "instruments.json",
+                ROOT_DIR / "SmartTrading" / "data" / "instruments.json",
+                Path("/home/vvd/prakash/Trading-System/common/data/instruments.json"),
+                Path("/home/vvd/prakash/Trading-System/SmartTrading/data/instruments.json"),
+            ]:
+                if cand.exists():
+                    inst_path = cand
+                    break
+
+        if inst_path is None or not Path(inst_path).exists():
             return False
 
         try:
-            payload = json.loads(inst_path.read_text(encoding="utf-8"))
+            payload = json.loads(Path(inst_path).read_text(encoding="utf-8"))
             raw_list = payload.get("raw", payload) if isinstance(payload, dict) else payload
             if not isinstance(raw_list, list):
                 return False
@@ -199,7 +244,8 @@ class LiveKiteFeed:
                     by_name_exp.setdefault(name, {}).setdefault(exp, []).append(item)
 
             for sym, exp_dict in by_name_exp.items():
-                nearest = min(exp_dict.keys())
+                sorted_expiries = sorted(exp_dict.keys())
+                nearest = sorted_expiries[0]
                 contracts = exp_dict[nearest]
                 self._nfo_opts[sym] = exp_dict
                 self._nearest_expiry[sym] = nearest
@@ -222,15 +268,21 @@ class LiveKiteFeed:
             self._instruments_loaded = True
             return False
 
-    def get_symbol_meta(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Returns real expiry, lot size, strike step, DTE, and spot metadata from instruments.json."""
+    def get_symbol_meta(self, symbol: str, target_expiry: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Returns real expiry, lot size, strike step, DTE, next expiry, and spot metadata from instruments.json."""
         sym = symbol.upper()
         if not self._ensure_instruments() or sym not in self._nfo_opts:
             return None
 
+        exp_dict = self._nfo_opts[sym]
+        sorted_exp = sorted(exp_dict.keys())
+        if target_expiry and target_expiry in exp_dict:
+            expiry_str = target_expiry
+        else:
+            expiry_str = self._nearest_expiry.get(sym) or sorted_exp[0]
+
         spot_sym = INDEX_SPOT_MAP[sym][0] if sym in INDEX_SPOT_MAP else f"NSE:{sym}"
         spot_tok = self._spot_tokens.get(spot_sym) or (INDEX_SPOT_MAP[sym][1] if sym in INDEX_SPOT_MAP else None)
-        expiry_str = self._nearest_expiry[sym]
         today_d = datetime.datetime.now(IST).date()
         try:
             exp_d = datetime.date.fromisoformat(expiry_str)
@@ -238,14 +290,23 @@ class LiveKiteFeed:
         except Exception:
             dte_days = 7
 
+        is_stock = sym not in INDEX_SPOT_MAP
+        is_delivery_risk = bool(is_stock and dte_days <= 4)
+        next_exp = sorted_exp[1] if len(sorted_exp) > 1 else None
+        contracts = exp_dict[expiry_str]
+        lot_sz = int(contracts[0].get("lot_size", self._lot_sizes.get(sym, 1)))
+
         return {
             "symbol": sym,
             "spot_symbol": spot_sym,
             "spot_token": spot_tok,
             "expiry": expiry_str,
+            "all_expiries": sorted_exp,
+            "next_expiry": next_exp,
+            "is_physical_delivery_risk": is_delivery_risk,
             "dte_days": dte_days,
-            "lot_size": self._lot_sizes[sym],
-            "strike_step": self._strike_steps[sym],
+            "lot_size": lot_sz,
+            "strike_step": self._strike_steps.get(sym, 10.0),
         }
 
     def get_available_universe(self, candidates: List[str]) -> List[str]:
@@ -430,13 +491,14 @@ class LiveKiteFeed:
         self,
         symbol: str,
         num_strikes: int = 6,
+        target_expiry: Optional[str] = None,
     ) -> Optional[LiveMarketSnapshot]:
         """
-        Fetches genuine live spot quote, 5-level depth, 5m OHLCV bars, and nearest-expiry NFO chain.
+        Fetches genuine live spot quote, 5-level depth, 5m OHLCV bars, and NFO option chain.
         Returns None on any failure (strict fail-closed).
         """
         kite = self._ensure_kite()
-        meta = self.get_symbol_meta(symbol)
+        meta = self.get_symbol_meta(symbol, target_expiry=target_expiry)
         if kite is None or meta is None:
             return None
 
@@ -505,6 +567,8 @@ class LiveKiteFeed:
 
             ce_ltp = float(ce_q.get("last_price", 0.0) or 0.0)
             pe_ltp = float(pe_q.get("last_price", 0.0) or 0.0)
+            ce_close = float((ce_q.get("ohlc") or {}).get("close") or ce_ltp)
+            pe_close = float((pe_q.get("ohlc") or {}).get("close") or pe_ltp)
             ce_oi = int(ce_q.get("oi", 0) or 0)
             pe_oi = int(pe_q.get("oi", 0) or 0)
 
@@ -544,6 +608,8 @@ class LiveKiteFeed:
                     call_ask=ce_ask,
                     put_bid=pe_bid,
                     put_ask=pe_ask,
+                    call_prev_close=ce_close,
+                    put_prev_close=pe_close,
                 )
             )
 

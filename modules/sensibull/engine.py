@@ -46,6 +46,8 @@ class OptionStrikeData:
     put_iv: float = 0.0
     call_delta: float = 0.50
     put_delta: float = -0.50
+    call_prev_close: float = 0.0
+    put_prev_close: float = 0.0
 
 
 @dataclass
@@ -231,8 +233,22 @@ class SensibullEngine:
         pcr = round(total_put_oi / max(1, total_call_oi), 3)
 
         # 4x2 Dealer Positioning Classification
-        ce_px_chg = round(atm_strike_obj.call_ltp - (atm_strike_obj.call_bid or atm_strike_obj.call_ltp), 2)
-        pe_px_chg = round(atm_strike_obj.put_ltp - (atm_strike_obj.put_ask or atm_strike_obj.put_ltp), 2)
+        ce_close = getattr(atm_strike_obj, "call_prev_close", 0.0) or 0.0
+        pe_close = getattr(atm_strike_obj, "put_prev_close", 0.0) or 0.0
+
+        if ce_close > 0:
+            ce_px_chg = round(atm_strike_obj.call_ltp - ce_close, 2)
+        elif spot_px_chg != 0.0:
+            ce_px_chg = round(atm_strike_obj.call_delta * spot_px_chg, 2)
+        else:
+            ce_px_chg = round(atm_strike_obj.call_ltp - (atm_strike_obj.call_bid or atm_strike_obj.call_ltp), 2)
+
+        if pe_close > 0:
+            pe_px_chg = round(atm_strike_obj.put_ltp - pe_close, 2)
+        elif spot_px_chg != 0.0:
+            pe_px_chg = round(atm_strike_obj.put_delta * spot_px_chg, 2)
+        else:
+            pe_px_chg = round(atm_strike_obj.put_ltp - (atm_strike_obj.put_ask or atm_strike_obj.put_ltp), 2)
 
         ce_state, pe_state, delta_shares, delta_lots = self.classify_positioning_proxy(
             ce_oi_chg=atm_strike_obj.call_change_oi,

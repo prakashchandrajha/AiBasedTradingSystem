@@ -729,6 +729,7 @@ def test_mcp_server_registers_all_trader_tools_and_executes(monkeypatch: pytest.
             "log_stand_aside",
             "get_portfolio",
             "check_alerts",
+            "nse_query",
         }
         assert expected.issubset(tool_names)
 
@@ -746,3 +747,94 @@ def test_mcp_server_registers_all_trader_tools_and_executes(monkeypatch: pytest.
         asyncio.run(_verify())
     finally:
         mcp_server.set_cockpit(None)
+
+
+def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from broker_execution import LiveKiteExecutionBroker
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    placed_orders: List[Dict[str, Any]] = []
+
+    class _FakeKite:
+        VARIETY_REGULAR = "regular"
+        EXCHANGE_NFO = "NFO"
+        PRODUCT_NRML = "NRML"
+        ORDER_TYPE_LIMIT = "LIMIT"
+        ORDER_TYPE_MARKET = "MARKET"
+
+        def place_order(self, **kwargs: Any) -> str:
+            placed_orders.append(kwargs)
+            return f"OID_{len(placed_orders)}"
+
+        def order_history(self, oid: str) -> List[Dict[str, Any]]:
+            return [{"status": "COMPLETE", "average_price": 42.2}]
+
+    market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
+    bridge = _FakeBridge(
+        pulse={
+            "status": "OK",
+            "timestamp": time.time(),
+            "india_vix": 14.2,
+            "nifty_ltp": 24500.0,
+            "banknifty_ltp": 52100.0,
+            "macro_regime": "BULLISH_SQUEEZE",
+            "macro_confidence": 0.78,
+            "macro_tide": {
+                "NIFTY": {
+                    "fut_ofi_z": 1.65,
+                    "aggressor_imb_z": 1.25,
+                    "basis": 45.0,
+                    "vwap_bps": 12.0,
+                    "velocity_persistence": 0.8,
+                    "z_vecm_bnf": 0.4,
+                }
+            },
+            "recent_scanner_bursts": [{"symbol": "NIFTY", "burst": "UP"}],
+        }
+    )
+    fd = _FakeFeed()
+    led = AIPaperLedger(db_path=tmp_path / "live_test.db")
+    live_broker = LiveKiteExecutionBroker(ledger=led, feed=fd, policy=get_trading_policy())
+    monkeypatch.setattr(live_broker, "_get_kite", lambda: _FakeKite())
+
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, bridge=bridge, feed=fd)
+    cockpit.broker = live_broker
+    cockpit.ledger = led
+
+    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert ent["status"] == "OPENED_TRADE"
+    assert ent["venue"] == "LIVE"
+    assert placed_orders[0]["transaction_type"] == "BUY"
+
+    brief = cockpit.build_briefing(top_n=3, force_refresh=True)
+    assert brief["desk_macro"]["nifty_fut_ofi_z"] == 1.65
+    assert brief["desk_macro"]["nifty_aggressor_imb_z"] == 1.25
+    assert brief["desk_macro"]["recent_scanner_bursts"] == [{"symbol": "NIFTY", "burst": "UP"}]
+
+    # Verify popup.js POST /jobs + GET /jobs compatibility
+    srv = screener_bridge.start_screener_server(host="127.0.0.1", port=0, intel_path=tmp_path / "pop.json")
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.actual_port}/jobs",
+            data=json.dumps({"job": {"id": "pop_1", "job_type": "screen", "query": "ROCE > 20"}}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        post_resp = json.loads(urllib.request.urlopen(req, timeout=2.0).read().decode())
+        assert post_resp["job_id"] == "pop_1"
+        jobs_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.actual_port}/jobs", timeout=2.0).read().decode())
+        assert any(j["job_id"] == "pop_1" for j in jobs_resp["jobs"])
+    finally:
+        srv.stop()
+
+    # Verify call_any_tool SSE parsing and server routing
+    c_mcp = NseOfficialMcpClient()
+    called: List[str] = []
+    monkeypatch.setattr(c_mcp, "call_tool", lambda u, t, a: called.append(f"{u}|{t}") or {"ok": True})
+    assert c_mcp.call_any_tool("get_stock_history", {"symbol": "INFY"})["ok"] is True
+    assert c_mcp.call_any_tool("cm_get_live_gainers")["ok"] is True
+    assert any(c.endswith("bhavcopy/cm/mcp|get_stock_history") for c in called)
+    assert any(c.endswith("cmmkt/mcp|cm_get_live_gainers") for c in called)
+

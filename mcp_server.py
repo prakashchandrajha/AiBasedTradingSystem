@@ -239,5 +239,24 @@ def check_alerts(mark_read: bool = False, limit: int = 25) -> str:
     return _run_silent(_check_alerts_impl, mark_read=mark_read, limit=limit)
 
 
+@mcp.tool
+def nse_query(
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]] = None,
+    server: str = "auto",
+) -> str:
+    """
+    Direct passthrough to official NSE MCP servers (cmmkt live + bhavcopy history).
+    Examples: 'cm_get_live_gainers', 'cm_get_index_quote', 'get_stock_history',
+    'compare_stocks', 'get_index_valuation', 'get_market_breadth', 'get_top_by_volume'.
+    """
+    return _run_silent(
+        _active_cockpit().nse_mcp.call_any_tool,
+        tool_name=tool_name,
+        arguments=arguments or {},
+        server=server,
+    )
+
+
 if __name__ == "__main__":  # pragma: no cover
     mcp.run(transport="stdio", show_banner=False)

@@ -422,7 +422,8 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
     ) -> Dict[str, Any]:
         kite = self._get_kite()
         qty = lots * lot_size
-        trans_type = "BUY" if direction.startswith("BUY") else "SELL"
+        d_norm = str(direction or "").upper().strip()
+        trans_type = "SELL" if d_norm.startswith("SELL") or d_norm == "SHORT" else "BUY"
 
         if short_contract:
             short_ref = float(short_exec_px or 0.0)

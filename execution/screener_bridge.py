@@ -436,17 +436,19 @@ class ScreenerBridgeState:
             return False
         return (time.time() - self.last_extension_poll_ts) <= max_age_s
 
-    def enqueue(self, job_type: str, symbol: str = "", query: str = "") -> ScreenerJob:
+    def enqueue(self, job_type: str, symbol: str = "", query: str = "", job_id: Optional[str] = None) -> ScreenerJob:
         jtype = "company" if str(job_type).lower() == "company" else "screen"
         sym = _normalize_symbol(symbol)
         q_text = str(query or (DEFAULT_SCREENER_QUERY if jtype == "screen" else "")).strip()
         if jtype == "company":
             url = f"https://www.screener.in/company/{sym}/consolidated/"
+        elif q_text.startswith("http://") or q_text.startswith("https://"):
+            url = q_text
         else:
             url = f"https://www.screener.in/screen/raw/?query={urllib.parse.quote_plus(q_text)}"
 
         job = ScreenerJob(
-            id=str(uuid.uuid4()),
+            id=str(job_id).strip() if job_id else str(uuid.uuid4()),
             job_type=jtype,
             symbol=sym,
             query=q_text,
@@ -471,6 +473,14 @@ class ScreenerBridgeState:
     def get_job(self, job_id: str) -> Optional[ScreenerJob]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def list_jobs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock:
+            jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)[:limit]
+            return [
+                {"job_id": j.id, "job_type": j.job_type, "symbol": j.symbol, "status": j.status}
+                for j in jobs
+            ]
 
     def complete_job(self, job_id: str, raw_payload: Dict[str, Any]) -> Dict[str, Any]:
         capture = raw_payload.get("result") if isinstance(raw_payload.get("result"), dict) else raw_payload
@@ -593,6 +603,10 @@ def _make_handler(state: ScreenerBridgeState):
                 self._send_json(200, state.health_snapshot())
                 return
 
+            if path == "/jobs":
+                self._send_json(200, {"jobs": state.list_jobs()})
+                return
+
             if path == "/jobs/next":
                 job = state.pop_next_job()
                 if job is None:
@@ -629,11 +643,13 @@ def _make_handler(state: ScreenerBridgeState):
                 self._send_json(400, {"error": f"INVALID_JSON:{exc}"})
                 return
 
-            if path == "/enqueue":
+            if path in ("/enqueue", "/jobs"):
+                raw_job = body.get("job") if isinstance(body.get("job"), dict) else body
                 job = state.enqueue(
-                    job_type=str(body.get("job_type") or "company"),
-                    symbol=str(body.get("symbol") or ""),
-                    query=str(body.get("query") or ""),
+                    job_type=str(raw_job.get("job_type") or "company"),
+                    symbol=str(raw_job.get("symbol") or ""),
+                    query=str(raw_job.get("query") or ""),
+                    job_id=raw_job.get("id") or raw_job.get("job_id"),
                 )
                 wait_s = float(body.get("wait_seconds") or 0.0)
                 if wait_s > 0:

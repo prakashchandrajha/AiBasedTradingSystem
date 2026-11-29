@@ -971,6 +971,15 @@ class TraderCockpit:
 
         portfolio = self.get_portfolio_status()
         alerts = check_alerts(mark_read=False, limit=5)
+        raw_pulse = self.bridge.get_market_pulse() or {}
+        macro_tide = raw_pulse.get("macro_tide") if isinstance(raw_pulse.get("macro_tide"), dict) else {}
+        nifty_tide = macro_tide.get("NIFTY") if isinstance(macro_tide.get("NIFTY"), dict) else {}
+        recent_bursts = list(raw_pulse.get("recent_scanner_bursts") or [])[:4]
+        recent_zmq = (
+            list(self.bridge.get_recent_alerts()[:4])
+            if hasattr(self.bridge, "get_recent_alerts")
+            else []
+        )
 
         briefing = {
             "status": "OK",
@@ -987,6 +996,14 @@ class TraderCockpit:
                 "is_vix_viable": pulse.is_vix_viable,
                 "desk_pulse_fresh": pulse.is_fresh,
                 "open_desk_symbols": pulse.open_desk_symbols,
+                "nifty_fut_ofi_z": nifty_tide.get("fut_ofi_z"),
+                "nifty_aggressor_imb_z": nifty_tide.get("aggressor_imb_z"),
+                "nifty_basis": nifty_tide.get("basis"),
+                "nifty_vwap_bps": nifty_tide.get("vwap_bps"),
+                "nifty_velocity_persistence": nifty_tide.get("velocity_persistence"),
+                "z_vecm_bnf": nifty_tide.get("z_vecm_bnf"),
+                "recent_scanner_bursts": recent_bursts,
+                "recent_zmq_alerts": recent_zmq,
             },
             "market_breadth": {
                 "status": breadth.get("status"),

@@ -109,7 +109,11 @@ class NseOfficialMcpClient:
                 url, data=json.dumps(call_payload).encode("utf-8"), headers=headers
             )
             with self._opener.open(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                raw_body = resp.read().decode("utf-8")
+                for line in raw_body.splitlines():
+                    if line.startswith("data: "):
+                        raw_body = line[6:]
+                data = json.loads(raw_body)
                 result = data.get("result", {})
                 content = result.get("content", [])
                 if content and isinstance(content, list):
@@ -122,6 +126,25 @@ class NseOfficialMcpClient:
         except Exception as exc:
             logger.debug("Error calling NSE MCP tool %s: %s", tool_name, exc)
             return None
+
+    def call_any_tool(
+        self,
+        tool_name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        server: str = "auto",
+    ) -> Optional[Dict[str, Any]]:
+        """Invokes any official NSE MCP tool across live market (cmmkt) or bhavcopy servers."""
+        tname = str(tool_name or "").strip()
+        srv = str(server or "auto").lower().strip()
+        if srv in ("cm", "live", "cmmkt"):
+            target_url = self.CM_LIVE_URL
+        elif srv in ("bhavcopy", "hist", "history"):
+            target_url = self.BHAVCOPY_URL
+        elif tname.startswith(("cm_", "nse_get_")):
+            target_url = self.CM_LIVE_URL
+        else:
+            target_url = self.BHAVCOPY_URL
+        return self.call_tool(target_url, tname, dict(arguments or {}))
 
     def get_stock_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Queries live equity quote via cm_get_stock_quote on official NSE live server."""

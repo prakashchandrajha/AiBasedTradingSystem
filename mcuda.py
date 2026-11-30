@@ -163,7 +163,7 @@ class APEXConfig:
     iv_noise_per_bar: float = 0.0035         # log-IV shock std per 5-min bar
     spot_vol_corr: float = -0.60             # spot diffusion / log-IV innovation correlation
     jump_vol_beta: float = 0.025             # downside jump-in-vol shock per daily-sigma drop
-    iv_min: float = 0.04
+    iv_min: float = 0.02
     iv_max: float = 3.00
     risk_free: float = 0.06
     dividend_yield: float = 0.0

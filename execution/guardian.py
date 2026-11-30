@@ -159,9 +159,12 @@ def run_guardian_cycle(
                 fallback_short=float(trade.get("short_entry_price") or 0.0),
             )
         else:
-            q = quotes.get(long_sym) or {}
-            raw_mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or 0.0)
-            mark = raw_mark if raw_mark > 0 else entry_px
+            q = quotes.get(long_sym)
+            if q is not None and len(q) > 0:
+                raw_mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or 0.0)
+                mark = raw_mark if raw_mark > 0.0 else 0.05
+            else:
+                mark = entry_px
             short_mark = None
 
         live_spot = float(spot_ltps.get(sym) or 0.0)

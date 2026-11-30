@@ -486,6 +486,31 @@ class TraderCockpit:
         today_pnl = self.ledger.get_today_pnl()
         drawdown_limit = round(-float(self.policy.daily_loss_limit_inr), 2)
 
+        total_unr = 0.0
+        if open_trades:
+            opt_syms: List[str] = []
+            for t in open_trades:
+                opt_syms.append(str(t["symbol"]))
+                if t.get("short_contract"):
+                    opt_syms.append(str(t["short_contract"]))
+            quotes = self.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
+            for t in open_trades:
+                ep = float(t["entry_price"])
+                q_qty = int(t["quantity"])
+                short_s = t.get("short_contract")
+                if short_s:
+                    q_l = quotes.get(str(t["symbol"])) or {}
+                    q_s = quotes.get(str(short_s)) or {}
+                    l_b = float(q_l.get("bid") or q_l.get("ltp") or ep)
+                    s_a = float(q_s.get("ask") or q_s.get("ltp") or float(t.get("short_entry_price") or 0.0))
+                    m = max(0.05, l_b - s_a)
+                else:
+                    q_item = quotes.get(str(t["symbol"])) or {}
+                    m = float(q_item.get("bid") or q_item.get("mark") or q_item.get("ltp") or ep)
+                total_unr += (m - ep) * q_qty
+
+        combined_pnl = round(today_pnl + total_unr, 2)
+
         from armed_triggers import list_triggers
         active_triggers = list_triggers(active_only=True)
 
@@ -505,7 +530,9 @@ class TraderCockpit:
                 "max_concurrent_positions": self.policy.max_concurrent_positions,
                 "daily_drawdown_hard_halt_inr": drawdown_limit,
                 "today_realized_pnl_inr": today_pnl,
-                "drawdown_halted": today_pnl <= drawdown_limit,
+                "total_unrealized_pnl_inr": round(total_unr, 2),
+                "combined_daily_pnl_inr": combined_pnl,
+                "drawdown_halted": combined_pnl <= drawdown_limit,
             },
             "state": {
                 "open_positions_count": len(open_trades),
@@ -1401,15 +1428,42 @@ class TraderCockpit:
         if not allow_after_hours and not clock["entries_allowed"]:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
 
-        # 1. Drawdown hard halt
+        # 1. Combined Drawdown hard halt (closed realized PnL + live open unrealized MTM)
         self.policy = get_trading_policy()
-        today_pnl = self.ledger.get_today_pnl()
+        today_realized = self.ledger.get_today_pnl()
+        open_trades = self.ledger.get_open_trades()
+        total_unrealized = 0.0
+        if open_trades:
+            opt_syms: List[str] = []
+            for t in open_trades:
+                opt_syms.append(str(t["symbol"]))
+                if t.get("short_contract"):
+                    opt_syms.append(str(t["short_contract"]))
+            quotes = self.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
+            for t in open_trades:
+                ep = float(t["entry_price"])
+                q_qty = int(t["quantity"])
+                short_s = t.get("short_contract")
+                if short_s:
+                    q_l = quotes.get(str(t["symbol"])) or {}
+                    q_s = quotes.get(str(short_s)) or {}
+                    l_b = float(q_l.get("bid") or q_l.get("ltp") or ep)
+                    s_a = float(q_s.get("ask") or q_s.get("ltp") or float(t.get("short_entry_price") or 0.0))
+                    m = max(0.05, l_b - s_a)
+                else:
+                    q_item = quotes.get(str(t["symbol"])) or {}
+                    m = float(q_item.get("bid") or q_item.get("mark") or q_item.get("ltp") or ep)
+                total_unrealized += (m - ep) * q_qty
+
+        combined_drawdown = round(today_realized + total_unrealized, 2)
         drawdown_limit = -float(self.policy.daily_loss_limit_inr)
-        if today_pnl <= drawdown_limit:
-            return {"status": "REJECTED", "reason": f"DAILY_DRAWDOWN_HARD_HALT:{today_pnl:.2f}<={drawdown_limit:.2f}"}
+        if combined_drawdown <= drawdown_limit:
+            return {
+                "status": "REJECTED",
+                "reason": f"DAILY_DRAWDOWN_HARD_HALT:combined_pnl_₹{combined_drawdown:.2f}<={drawdown_limit:.2f} (Realized: ₹{today_realized:.2f}, Unrealized: ₹{total_unrealized:.2f})",
+            }
 
         # 2. Max concurrent positions & same-underlying dedup
-        open_trades = self.ledger.get_open_trades()
         if len(open_trades) >= self.policy.max_concurrent_positions:
             return {"status": "REJECTED", "reason": f"MAX_CONCURRENT_POSITIONS:{len(open_trades)}/{self.policy.max_concurrent_positions}"}
         if any(str(t["underlying"]).upper() == sym for t in open_trades):

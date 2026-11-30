@@ -105,7 +105,7 @@ def reset_risk_budget(
         cockpit = TraderCockpit()
         conn = cockpit.ledger._get_conn()
         with conn:
-            conn.execute("UPDATE paper_trades SET status = 'ARCHIVED' WHERE status = 'CLOSED'")
+            conn.execute("UPDATE ai_paper_trades SET status = 'ARCHIVED' WHERE status = 'CLOSED'")
         ledger_reset_status = True
 
     # Verification through TraderCockpit hot reload

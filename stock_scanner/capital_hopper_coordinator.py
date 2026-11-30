@@ -915,7 +915,7 @@ class CapitalHopperCoordinator:
                     trade=open_trades[0],
                     mark=live_option_mark,
                     action="TRAIL_SL",
-                    reason="Ratchet Tier 1: Trail to true breakeven",
+                    reason="FORCE_RATCHET_TIER_1: Trail to true breakeven",
                     regime="BULLISH_EXPANSION",
                     new_sl=be_sl,
                 )
@@ -934,7 +934,7 @@ class CapitalHopperCoordinator:
                     trade=open_trades[0],
                     mark=live_option_mark,
                     action="PARTIAL_BOOK",
-                    reason="Ratchet Tier 2: Lock 50%",
+                    reason="FORCE_RATCHET_TIER_2: Lock 50%",
                     regime="BULLISH_EXPANSION",
                     exit_lots=book_lots,
                     new_sl=runner_sl,

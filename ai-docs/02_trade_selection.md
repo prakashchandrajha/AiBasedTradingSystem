@@ -32,13 +32,13 @@ Require **>= 4 of 5** pillars aligned (no critical vetoes):
 2. **Sensibull OI Surface (`sensibull` — ATM ± 6 strikes / ~13 strikes):** Call/Put Wall distance normalized by **`atr_5m`** (`call_headroom_atr` / `put_headroom_atr`, prefer `>= 1.8`, code vetoes `< 0.80`). Remember `change_oi` is intraday vs session `oi_baseline_<date>.json` and deltas default to `±0.50` in Sensibull proxy.
 3. **GEX Regime (`gex_nuvama`):** `SHORT_GAMMA_VOLATILITY` favors breakouts; `LONG_GAMMA_PINNING` near `max_pain` favors stand-aside; `TRANSITIONAL_NEUTRAL` requires strong spot/Generals alignment.
 4. **Contract & Liquidity (`contracts`):** Long-leg spread `<= 2.5%` (hard reject `> 4.5%`). Entry fills at `ask` (`long_ask - short_bid`), while MTM values at `bid` (`long_bid - short_ask`) — expect immediate `-spread_width - friction` drag at entry. Target `>= 3× hurdle_3x_pts` (higher for 4-order spreads).
-5. **CUDA Monte Carlo (`monte_carlo`):** `inspect_symbol` runs proxy `target=35% / sl=18%`; `authorize_entry` re-runs MC with **your exact `target_option` & `stop_loss_option`** and rejects catastrophic negative EV (`< -max(500, 0.75 * max_risk)`). Aim for `expected_value_inr > 0`.
+5. **CUDA Monte Carlo (`monte_carlo`):** `inspect_symbol` runs proxy `target=35% / sl=18%`; `authorize_entry` re-runs single-leg MC with **your exact `target_option` & `stop_loss_option`** and rejects catastrophic negative EV (`< -max(500, 0.75 * max_risk)`) — skipped cleanly for capped vertical spreads (`SKIPPED_VERTICAL_SPREAD`). Aim for `expected_value_inr > 0`.
 
 ---
 
 ## 3. PRE-ENTRY STRUCTURAL SL CALIBRATION (NEVER CHOKE NOISE)
 
-- **One-shot shortcut:** Call hot MCP **`audit_sl_sizing(symbol, direction, spot_sl, strike, lots)`** or `./run_trader.sh sl-audit <SYMBOL> <CE|PE> --spot-sl <LEVEL>` -> deterministically computes Black-Scholes `delta`, `option_atr_15m`, `atr_cushion`, structural `RecSL`, `max_risk_inr` (`[OK]` / `EXCEEDS_RISK_CAP` / `SL_TOO_DEEP_FOR_STRIKE`), and vertical debit spread alternative with 4-leg friction hurdle.
+- **One-shot shortcut:** Call hot MCP **`audit_sl_sizing(symbol, direction, spot_sl, strike, lots)`** or `./run_trader.sh sl-audit <SYMBOL> <CE|PE> --spot-sl <LEVEL>` -> deterministically computes Black-Scholes `delta`, `option_atr_15m`, `atr_cushion`, structural `RecSL`, `max_risk_inr` (`[OK]` / `EXCEEDS_RISK_CAP` / `SL_TOO_DEEP_FOR_STRIKE` / `INVALID_SPOT_SL_SIDE`), and direction-matched vertical debit spread alternative with 4-leg friction hurdle.
 - **Invariant:** If structural room exceeds `max_single_trade_risk_inr`, **use Vertical Debit Spread (`short_contract`)**, cheaper liquid strike, or **`log_stand_aside`** — never fake a tight SL inside ATR noise.
 
 ---

@@ -1040,3 +1040,80 @@ def test_cio_helper_preflight_pulse_and_sl_audit(
     assert "Trade #" in pulse["formatted_text"]
     assert "DeskFresh=" in pulse["formatted_text"]
 
+
+def test_combined_drawdown_zero_quote_and_spread_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import cio_helper
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 11, 0, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    tpath = tmp_path / "armed_triggers.json"
+
+    # 1. sl-audit direction-matched vertical spread & invalid spot SL side check
+    pe_audit = cio_helper.run_sl_audit("NIFTY", "PE", spot_sl=24550.0, lots=1, cockpit=cockpit)
+    assert pe_audit["status"] == "OK"
+    assert pe_audit["spot_sl_valid"] is True
+    assert pe_audit["vertical_spread"] is not None
+    assert pe_audit["vertical_spread"]["long_contract"].endswith("PE")
+
+    inv_audit = cio_helper.run_sl_audit("NIFTY", "CE", spot_sl=24600.0, lots=1, cockpit=cockpit)
+    assert inv_audit["spot_sl_valid"] is False
+    assert "INVALID_SPOT_SL_SIDE" in inv_audit["formatted_text"]
+
+    # 2. Guardian exits on genuine 0-bid spread collapse (never masks back to entry_px)
+    sp = cockpit.authorize_entry(
+        "RELIANCE", "CE", "RELIANCE26DEC1300CE", short_contract="RELIANCE26DEC1320CE",
+        lots=2, stop_loss_option=9.0, spot_stop_loss=1292.0,
+    )
+    assert sp["status"] == "OPENED_TRADE"
+    tid_sp = sp["trade_id"]
+
+    # Partial close (1 lot) + final close (1 lot) preserves exact 6-order brokerage (2*20 entry + 2*20 part + 2*20 final)
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 49.0, "mark": 49.0, "ltp": 49.0})
+    cockpit.feed.contract_quotes["RELIANCE26DEC1320CE"].update({"ask": 31.0, "mark": 31.0, "ltp": 31.0})
+    part = cockpit.manage_position(tid_sp, "PARTIAL_BOOK", exit_lots=1, reason="Book half spread")
+    assert part["status"] == "PARTIAL_BOOKED"
+
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 0.0, "mark": 0.0, "ltp": 0.0})
+    cockpit.feed.contract_quotes["RELIANCE26DEC1320CE"].update({"ask": 0.05, "mark": 0.05, "ltp": 0.05})
+    g_res = guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath)
+    assert any(e["rule"] == "HARD_OPTION_SL" for e in g_res["exits"])
+    assert cockpit.ledger.get_open_trades() == []
+
+    # Exact entry_friction split check: half entry friction allocated cleanly (no double brokerage on runner)
+    trades = {t["trade_id"]: t for t in cockpit.ledger.get_all_trades()}
+    booked_row = trades[part["booked_trade_id"]]
+    runner_row = trades[tid_sp]
+    assert round(float(booked_row["entry_friction"]) + float(runner_row["entry_friction"]), 2) > 40.0
+    assert abs(float(booked_row["entry_friction"]) - float(runner_row["entry_friction"])) <= 0.02
+
+    # 3. Realized + Live Open Unrealized combined drawdown hard halt in authorize_entry
+    # After RELIANCE spread net realized loss (~ -2200), add -1500 closed loss (~ -3700 realized)
+    t_loss1 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
+    cockpit.ledger.close_trade(t_loss1, 30.0, "Loss 1")  # ~ -1560 realized -> ~ -3760 total realized (still above -6000)
+
+    ent_open = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0)
+    assert ent_open["status"] == "OPENED_TRADE"
+    cockpit.feed.contract_quotes["NIFTY26DEC24500CE"].update({"bid": 75.0, "mark": 75.0, "ltp": 75.0})  # (75-110.5)*75 = -2662.5 unr -> combined <= -6000
+
+    auth = cockpit.get_trading_authority()
+    assert auth["budget"]["today_realized_pnl_inr"] > -6000.0
+    assert auth["budget"]["combined_daily_pnl_inr"] <= -6000.0
+    assert auth["budget"]["drawdown_halted"] is True
+
+    rej_dd = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert rej_dd["status"] == "REJECTED"
+    assert "DAILY_DRAWDOWN_HARD_HALT" in rej_dd["reason"]
+
+    # 4. Two consecutive losses within 30m triggers cooldown_active telemetry
+    t_loss2 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
+    cockpit.ledger.close_trade(t_loss2, 30.0, "Loss 2")
+    streak = cockpit.ledger.get_today_loss_streak()
+    assert streak["consecutive_losses"] >= 2
+    assert streak["cooldown_active"] is True
+    pre = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
+    assert "[COOLDOWN_30M_ACTIVE]" in pre["formatted_text"]
+

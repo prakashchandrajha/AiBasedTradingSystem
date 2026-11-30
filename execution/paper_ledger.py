@@ -232,8 +232,13 @@ class AIPaperLedger:
         quantity = lots * lot_size
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        # Compute exact entry leg friction
-        entry_fees = self.compute_order_fees("BUY", quantity, entry_price)
+        # Compute exact entry leg friction (for debit spreads, entry_price stores net debit = long - short)
+        long_entry_px = (
+            float(entry_price) + float(short_entry_price)
+            if (short_contract and short_entry_price is not None)
+            else float(entry_price)
+        )
+        entry_fees = self.compute_order_fees("BUY", quantity, long_entry_px)
         entry_friction = entry_fees["total_friction"]
         if short_contract and short_entry_price is not None:
             short_entry_fees = self.compute_order_fees("SELL", quantity, short_entry_price)
@@ -344,8 +349,10 @@ class AIPaperLedger:
             entry_price = float(row["entry_price"])
             quantity = int(row["quantity"])
             direction = row["direction"]
-            short_contract = row["short_contract"] if "short_contract" in row.keys() else None
-            short_entry = float(row["short_entry_price"] or 0.0) if "short_entry_price" in row.keys() else 0.0
+            row_keys = set(row.keys())
+            short_contract = row["short_contract"] if "short_contract" in row_keys else None
+            short_entry = float(row["short_entry_price"] or 0.0) if "short_entry_price" in row_keys else 0.0
+            has_entry_fric = ("entry_friction" in row_keys and row["entry_friction"] is not None)
 
             gross_pnl = round((exit_price - entry_price) * quantity, 2)
             recorded_short_exit = None
@@ -353,18 +360,22 @@ class AIPaperLedger:
                 short_ex = float(short_exit_price) if short_exit_price is not None else short_entry
                 long_entry = entry_price + short_entry
                 long_exit = exit_price + short_ex
-                friction = self.calculate_vertical_spread_friction(
-                    long_entry=long_entry,
-                    long_exit=long_exit,
-                    short_entry=short_entry,
-                    short_exit=short_ex,
-                    quantity=quantity,
-                )
+                if has_entry_fric:
+                    exit_long = self.compute_order_fees("SELL", quantity, long_exit)["total_friction"]
+                    exit_short = self.compute_order_fees("BUY", quantity, short_ex)["total_friction"]
+                    friction = round(exit_long + exit_short + float(row["entry_friction"]), 2)
+                else:
+                    friction = self.calculate_vertical_spread_friction(
+                        long_entry=long_entry,
+                        long_exit=long_exit,
+                        short_entry=short_entry,
+                        short_exit=short_ex,
+                        quantity=quantity,
+                    )
                 recorded_short_exit = round(short_ex, 2)
             else:
-                row_keys = set(row.keys())
                 exit_fees = self.compute_order_fees("SELL", quantity, exit_price)
-                if "entry_friction" in row_keys and row["entry_friction"] is not None:
+                if has_entry_fric:
                     friction = round(exit_fees["total_friction"] + float(row["entry_friction"]), 2)
                 else:
                     friction = self.calculate_indian_friction(entry_price, exit_price, quantity, direction)
@@ -510,6 +521,64 @@ class AIPaperLedger:
                     break
             return consecutive
 
+    def get_today_loss_streak(
+        self,
+        date_str: Optional[str] = None,
+        now_dt: Optional[datetime.datetime] = None,
+        cooldown_minutes: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Returns today's trailing consecutive loss count and 30-min cooldown telemetry in IST."""
+        from zoneinfo import ZoneInfo
+
+        ist = ZoneInfo("Asia/Kolkata")
+        ref_dt = now_dt.astimezone(ist) if (now_dt and now_dt.tzinfo) else (now_dt.replace(tzinfo=ist) if now_dt else datetime.datetime.now(ist))
+        target_date = date_str or ref_dt.strftime("%Y-%m-%d")
+
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
+                WHERE status = 'CLOSED'
+                ORDER BY trade_id DESC
+                """
+            ).fetchall()
+
+        consecutive = 0
+        last_loss_exit: Optional[datetime.datetime] = None
+        for r in rows:
+            try:
+                entry_dt = datetime.datetime.fromisoformat(str(r["entry_timestamp"]))
+                if entry_dt.tzinfo is None:
+                    entry_dt = entry_dt.replace(tzinfo=datetime.timezone.utc)
+                if entry_dt.astimezone(ist).strftime("%Y-%m-%d") != target_date:
+                    continue
+            except Exception:
+                continue
+
+            if float(r["net_pnl"] or 0.0) <= 0.0:
+                consecutive += 1
+                if last_loss_exit is None and r["exit_timestamp"]:
+                    try:
+                        ex = datetime.datetime.fromisoformat(str(r["exit_timestamp"]))
+                        if ex.tzinfo is None:
+                            ex = ex.replace(tzinfo=datetime.timezone.utc)
+                        last_loss_exit = ex.astimezone(ist)
+                    except Exception:
+                        last_loss_exit = None
+            else:
+                break
+
+        mins_since: Optional[float] = None
+        if last_loss_exit is not None:
+            mins_since = round(max(0.0, (ref_dt - last_loss_exit).total_seconds() / 60.0), 1)
+        cooldown_active = bool(consecutive >= 2 and mins_since is not None and mins_since < float(cooldown_minutes))
+        return {
+            "consecutive_losses": consecutive,
+            "last_loss_exit_ist": last_loss_exit.isoformat() if last_loss_exit else None,
+            "minutes_since_last_loss": mins_since,
+            "cooldown_active": cooldown_active,
+        }
+
     def void_synthetic_open_trades(self) -> int:
         """
         Marks any open non-live synthetic trades (e.g. legacy *_CURRENT_* dummy runs)
@@ -575,30 +644,36 @@ class AIPaperLedger:
 
             gross_pnl = round((exit_price - entry_price) * close_qty, 2)
             recorded_short_exit = None
+            alloc_fraction = exit_lots / open_lots
+            has_entry_fric = ("entry_friction" in row_keys and row["entry_friction"] is not None)
             if short_contract:
                 short_ex = float(short_exit_price) if short_exit_price is not None else short_entry
-                friction = self.calculate_vertical_spread_friction(
-                    long_entry=entry_price + short_entry,
-                    long_exit=exit_price + short_ex,
-                    short_entry=short_entry,
-                    short_exit=short_ex,
-                    quantity=close_qty,
+                if has_entry_fric:
+                    stored_entry_fric = float(row["entry_friction"])
+                else:
+                    stored_entry_fric = round(
+                        self.compute_order_fees("BUY", open_qty, entry_price + short_entry)["total_friction"]
+                        + self.compute_order_fees("SELL", open_qty, short_entry)["total_friction"],
+                        2,
+                    )
+                exit_fees_total = round(
+                    self.compute_order_fees("SELL", close_qty, exit_price + short_ex)["total_friction"]
+                    + self.compute_order_fees("BUY", close_qty, short_ex)["total_friction"],
+                    2,
                 )
                 recorded_short_exit = round(short_ex, 2)
-                rem_entry_fric = None
-                alloc_entry_fric = None
             else:
                 # Single-leg option partial close: 1 SELL order
-                exit_fees = self.compute_order_fees("SELL", close_qty, exit_price)
-                alloc_fraction = exit_lots / open_lots
                 stored_entry_fric = (
                     float(row["entry_friction"])
-                    if ("entry_friction" in row_keys and row["entry_friction"] is not None)
-                    else (self.compute_order_fees("BUY", open_qty, entry_price)["total_friction"])
+                    if has_entry_fric
+                    else self.compute_order_fees("BUY", open_qty, entry_price)["total_friction"]
                 )
-                alloc_entry_fric = round(stored_entry_fric * alloc_fraction, 2)
-                friction = round(exit_fees["total_friction"] + alloc_entry_fric, 2)
-                rem_entry_fric = round(stored_entry_fric - alloc_entry_fric, 2)
+                exit_fees_total = self.compute_order_fees("SELL", close_qty, exit_price)["total_friction"]
+
+            alloc_entry_fric = round(stored_entry_fric * alloc_fraction, 2)
+            rem_entry_fric = round(stored_entry_fric - alloc_entry_fric, 2)
+            friction = round(exit_fees_total + alloc_entry_fric, 2)
             net_pnl = round(gross_pnl - friction, 2)
 
             # Reduce active open runner size in place

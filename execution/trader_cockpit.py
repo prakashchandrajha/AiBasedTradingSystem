@@ -44,9 +44,9 @@ from common.connector.desk_engine import DeskEngine  # noqa: E402
 
 from broker_execution import (  # noqa: E402
     BaseExecutionBroker,
-    _spread_net_mark_from_quotes,
     get_execution_broker,
     parse_option_strike,
+    resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
 from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
@@ -479,37 +479,51 @@ class TraderCockpit:
     # ------------------------------------------------------------------
     # 1. Authority & Session Control
     # ------------------------------------------------------------------
+    def _compute_open_trades_pnl_and_capital(
+        self,
+        open_trades: List[Dict[str, Any]],
+        quotes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Computes unified live MTM unrealized PnL, deployed capital, and quotes across single-leg & debit spreads."""
+        q_map = quotes
+        if q_map is None:
+            syms: List[str] = []
+            for t in open_trades:
+                syms.append(str(t["symbol"]))
+                if t.get("short_contract"):
+                    syms.append(str(t["short_contract"]))
+            q_map = self.feed.fetch_contract_quotes(list(dict.fromkeys(syms))) if syms else {}
+
+        total_unr = 0.0
+        capital_used = 0.0
+        marks_by_tid: Dict[int, float] = {}
+        for t in open_trades:
+            entry_p = float(t["entry_price"])
+            qty = int(t["quantity"])
+            mark, _ = resolve_trade_mark_from_quotes(t, q_map)
+            marks_by_tid[int(t["trade_id"])] = mark
+            total_unr += round((mark - entry_p) * qty, 2)
+            capital_used += entry_p * qty
+
+        return {
+            "quotes": q_map,
+            "marks_by_trade_id": marks_by_tid,
+            "total_unrealized_pnl_inr": round(total_unr, 2),
+            "capital_deployed_inr": round(capital_used, 2),
+        }
+
     def get_trading_authority(self) -> Dict[str, Any]:
         self.policy = get_trading_policy()
-        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+        now_ist = self._current_ist()
+        clock = evaluate_session_clock(self.policy, now_ist=now_ist)
         open_trades = self.ledger.get_open_trades()
         today_pnl = self.ledger.get_today_pnl()
         drawdown_limit = round(-float(self.policy.daily_loss_limit_inr), 2)
 
-        total_unr = 0.0
-        if open_trades:
-            opt_syms: List[str] = []
-            for t in open_trades:
-                opt_syms.append(str(t["symbol"]))
-                if t.get("short_contract"):
-                    opt_syms.append(str(t["short_contract"]))
-            quotes = self.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
-            for t in open_trades:
-                ep = float(t["entry_price"])
-                q_qty = int(t["quantity"])
-                short_s = t.get("short_contract")
-                if short_s:
-                    q_l = quotes.get(str(t["symbol"])) or {}
-                    q_s = quotes.get(str(short_s)) or {}
-                    l_b = float(q_l.get("bid") or q_l.get("ltp") or ep)
-                    s_a = float(q_s.get("ask") or q_s.get("ltp") or float(t.get("short_entry_price") or 0.0))
-                    m = max(0.05, l_b - s_a)
-                else:
-                    q_item = quotes.get(str(t["symbol"])) or {}
-                    m = float(q_item.get("bid") or q_item.get("mark") or q_item.get("ltp") or ep)
-                total_unr += (m - ep) * q_qty
-
+        mtm = self._compute_open_trades_pnl_and_capital(open_trades)
+        total_unr = mtm["total_unrealized_pnl_inr"]
         combined_pnl = round(today_pnl + total_unr, 2)
+        streak = self.ledger.get_today_loss_streak(now_dt=now_ist)
 
         from armed_triggers import list_triggers
         active_triggers = list_triggers(active_only=True)
@@ -530,9 +544,13 @@ class TraderCockpit:
                 "max_concurrent_positions": self.policy.max_concurrent_positions,
                 "daily_drawdown_hard_halt_inr": drawdown_limit,
                 "today_realized_pnl_inr": today_pnl,
-                "total_unrealized_pnl_inr": round(total_unr, 2),
+                "total_unrealized_pnl_inr": total_unr,
                 "combined_daily_pnl_inr": combined_pnl,
                 "drawdown_halted": combined_pnl <= drawdown_limit,
+                "cooldown_50pct_breached": combined_pnl <= round(drawdown_limit * 0.5, 2),
+                "today_consecutive_losses": streak["consecutive_losses"],
+                "minutes_since_last_loss": streak["minutes_since_last_loss"],
+                "cooldown_active": bool(streak["cooldown_active"] or combined_pnl <= round(drawdown_limit * 0.5, 2)),
             },
             "state": {
                 "open_positions_count": len(open_trades),
@@ -786,15 +804,19 @@ class TraderCockpit:
                 continue
             tsym = snap.contract_map.get((row.strike, d_upper))
             short_bid = float((row.call_bid if d_upper == "CE" else row.put_bid) or 0.0)
+            short_ask = float((row.call_ask if d_upper == "CE" else row.put_ask) or 0.0)
             short_ltp = float((row.call_ltp if d_upper == "CE" else row.put_ltp) or 0.0)
             ref_bid = short_bid if short_bid > 0 else short_ltp
             if tsym and ref_bid > 0:
                 net_debit = round(max(0.05, primary["premium"] - ref_bid), 2)
+                short_spread_pts = round(max(0.0, short_ask - short_bid), 2) if (short_ask >= short_bid > 0) else 0.0
                 return {
                     "long_contract": primary["tradingsymbol"],
                     "short_contract": tsym,
                     "short_strike": row.strike,
                     "short_bid": round(ref_bid, 2),
+                    "long_spread_pts": float(primary.get("spread_pts") or 0.0),
+                    "short_spread_pts": short_spread_pts,
                     "net_debit": net_debit,
                     "net_ticket_1lot_inr": round(net_debit * snap.lot_size, 2),
                 }
@@ -917,7 +939,9 @@ class TraderCockpit:
         ce_contracts = self._extract_contract_candidates(snap, "CE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
         pe_contracts = self._extract_contract_candidates(snap, "PE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
         primary_list = ce_contracts if bias == "CE" else pe_contracts
-        spread_hint = self._suggest_vertical_spread(snap, primary_list[0]) if primary_list else None
+        ce_spread_hint = self._suggest_vertical_spread(snap, ce_contracts[0]) if ce_contracts else None
+        pe_spread_hint = self._suggest_vertical_spread(snap, pe_contracts[0]) if pe_contracts else None
+        spread_hint = ce_spread_hint if bias == "CE" else pe_spread_hint
 
         sc_match = screener_bridge.lookup_symbol_intel(sym, screener_intel)
         score = 50.0
@@ -1016,6 +1040,8 @@ class TraderCockpit:
                 "ce_top": ce_contracts[:2],
                 "pe_top": pe_contracts[:2],
                 "vertical_spread_hint": spread_hint,
+                "ce_spread_hint": ce_spread_hint,
+                "pe_spread_hint": pe_spread_hint,
             },
             "monte_carlo": mc_summary,
             "screener": sc_match,
@@ -1432,35 +1458,17 @@ class TraderCockpit:
         self.policy = get_trading_policy()
         today_realized = self.ledger.get_today_pnl()
         open_trades = self.ledger.get_open_trades()
-        total_unrealized = 0.0
-        if open_trades:
-            opt_syms: List[str] = []
-            for t in open_trades:
-                opt_syms.append(str(t["symbol"]))
-                if t.get("short_contract"):
-                    opt_syms.append(str(t["short_contract"]))
-            quotes = self.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
-            for t in open_trades:
-                ep = float(t["entry_price"])
-                q_qty = int(t["quantity"])
-                short_s = t.get("short_contract")
-                if short_s:
-                    q_l = quotes.get(str(t["symbol"])) or {}
-                    q_s = quotes.get(str(short_s)) or {}
-                    l_b = float(q_l.get("bid") or q_l.get("ltp") or ep)
-                    s_a = float(q_s.get("ask") or q_s.get("ltp") or float(t.get("short_entry_price") or 0.0))
-                    m = max(0.05, l_b - s_a)
-                else:
-                    q_item = quotes.get(str(t["symbol"])) or {}
-                    m = float(q_item.get("bid") or q_item.get("mark") or q_item.get("ltp") or ep)
-                total_unrealized += (m - ep) * q_qty
-
+        mtm = self._compute_open_trades_pnl_and_capital(open_trades)
+        total_unrealized = mtm["total_unrealized_pnl_inr"]
         combined_drawdown = round(today_realized + total_unrealized, 2)
         drawdown_limit = -float(self.policy.daily_loss_limit_inr)
         if combined_drawdown <= drawdown_limit:
             return {
                 "status": "REJECTED",
-                "reason": f"DAILY_DRAWDOWN_HARD_HALT:combined_pnl_₹{combined_drawdown:.2f}<={drawdown_limit:.2f} (Realized: ₹{today_realized:.2f}, Unrealized: ₹{total_unrealized:.2f})",
+                "reason": (
+                    f"DAILY_DRAWDOWN_HARD_HALT:combined_pnl_₹{combined_drawdown:.2f}<={drawdown_limit:.2f} "
+                    f"(Realized: ₹{today_realized:.2f}, Unrealized: ₹{total_unrealized:.2f})"
+                ),
             }
 
         # 2. Max concurrent positions & same-underlying dedup
@@ -1506,10 +1514,7 @@ class TraderCockpit:
         risk_per_share = max(0.05, exec_px - sl_px)
         max_risk = round(risk_per_share * qty, 2)
 
-        existing_deployed = sum(
-            float(t.get("ticket_size_inr") or (float(t.get("entry_price", 0.0)) * int(t.get("quantity", 0))))
-            for t in open_trades
-        )
+        existing_deployed = mtm["capital_deployed_inr"]
         if (existing_deployed + ticket) > self.policy.demat_budget_inr:
             return {
                 "status": "REJECTED",
@@ -1530,10 +1535,15 @@ class TraderCockpit:
                 if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
                     return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
 
-        # 7. GPU Monte Carlo Pre-Flight Sanity Check
-        mc_eval = None
+        # 7. GPU Monte Carlo Pre-Flight Sanity Check (single-leg only; net debit spread has bounded payoff)
+        mc_eval: Optional[Dict[str, Any]] = None
         sim = self._get_mc_engine()
-        if sim is not None:
+        if short_tsym:
+            mc_eval = {
+                "status": "SKIPPED_VERTICAL_SPREAD",
+                "reason": "Single-leg Black-76 IV inversion inapplicable to capped vertical spread net debit.",
+            }
+        elif sim is not None:
             try:
                 strike_val = parse_option_strike(long_tsym)
 
@@ -1612,16 +1622,7 @@ class TraderCockpit:
         short_sym = trade.get("short_contract")
         syms = [long_sym] + ([short_sym] if short_sym else [])
         quotes = self.feed.fetch_contract_quotes(syms) or {}
-        if short_sym:
-            return _spread_net_mark_from_quotes(
-                quotes.get(long_sym),
-                quotes.get(short_sym),
-                fallback_net=float(trade["entry_price"]),
-                fallback_short=float(trade.get("short_entry_price") or 0.0),
-            )
-        lq = quotes.get(long_sym) or {}
-        mark = float(lq.get("mark") or lq.get("bid") or lq.get("ltp") or trade["entry_price"])
-        return round(mark, 2), None
+        return resolve_trade_mark_from_quotes(trade, quotes)
 
     def manage_position(
         self,
@@ -1678,39 +1679,18 @@ class TraderCockpit:
     # ------------------------------------------------------------------
     def get_portfolio_status(self) -> Dict[str, Any]:
         open_trades = self.ledger.get_open_trades()
-        syms_to_quote: List[str] = []
-        spot_underlyings: List[str] = []
-        for t in open_trades:
-            syms_to_quote.append(t["symbol"])
-            if t.get("short_contract"):
-                syms_to_quote.append(t["short_contract"])
-            spot_underlyings.append(t["underlying"])
-
-        quotes = self.feed.fetch_contract_quotes(list(dict.fromkeys(syms_to_quote))) if syms_to_quote else {}
-        spots = self.feed.fetch_spot_ltps(list(dict.fromkeys(spot_underlyings))) if spot_underlyings else {}
+        spot_underlyings = list(dict.fromkeys(t["underlying"] for t in open_trades if t.get("underlying")))
+        mtm = self._compute_open_trades_pnl_and_capital(open_trades)
+        quotes = mtm["quotes"]
+        spots = self.feed.fetch_spot_ltps(spot_underlyings) if spot_underlyings else {}
 
         enriched: List[Dict[str, Any]] = []
-        total_unr = 0.0
-        capital_used = 0.0
-
         for t in open_trades:
+            tid = int(t["trade_id"])
             entry_p = float(t["entry_price"])
             qty = int(t["quantity"])
-            short_sym = t.get("short_contract")
-            if short_sym:
-                mark, _ = _spread_net_mark_from_quotes(
-                    quotes.get(t["symbol"]),
-                    quotes.get(short_sym),
-                    fallback_net=entry_p,
-                    fallback_short=float(t.get("short_entry_price") or 0.0),
-                )
-            else:
-                q = quotes.get(t["symbol"]) or {}
-                mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or entry_p)
-
+            mark = mtm["marks_by_trade_id"][tid]
             unr = round((mark - entry_p) * qty, 2)
-            total_unr += unr
-            capital_used += entry_p * qty
             trail_ctx = None
             if hasattr(self.broker, "compute_trail_context"):
                 try:
@@ -1732,13 +1712,23 @@ class TraderCockpit:
         active_triggers = list_triggers(active_only=True)
         summary = self.ledger.get_summary()
         today_realized = self.ledger.get_today_pnl()
+        total_unr = mtm["total_unrealized_pnl_inr"]
+        capital_used = mtm["capital_deployed_inr"]
+        combined_pnl = round(today_realized + total_unr, 2)
+        drawdown_limit = round(-float(self.policy.daily_loss_limit_inr), 2)
+        streak = self.ledger.get_today_loss_streak(now_dt=self._current_ist())
 
         return {
             "venue": self.policy.target_venue,
             "open_trades": enriched,
-            "total_unrealized_pnl_inr": round(total_unr, 2),
+            "total_unrealized_pnl_inr": total_unr,
             "today_realized_pnl_inr": today_realized,
-            "capital_deployed_inr": round(capital_used, 2),
+            "combined_daily_pnl_inr": combined_pnl,
+            "drawdown_halted": combined_pnl <= drawdown_limit,
+            "today_consecutive_losses": streak["consecutive_losses"],
+            "minutes_since_last_loss": streak["minutes_since_last_loss"],
+            "cooldown_active": bool(streak["cooldown_active"] or combined_pnl <= round(drawdown_limit * 0.5, 2)),
+            "capital_deployed_inr": capital_used,
             "remaining_budget_inr": round(max(0.0, self.policy.demat_budget_inr - capital_used), 2),
             "active_armed_triggers": len(active_triggers),
             "armed_triggers": active_triggers,

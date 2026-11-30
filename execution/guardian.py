@@ -40,7 +40,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
         sys.path.insert(0, _p)
 
 import armed_triggers  # noqa: E402
-from broker_execution import _spread_net_mark_from_quotes  # noqa: E402
+from broker_execution import resolve_trade_mark_from_quotes  # noqa: E402
 import screener_bridge  # noqa: E402
 from trader_cockpit import (  # noqa: E402
     INDEX_UNDERLYINGS,
@@ -145,27 +145,11 @@ def run_guardian_cycle(
         tid = int(trade["trade_id"])
         sym = str(trade["underlying"]).upper()
         long_sym = str(trade["symbol"]).upper()
-        short_sym = trade.get("short_contract")
-        entry_px = float(trade["entry_price"])
         sl_px = float(trade["stop_loss"])
         spot_sl = trade.get("spot_stop_loss")
         direction = str(trade["direction"]).upper()
 
-        if short_sym:
-            mark, short_mark = _spread_net_mark_from_quotes(
-                quotes.get(long_sym),
-                quotes.get(short_sym),
-                fallback_net=entry_px,
-                fallback_short=float(trade.get("short_entry_price") or 0.0),
-            )
-        else:
-            q = quotes.get(long_sym)
-            if q is not None and len(q) > 0:
-                raw_mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or 0.0)
-                mark = raw_mark if raw_mark > 0.0 else 0.05
-            else:
-                mark = entry_px
-            short_mark = None
+        mark, short_mark = resolve_trade_mark_from_quotes(trade, quotes)
 
         live_spot = float(spot_ltps.get(sym) or 0.0)
         exit_code: Optional[str] = None

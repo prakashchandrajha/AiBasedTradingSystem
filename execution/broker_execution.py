@@ -59,17 +59,46 @@ def _spread_net_mark_from_quotes(
     fallback_short: float,
 ) -> Tuple[float, float]:
     """Computes live spread liquidation value (long_bid - short_ask) and short exit mark."""
-    long_bid = float((long_q or {}).get("bid") or 0.0)
-    long_ltp = float((long_q or {}).get("ltp") or 0.0)
-    long_exit = long_bid if long_bid > 0 else (float((long_q or {}).get("mark") or 0.0) or long_ltp)
+    if not long_q or not short_q:
+        return max(0.05, round(fallback_net, 2)), round(fallback_short, 2)
 
-    short_ask = float((short_q or {}).get("ask") or 0.0)
-    short_ltp = float((short_q or {}).get("ltp") or 0.0)
-    short_exit = short_ask if short_ask > 0 else (float((short_q or {}).get("mark") or 0.0) or short_ltp)
+    long_bid = float(long_q.get("bid") or 0.0)
+    long_ltp = float(long_q.get("ltp") or 0.0)
+    long_exit = long_bid if long_bid > 0 else (float(long_q.get("mark") or 0.0) or long_ltp)
 
-    if long_exit > 0 and short_exit > 0:
-        return max(0.05, round(long_exit - short_exit, 2)), round(short_exit, 2)
-    return max(0.05, round(fallback_net, 2)), round(fallback_short, 2)
+    short_ask = float(short_q.get("ask") or 0.0)
+    short_ltp = float(short_q.get("ltp") or 0.0)
+    short_exit = short_ask if short_ask > 0 else (float(short_q.get("mark") or 0.0) or short_ltp)
+
+    # Non-empty exchange quotes with zero values reflect collapsed contracts, not feed loss.
+    short_cost = short_exit if short_exit > 0 else 0.05
+    return max(0.05, round(long_exit - short_cost, 2)), round(short_cost, 2)
+
+
+def resolve_trade_mark_from_quotes(
+    trade: Dict[str, Any],
+    quotes: Optional[Dict[str, Dict[str, Any]]],
+) -> Tuple[float, Optional[float]]:
+    """
+    Single source of truth for valuing an open single-leg or vertical-spread trade from quotes.
+    Distinguishes missing/disconnected quotes (fallback to entry) from present 0-bid quotes (₹0.05 floor).
+    """
+    q_map = quotes or {}
+    entry_px = float(trade["entry_price"])
+    long_sym = str(trade["symbol"])
+    short_sym = trade.get("short_contract")
+    if short_sym:
+        return _spread_net_mark_from_quotes(
+            q_map.get(long_sym),
+            q_map.get(str(short_sym)),
+            fallback_net=entry_px,
+            fallback_short=float(trade.get("short_entry_price") or 0.0),
+        )
+    q = q_map.get(long_sym)
+    if q:
+        raw_mark = float(q.get("mark") or q.get("bid") or q.get("ltp") or 0.0)
+        return round(raw_mark if raw_mark > 0.0 else 0.05, 2), None
+    return round(entry_px, 2), None
 
 
 class BaseExecutionBroker(ABC):
@@ -633,26 +662,10 @@ class PaperExecutionBroker(BaseExecutionBroker):
         for t in open_trades:
             tid = t["trade_id"]
             sym = t["symbol"]
-            entry_p = float(t["entry_price"])
-            short_sym = t.get("short_contract")
-            short_entry = float(t.get("short_entry_price") or 0.0)
-
-            if short_sym:
-                mark, short_exit = _spread_net_mark_from_quotes(
-                    live_quotes.get(sym),
-                    live_quotes.get(short_sym),
-                    fallback_net=entry_p,
-                    fallback_short=short_entry,
-                )
-                res = self.ledger.close_trade(tid, mark, reason, short_exit_price=short_exit)
-            else:
-                q = live_quotes.get(sym)
-                if q and float(q.get("mark", 0.0)) > 0:
-                    mark = float(q["mark"])
-                else:
-                    print(f" ⚠️ [PAPER RESILIENCE] Live quote missing for #{tid} ({sym}); squaring off at entry mark ₹{entry_p:.2f}.")
-                    mark = entry_p
-                res = self.ledger.close_trade(tid, mark, reason)
+            mark, short_exit = resolve_trade_mark_from_quotes(t, live_quotes)
+            if not live_quotes.get(sym):
+                print(f" ⚠️ [PAPER RESILIENCE] Live quote missing for #{tid} ({sym}); squaring off at fallback mark ₹{mark:.2f}.")
+            res = self.ledger.close_trade(tid, mark, reason, short_exit_price=short_exit)
 
             total_friction += res.get("friction", 0.0)
             total_realized_net += res.get("net_pnl", 0.0)

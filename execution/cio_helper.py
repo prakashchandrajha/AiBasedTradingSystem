@@ -144,13 +144,14 @@ def _format_preflight_text(rep: Dict[str, Any]) -> str:
     bg = au["budget"]
     sess = au["session"]
     st = au["state"]
+    cool_tag = " [COOLDOWN_30M_ACTIVE]" if bg.get("cooldown_active") else ""
     lines = [
         f"=== PREFLIGHT ({sess['date_ist']} {sess['hhmm_ist']} IST | {sess['phase']} | {sess['expiry_regime']}) ===",
         f"Authority: {au['execution_authority_mode']} | Venue={au['venue']} ({au['product']}) | EOD={sess['eod_square_off_hhmm']} | Cutoff={sess['entry_cutoff_hhmm']}",
         f"KiteSession: valid={ks['valid']} is_today={ks['is_today']} date={ks['date']} user={ks['user_id']}",
         f"Daemons: Guardian={'RUNNING' if gd['guardian_running'] else 'STOPPED'} (hb_age={gd['heartbeat_age_s']}s) | Screener(:8776)={sc.get('running')} | CUDA={cu.get('available')} ({cu.get('device')})",
         f"Budget: Demat=₹{bg['demat_budget_inr']:.0f} | Tier1=₹{bg['tier_1_super_setup_budget_inr']:.0f} | MaxRisk/Trade=₹{bg['max_single_trade_risk_inr']:.0f} | MaxPos={bg['max_concurrent_positions']} | Halt=₹{bg['daily_drawdown_hard_halt_inr']:.0f}",
-        f"State: OpenPos={st['open_positions_count']} ({st['open_symbols']}) | ArmedTriggers={rep['armed_triggers_count']} | TodayRealized=₹{bg['today_realized_pnl_inr']:.2f} | Halted={bg['drawdown_halted']} | DeskOpen={st['desk_open_symbols']}",
+        f"State: OpenPos={st['open_positions_count']} ({st['open_symbols']}) | ArmedTriggers={rep['armed_triggers_count']} | CombinedPnL=₹{bg.get('combined_daily_pnl_inr', bg['today_realized_pnl_inr']):+.2f} | Streak={bg.get('today_consecutive_losses', 0)} | Halted={bg['drawdown_halted']}{cool_tag} | DeskOpen={st['desk_open_symbols']}",
     ]
     return "\n".join(lines)
 
@@ -222,6 +223,10 @@ def run_pulse(
             "daily_loss_limit_inr": -daily_limit,
             "cooldown_half_limit_inr": round(-daily_limit * 0.5, 2),
             "remaining_budget_inr": portfolio.get("remaining_budget_inr"),
+            "today_consecutive_losses": portfolio.get("today_consecutive_losses", 0),
+            "minutes_since_last_loss": portfolio.get("minutes_since_last_loss"),
+            "cooldown_active": bool(portfolio.get("cooldown_active")),
+            "drawdown_halted": bool(portfolio.get("drawdown_halted")),
         },
         "open_trades": open_enriched,
         "armed_triggers": portfolio.get("armed_triggers") or [],
@@ -242,10 +247,11 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
     stag_limit = 25 if is_exp else 45
 
     desk_ofi = dm.get("nifty_fut_ofi_z") if dm.get("desk_pulse_fresh") else "STALE/OFFLINE"
+    risk_tag = " [HALTED]" if pnl.get("drawdown_halted") else (" [COOLDOWN_30M_ACTIVE]" if pnl.get("cooldown_active") else "")
     lines = [
         f"=== LIVE PULSE ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | EOD={sess.get('eod_square_off_hhmm')}) ===",
         f"Flow: Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% | VWAP {gen.get('above_vwap_count')}) | Breadth={mb.get('advances', 0)}A/{mb.get('declines', 0)}D (AD={mb.get('ad_ratio')}) | VIX={dm.get('india_vix')} | DeskFresh={dm.get('desk_pulse_fresh')} OFI_Z={desk_ofi}",
-        f"PnL: Realized=₹{pnl['today_realized_pnl_inr']:+.2f} | Unr=₹{pnl['total_unrealized_pnl_inr']:+.2f} | Combined=₹{pnl['combined_daily_pnl_inr']:+.2f} (50% Cool={pnl['cooldown_half_limit_inr']:.0f}, Halt={pnl['daily_loss_limit_inr']:.0f}) | RemCap=₹{pnl['remaining_budget_inr']}",
+        f"PnL: Realized=₹{pnl['today_realized_pnl_inr']:+.2f} | Unr=₹{pnl['total_unrealized_pnl_inr']:+.2f} | Combined=₹{pnl['combined_daily_pnl_inr']:+.2f} (50% Cool={pnl['cooldown_half_limit_inr']:.0f}, Halt={pnl['daily_loss_limit_inr']:.0f}) | Streak={pnl.get('today_consecutive_losses', 0)} | RemCap=₹{pnl['remaining_budget_inr']}{risk_tag}",
     ]
 
     trades = rep["open_trades"]
@@ -278,6 +284,47 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _compute_sl_cushion_and_viability(
+    entry_px: float,
+    spread_w: float,
+    delta_eff: float,
+    spot: float,
+    spot_sl: float,
+    atr_15m: float,
+    lots: int,
+    lot_sz: int,
+    direction: str,
+    policy: Any,
+    max_loss_frac: float = 0.65,
+) -> Dict[str, Any]:
+    """Shared SL/ATR cushion/risk math aligned deterministically with broker_execution.compute_trail_context."""
+    atr_mult = float(getattr(policy, "atr_trail_multiple", 1.25))
+    spread_mult = float(getattr(policy, "microstructure_spread_multiple", 2.0))
+    is_ce = direction.upper() == "CE"
+    spot_sl_valid = (spot_sl < spot) if (spot > 0 and is_ce) else ((spot_sl > spot) if spot > 0 else True)
+
+    opt_atr_15m = round(max(spread_w, atr_15m * delta_eff), 2) if atr_15m > 0 else round(max(spread_w, entry_px * 0.05), 2)
+    atr_cushion = round(max(atr_mult * opt_atr_15m, spread_mult * spread_w), 2)
+    delta_sl_pts = round(delta_eff * abs(spot - spot_sl), 2) if spot_sl_valid else 0.0
+    required_room = max(atr_cushion, delta_sl_pts)
+    raw_sl = entry_px - required_room
+    rec_sl = round_nse_tick(max(0.05, raw_sl))
+    sl_viable = bool(spot_sl_valid and entry_px > 0 and raw_sl > 0.05 and (required_room <= entry_px * max_loss_frac))
+    risk_per_share = round(max(0.05, entry_px - rec_sl), 2)
+    qty = int(lots) * int(lot_sz)
+    return {
+        "spot_sl_valid": spot_sl_valid,
+        "option_atr_15m": opt_atr_15m,
+        "atr_cushion": atr_cushion,
+        "spot_sl_delta_pts": delta_sl_pts,
+        "recommended_sl": rec_sl,
+        "sl_viable": sl_viable,
+        "risk_per_share": risk_per_share,
+        "max_risk_inr": round(risk_per_share * qty, 2),
+        "ticket_inr": round(entry_px * qty, 2),
+    }
+
+
 def _calibrate_contract(
     contract: Dict[str, Any],
     spot: float,
@@ -291,30 +338,29 @@ def _calibrate_contract(
     spread_w = float(contract.get("spread_pts") or 0.0)
     lot_sz = int(contract.get("lot_size") or 1)
     strike_val = float(contract.get("strike") or 0.0)
-    is_ce = str(contract.get("direction") or "CE").upper() == "CE"
+    direction = str(contract.get("direction") or "CE").upper()
+    is_ce = direction == "CE"
 
     delta_abs = abs(float(contract.get("delta") or 0.50))
     if spot > 0 and strike_val > 0:
         g = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=strike_val, dte=max(0.15, float(dte_days)), iv=0.18)
         bs_delta = abs(g.delta_call if is_ce else g.delta_put)
-        if 0.05 <= bs_delta <= 0.99:
-            delta_abs = round(bs_delta, 3)
+        if 0.01 <= bs_delta <= 0.99:
+            delta_abs = round(max(0.15, min(0.95, bs_delta)), 3)
 
-    opt_atr_15m = round(max(spread_w, atr_15m * delta_abs), 2)
-    atr_cushion = round(
-        max(policy.atr_trail_multiple * opt_atr_15m, policy.microstructure_spread_multiple * spread_w),
-        2,
+    m = _compute_sl_cushion_and_viability(
+        entry_px=entry_ask,
+        spread_w=spread_w,
+        delta_eff=delta_abs,
+        spot=spot,
+        spot_sl=spot_sl,
+        atr_15m=atr_15m,
+        lots=lots,
+        lot_sz=lot_sz,
+        direction=direction,
+        policy=policy,
+        max_loss_frac=0.65,
     )
-    delta_sl_pts = round(delta_abs * abs(spot - spot_sl), 2)
-    required_room = max(atr_cushion, delta_sl_pts)
-    raw_sl = entry_ask - required_room
-    rec_sl = round_nse_tick(max(0.05, raw_sl))
-    sl_viable = bool(entry_ask > 0 and raw_sl > 0.05 and (required_room <= entry_ask * 0.65))
-    risk_per_share = round(max(0.05, entry_ask - rec_sl), 2)
-    qty = int(lots) * lot_sz
-    max_risk_inr = round(risk_per_share * qty, 2)
-    ticket_inr = round(entry_ask * qty, 2)
-
     return {
         "tradingsymbol": contract.get("tradingsymbol"),
         "strike": contract.get("strike"),
@@ -324,18 +370,19 @@ def _calibrate_contract(
         "spread_pts": spread_w,
         "spread_pct": contract.get("spread_pct"),
         "delta_abs": round(delta_abs, 3),
-        "option_atr_15m": opt_atr_15m,
-        "atr_cushion": atr_cushion,
-        "spot_sl_delta_pts": delta_sl_pts,
-        "recommended_option_sl": rec_sl,
-        "sl_viable": sl_viable,
-        "recommended_target": round_nse_tick(entry_ask + max(2.2 * risk_per_share, float(contract.get("hurdle_3x_pts") or 0.0))),
+        "option_atr_15m": m["option_atr_15m"],
+        "atr_cushion": m["atr_cushion"],
+        "spot_sl_delta_pts": m["spot_sl_delta_pts"],
+        "spot_sl_valid": m["spot_sl_valid"],
+        "recommended_option_sl": m["recommended_sl"],
+        "sl_viable": m["sl_viable"],
+        "recommended_target": round_nse_tick(entry_ask + max(2.2 * m["risk_per_share"], float(contract.get("hurdle_3x_pts") or 0.0))),
         "lots": lots,
         "lot_size": lot_sz,
-        "ticket_inr": ticket_inr,
-        "within_tier1_cap": ticket_inr <= policy.tier_1_super_setup_budget_inr,
-        "max_risk_inr": max_risk_inr,
-        "within_risk_cap": max_risk_inr <= policy.max_single_trade_risk_inr,
+        "ticket_inr": m["ticket_inr"],
+        "within_tier1_cap": m["ticket_inr"] <= policy.tier_1_super_setup_budget_inr,
+        "max_risk_inr": m["max_risk_inr"],
+        "within_risk_cap": m["max_risk_inr"] <= policy.max_single_trade_risk_inr,
         "hurdle_3x_pts": contract.get("hurdle_3x_pts"),
     }
 
@@ -367,21 +414,26 @@ def _calibrate_vertical_spread(
     net_delta = round(max(0.05, min(0.95, abs(d_long - d_short))), 3)
 
     net_debit = float(spread_hint["net_debit"])
-    spread_w = float(primary.get("spread_pts") or 0.0)
-    opt_atr_15m = round(max(spread_w, atr_15m * net_delta), 2)
-    atr_cushion = round(max(policy.atr_trail_multiple * opt_atr_15m, spread_w), 2)
-    delta_sl_pts = round(net_delta * abs(spot - spot_sl), 2)
-    required_room = max(atr_cushion, delta_sl_pts)
-    raw_sl = net_debit - required_room
-    rec_sl = round_nse_tick(max(0.05, raw_sl))
-    sl_viable = bool(net_debit > 0 and raw_sl > 0.05 and (required_room <= net_debit * 0.70))
-    qty = int(lots) * int(lot_size)
-    risk_per_share = round(max(0.05, net_debit - rec_sl), 2)
-    max_risk_inr = round(risk_per_share * qty, 2)
-    net_ticket = round(net_debit * qty, 2)
+    long_spread = float(spread_hint.get("long_spread_pts") if spread_hint.get("long_spread_pts") is not None else (primary.get("spread_pts") or 0.0))
+    short_spread = float(spread_hint.get("short_spread_pts") or 0.0)
+    spread_w = round(long_spread + short_spread, 2)
 
-    long_entry = float(primary.get("premium") or net_debit)
+    m = _compute_sl_cushion_and_viability(
+        entry_px=net_debit,
+        spread_w=spread_w,
+        delta_eff=net_delta,
+        spot=spot,
+        spot_sl=spot_sl,
+        atr_15m=atr_15m,
+        lots=lots,
+        lot_sz=lot_size,
+        direction=direction,
+        policy=policy,
+        max_loss_frac=0.70,
+    )
+    qty = int(lots) * int(lot_size)
     short_entry = float(spread_hint.get("short_bid") or 0.0)
+    long_entry = float(primary.get("premium") or (net_debit + short_entry))
     fric_4leg = AIPaperLedger.calculate_vertical_spread_friction(
         long_entry=long_entry,
         long_exit=long_entry,
@@ -397,13 +449,15 @@ def _calibrate_vertical_spread(
         "short_contract": short_sym,
         "net_debit": net_debit,
         "net_delta_abs": net_delta,
-        "atr_cushion": atr_cushion,
-        "recommended_net_sl": rec_sl,
-        "sl_viable": sl_viable,
-        "net_ticket_inr": net_ticket,
-        "max_risk_inr": max_risk_inr,
-        "within_risk_cap": max_risk_inr <= policy.max_single_trade_risk_inr,
-        "within_spread_debit_cap": net_ticket <= policy.max_spread_net_debit_inr,
+        "spread_width_pts": spread_w,
+        "atr_cushion": m["atr_cushion"],
+        "spot_sl_valid": m["spot_sl_valid"],
+        "recommended_net_sl": m["recommended_sl"],
+        "sl_viable": m["sl_viable"],
+        "net_ticket_inr": m["ticket_inr"],
+        "max_risk_inr": m["max_risk_inr"],
+        "within_risk_cap": m["max_risk_inr"] <= policy.max_single_trade_risk_inr,
+        "within_spread_debit_cap": m["ticket_inr"] <= policy.max_spread_net_debit_inr,
         "friction_4leg_inr": fric_4leg,
         "hurdle_3x_pts_4leg": round(fps * 3.0, 2),
     }
@@ -442,12 +496,16 @@ def run_sl_audit(
         sign = -1.0 if d_upper == "CE" else 1.0
         eff_spot_sl = round(spot + sign * max(atr_15m * 1.25, atr_5m), 2)
 
-    pool_key = "ce_top" if d_upper == "CE" else "pe_top"
-    cands = list((setup.get("contracts") or {}).get(pool_key) or [])
-    for rec in (setup.get("contracts") or {}).get("recommended") or []:
-        if str(rec.get("direction") or "").upper() == d_upper and rec.get("tradingsymbol") not in {x.get("tradingsymbol") for x in cands}:
-            cands.append(rec)
+    spot_sl_valid = (eff_spot_sl < spot) if (spot > 0 and d_upper == "CE") else ((eff_spot_sl > spot) if spot > 0 else True)
 
+    contracts_box = setup.get("contracts") or {}
+    pool_key = "ce_top" if d_upper == "CE" else "pe_top"
+    all_dir_cands = list(contracts_box.get(pool_key) or [])
+    for rec in contracts_box.get("recommended") or []:
+        if str(rec.get("direction") or "").upper() == d_upper and rec.get("tradingsymbol") not in {x.get("tradingsymbol") for x in all_dir_cands}:
+            all_dir_cands.append(rec)
+
+    cands = list(all_dir_cands)
     if strike is not None:
         filtered = [c for c in cands if abs(float(c.get("strike") or 0.0) - float(strike)) < 1e-6]
         if filtered:
@@ -459,11 +517,14 @@ def run_sl_audit(
     ]
 
     spread_audit = None
-    spread_hint = (setup.get("contracts") or {}).get("vertical_spread_hint")
-    if spread_hint and cands and str(cands[0].get("direction") or "").upper() == d_upper:
+    dir_hint_key = "ce_spread_hint" if d_upper == "CE" else "pe_spread_hint"
+    spread_hint = contracts_box.get(dir_hint_key) or contracts_box.get("vertical_spread_hint")
+    if spread_hint and str(spread_hint.get("long_contract") or "").upper().endswith(d_upper) and all_dir_cands:
+        long_tsym = str(spread_hint["long_contract"]).upper()
+        primary = next((c for c in all_dir_cands if str(c.get("tradingsymbol") or "").upper() == long_tsym), all_dir_cands[0])
         spread_audit = _calibrate_vertical_spread(
             spread_hint=spread_hint,
-            primary=cands[0],
+            primary=primary,
             symbol=sym,
             direction=d_upper,
             spot=spot,
@@ -483,6 +544,7 @@ def run_sl_audit(
         "atr_5m": atr_5m,
         "atr_15m": atr_15m,
         "spot_sl": eff_spot_sl,
+        "spot_sl_valid": spot_sl_valid,
         "delivery_blocked": bool(setup.get("delivery_blocked")),
         "gex_regime": (setup.get("gex_nuvama") or {}).get("gex_regime"),
         "candidates": calibrated,
@@ -493,11 +555,14 @@ def run_sl_audit(
 
 
 def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
+    sl_side_tag = "" if rep.get("spot_sl_valid", True) else " [INVALID_SPOT_SL_SIDE]"
     lines = [
-        f"=== SL-AUDIT {rep['symbol']} {rep['direction']} | Spot={rep['spot']} | 5mATR={rep['atr_5m']} 15mATR={rep['atr_15m']} | SpotSL={rep['spot_sl']} | GEX={rep.get('gex_regime')} | DelivBan={rep['delivery_blocked']} ==="
+        f"=== SL-AUDIT {rep['symbol']} {rep['direction']} | Spot={rep['spot']} | 5mATR={rep['atr_5m']} 15mATR={rep['atr_15m']} | SpotSL={rep['spot_sl']}{sl_side_tag} | GEX={rep.get('gex_regime')} | DelivBan={rep['delivery_blocked']} ==="
     ]
     for c in rep.get("candidates") or []:
-        if not c["sl_viable"]:
+        if not c.get("spot_sl_valid", True):
+            cap_tag = "INVALID_SPOT_SL_SIDE"
+        elif not c["sl_viable"]:
             cap_tag = "SL_TOO_DEEP_FOR_STRIKE"
         elif not c["within_risk_cap"]:
             cap_tag = "EXCEEDS_RISK_CAP"
@@ -508,7 +573,9 @@ def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
         )
     vs = rep.get("vertical_spread")
     if vs:
-        if not vs["sl_viable"]:
+        if not vs.get("spot_sl_valid", True):
+            sp_tag = "INVALID_SPOT_SL_SIDE"
+        elif not vs["sl_viable"]:
             sp_tag = "SL_TOO_DEEP_FOR_SPREAD"
         elif not (vs["within_risk_cap"] and vs["within_spread_debit_cap"]):
             sp_tag = "EXCEEDS_CAP"
@@ -663,7 +730,7 @@ def run_eod_review(
     fric_tot = round(sum(float(t["statutory_friction"]) for t in closed_like), 2)
     net_tot = round(sum(float(t["net_pnl"]) for t in closed_like), 2)
 
-    recent_decisions = cp.ledger.get_recent_cio_decisions(limit=100)
+    recent_decisions = cp.ledger.get_recent_cio_decisions(limit=1000)
     day_decisions = [d for d in recent_decisions if str(d.get("timestamp_ist") or "").startswith(date_ist)]
     action_counts: Dict[str, int] = {}
     for d in day_decisions:

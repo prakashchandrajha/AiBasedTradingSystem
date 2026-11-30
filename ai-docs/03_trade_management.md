@@ -66,6 +66,6 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 
 ## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
 
-- Track **Closed + Open Unrealized PnL** (`today_realized_pnl_inr + total_unrealized_pnl_inr`) from `get_portfolio()`.
-- **2 consecutive losses OR combined loss >= 50% of daily limit:** Mandatory **30-min cooldown** before any new trigger.
-- **Combined loss >= daily loss limit (`-10%` of demat budget):** Hard stop for the day.
+- **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**.
+- **2 consecutive losses OR combined loss >= 50% of daily limit:** `cooldown_active` / `[COOLDOWN_30M_ACTIVE]` surfaces automatically in authority/pulse — honor a **30-min cooldown** before any new entry/trigger.
+- **Combined loss <= daily loss limit (`-10%` of demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).

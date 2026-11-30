@@ -215,14 +215,17 @@ def evaluate_session_clock(
     elif hhmm < "09:45":
         phase = "OPEN_DISCOVERY"
         entries_allowed = True
-    elif hhmm < "11:30":
+    elif hhmm < "11:15":
         phase = "MORNING_FLOW"
         entries_allowed = True
+    elif hhmm < "12:00":
+        phase = "MIDDAY_LULL"
+        entries_allowed = True
     elif hhmm < "13:30":
-        phase = "MIDDAY_CHOP"
+        phase = "EUROPEAN_CROSS_FLOW"
         entries_allowed = True
     elif hhmm <= cutoff_str:
-        phase = "AFTERNOON_TREND"
+        phase = "AFTERNOON_EXPANSION"
         entries_allowed = True
     elif hhmm < eod_str:
         phase = "NO_NEW_ENTRIES"

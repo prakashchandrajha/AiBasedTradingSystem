@@ -98,8 +98,9 @@ active_trade_management:
     opening_quarantine_start: "09:15"
     opening_quarantine_end: "09:25"
     golden_window_1: "09:26 - 11:15"
-    midday_volatility_gate: "11:15 - 13:25" # Allow entries only if 15m vol > 1.3x median
-    golden_window_2: "13:25 - 14:40" # CIO entry cutoff; after this the system is manage-only
+    midday_lull_compression: "11:15 - 12:00" # True lunch lull & IV compression
+    golden_window_2_european: "12:00 - 13:30" # European cross-flow (DAX pre-market 12:00, DAX open 12:30)
+    golden_window_3_afternoon: "13:30 - 14:40" # London open (13:30) & trend expansion
     cio_entry_cutoff: "14:40"
     expiry_0_dte_mandatory_flat: "14:55"   # Flat by 02:55 PM on 0-DTE to avoid pin/STT
     staged_exit_passive_walk: "15:10"      # Step 1 tick every 20 seconds

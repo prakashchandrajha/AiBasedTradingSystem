@@ -185,6 +185,39 @@ def is_delivery_restricted_stock(symbol: str, expiry_str: Optional[str], today: 
     return False, t_days
 
 
+def compute_european_session_schedule(today: date) -> Dict[str, Any]:
+    """Computes exact IST times for European market milestones dynamically accounting for Daylight Saving Time (DST)."""
+    try:
+        from zoneinfo import ZoneInfo
+        berlin_tz = ZoneInfo("Europe/Berlin")
+        london_tz = ZoneInfo("Europe/London")
+        ist_tz = ZoneInfo("Asia/Kolkata")
+
+        # 08:00 CET Frankfurt specialist floor / early trading
+        berlin_floor = datetime(today.year, today.month, today.day, 8, 0, tzinfo=berlin_tz)
+        # 09:00 CET Xetra continuous cash trading open
+        berlin_cash = datetime(today.year, today.month, today.day, 9, 0, tzinfo=berlin_tz)
+        # 08:00 GMT/BST London Stock Exchange continuous cash trading open
+        london_cash = datetime(today.year, today.month, today.day, 8, 0, tzinfo=london_tz)
+
+        floor_ist = berlin_floor.astimezone(ist_tz).strftime("%H:%M")
+        xetra_ist = berlin_cash.astimezone(ist_tz).strftime("%H:%M")
+        lse_ist = london_cash.astimezone(ist_tz).strftime("%H:%M")
+        is_dst = bool(berlin_floor.dst())
+    except Exception:
+        floor_ist = "12:30"
+        xetra_ist = "13:30"
+        lse_ist = "13:30"
+        is_dst = False
+
+    return {
+        "is_european_dst": is_dst,
+        "frankfurt_floor_hhmm": floor_ist,
+        "xetra_cash_open_hhmm": xetra_ist,
+        "lse_cash_open_hhmm": lse_ist,
+    }
+
+
 def evaluate_session_clock(
     policy: Optional[TradingPolicy] = None,
     now_ist: Optional[datetime] = None,
@@ -203,6 +236,10 @@ def evaluate_session_clock(
     close_str = f"{close_t[0]:02d}:{close_t[1]:02d}"
     cutoff_str = f"{cutoff_t[0]:02d}:{cutoff_t[1]:02d}"
 
+    euro_sched = compute_european_session_schedule(today)
+    floor_hhmm = str(euro_sched["frankfurt_floor_hhmm"])
+    cash_hhmm = str(euro_sched["xetra_cash_open_hhmm"])
+
     if now.weekday() >= 5:
         phase = "WEEKEND_CLOSED"
         entries_allowed = False
@@ -212,23 +249,26 @@ def evaluate_session_clock(
     elif hhmm < "09:15":
         phase = "OPEN_AUCTION"
         entries_allowed = False
-    elif hhmm < "09:45":
-        phase = "OPEN_DISCOVERY"
-        entries_allowed = True
+    elif hhmm < "09:25":
+        phase = "OPENING_QUARANTINE"
+        entries_allowed = False
     elif hhmm < "11:15":
         phase = "MORNING_FLOW"
         entries_allowed = True
     elif hhmm < "12:00":
         phase = "MIDDAY_LULL"
         entries_allowed = True
-    elif hhmm < "13:30":
-        phase = "EUROPEAN_CROSS_FLOW"
+    elif hhmm < floor_hhmm:
+        phase = "PRE_EUROPE_SWEEP"
+        entries_allowed = True
+    elif hhmm < cash_hhmm:
+        phase = "EUROPEAN_PRE_MARKET"
         entries_allowed = True
     elif hhmm <= cutoff_str:
-        phase = "AFTERNOON_EXPANSION"
+        phase = "EUROPEAN_CASH_EXPANSION"
         entries_allowed = True
     elif hhmm < eod_str:
-        phase = "NO_NEW_ENTRIES"
+        phase = "ENTRY_CUTOFF_MANAGEMENT"
         entries_allowed = False
     elif hhmm <= close_str:
         phase = "EOD_SQUARE_OFF"
@@ -250,6 +290,7 @@ def evaluate_session_clock(
         "is_expiry_day": is_exp,
         "expiry_regime": "EXPIRY_DAY" if is_exp else "NORMAL_DAY",
         "cas_regime_active": today >= date(2026, 12, 7),
+        "european_schedule": euro_sched,
     }
 
 

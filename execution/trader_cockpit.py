@@ -342,6 +342,8 @@ class TraderCockpit:
         self.sensibull = sensibull or SensibullEngine()
         self._desk_solver = desk_solver
         self._desk_solver_attempted = desk_solver is not None
+        self._mc_engine = None
+        self._mc_engine_attempted = False
         self.now_fn = now_fn
 
     def _current_ist(self) -> Optional[datetime]:
@@ -356,10 +358,83 @@ class TraderCockpit:
                 self._desk_solver = None
         return self._desk_solver
 
+    def _get_mc_engine(self) -> Optional[Any]:
+        if not self._mc_engine_attempted:
+            self._mc_engine_attempted = True
+            try:
+                from mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+                self._mc_engine = EnhancedAPEXOptionMonteCarlo(
+                    config=APEXConfig(n_paths=10000, use_cuda_graph=True)
+                )
+            except Exception:
+                self._mc_engine = None
+        return self._mc_engine
+
+    def _estimate_current_bar_index(self) -> int:
+        now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+        open_time = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        diff_minutes = (now - open_time).total_seconds() / 60.0
+        if diff_minutes <= 0:
+            return 0
+        bar = int(diff_minutes // 5)
+        return max(0, min(71, bar))
+
+    def _run_option_monte_carlo(
+        self,
+        snap: LiveMarketSnapshot,
+        contract_info: Dict[str, Any],
+        direction: str,
+        vwap: float,
+        call_wall: Optional[float],
+        put_wall: Optional[float],
+        atr_5m: float,
+        t_days: float,
+        lots: int = 1,
+    ) -> Dict[str, Any]:
+        sim = self._get_mc_engine()
+        if sim is None:
+            return {"status": "UNAVAILABLE", "reason": "MC_ENGINE_NOT_AVAILABLE"}
+
+        strike = float(contract_info.get("strike") or snap.spot_price)
+        ask_px = float(contract_info.get("ask") or contract_info.get("premium") or 1.0)
+        lot_sz = int(contract_info.get("lot_size") or snap.lot_size or 1)
+        dte = max(0.15, float(t_days))
+
+        res = sim.simulate(
+            spot=float(snap.spot_price),
+            strike=strike,
+            option_type="CE" if str(direction).upper() == "CE" else "PE",
+            days_to_expiry=dte,
+            entry_premium=ask_px,
+            vwap=float(vwap or snap.spot_price),
+            call_wall=float(call_wall) if call_wall else None,
+            put_wall=float(put_wall) if put_wall else None,
+            call_oi_density=1.0 if call_wall else 0.0,
+            put_oi_density=1.0 if put_wall else 0.0,
+            lot_size=lot_sz,
+            lots=int(lots),
+            target_pct=0.35,
+            stop_loss_pct=0.18,
+            entry_bar=self._estimate_current_bar_index(),
+        )
+        return {
+            "status": "OK",
+            "expected_value_inr": round(float(res["expected_value_inr"]), 2),
+            "p_win_target": round(float(res["p_win_target"]) * 100, 1),
+            "p_breakeven_scratch": round(float(res["p_breakeven_scratch"]) * 100, 1),
+            "p_loss_hard_stop": round(float(res["p_loss_hard_stop"]) * 100, 1),
+            "p_intrabar_wick_stop": round(float(res["p_intrabar_wick_stop"]) * 100, 1),
+            "cvar5_inr": round(float(res["cvar5_inr"]), 2),
+            "profit_factor": round(float(res["profit_factor"]), 3),
+            "win_loss_ratio": round(float(res["win_loss_ratio"]), 3),
+            "gpu_execution_ms": round(float(res["gpu_execution_ms"]), 2),
+        }
+
     # ------------------------------------------------------------------
     # 1. Authority & Session Control
     # ------------------------------------------------------------------
     def get_trading_authority(self) -> Dict[str, Any]:
+        self.policy = get_trading_policy()
         clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
         open_trades = self.ledger.get_open_trades()
         today_pnl = self.ledger.get_today_pnl()
@@ -784,6 +859,23 @@ class TraderCockpit:
         if delivery_blocked:
             score -= 35.0
 
+        mc_summary = None
+        if primary_list:
+            top_c = primary_list[0]
+            try:
+                mc_summary = self._run_option_monte_carlo(
+                    snap=snap,
+                    contract_info=top_c,
+                    direction=bias,
+                    vwap=coiled_eval.vwap if coiled_eval else tech.vwap,
+                    call_wall=sensi.call_wall_strike if sensi else None,
+                    put_wall=sensi.put_wall_strike if sensi else None,
+                    atr_5m=atr_5m,
+                    t_days=t_days or 1.0,
+                )
+            except Exception as e:
+                mc_summary = {"status": "ERROR", "error": str(e)}
+
         return {
             "symbol": sym,
             "score": round(max(0.0, min(100.0, score)), 1),
@@ -842,6 +934,7 @@ class TraderCockpit:
                 "pe_top": pe_contracts[:2],
                 "vertical_spread_hint": spread_hint,
             },
+            "monte_carlo": mc_summary,
             "screener": sc_match,
         }
 
@@ -1253,6 +1346,7 @@ class TraderCockpit:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
 
         # 1. Drawdown hard halt
+        self.policy = get_trading_policy()
         today_pnl = self.ledger.get_today_pnl()
         drawdown_limit = -float(self.policy.daily_loss_limit_inr)
         if today_pnl <= drawdown_limit:
@@ -1326,6 +1420,71 @@ class TraderCockpit:
                 if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
                     return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
 
+        # 7. GPU Monte Carlo Pre-Flight Sanity Check
+        mc_eval = None
+        sim = self._get_mc_engine()
+        if sim is not None:
+            try:
+                import re
+                strike_val = 0.0
+                # 1. Weekly format (e.g. NIFTY26D0224050CE)
+                m_wk = re.search(r"\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
+                if m_wk:
+                    strike_val = float(m_wk.group(1))
+                else:
+                    # 2. Monthly format (e.g. SBIN26MAR820CE)
+                    m_mo = re.search(r"[A-Z]{3}(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
+                    if m_mo:
+                        strike_val = float(m_mo.group(1))
+                    else:
+                        m_fall = re.search(r"(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
+                        if m_fall:
+                            strike_val = float(m_fall.group(1))
+
+                # Fetch real spot price for accurate moneyness simulation
+                spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+                real_spot = float(spot_map.get(sym) or 0.0)
+                if real_spot <= 0.0:
+                    real_spot = strike_val if strike_val > 0.0 else 100.0
+                if strike_val <= 0.0:
+                    strike_val = real_spot
+
+                dte = max(0.15, float(t_days or 1.0))
+                tgt_pct = round(max(0.30, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
+                sl_pct = round(min(0.90, max(0.05, (exec_px - sl_px) / max(0.1, exec_px))), 3)
+
+                mc_res = sim.simulate(
+                    spot=real_spot,
+                    strike=strike_val,
+                    option_type=d_upper,
+                    days_to_expiry=dte,
+                    entry_premium=exec_px,
+                    vwap=real_spot,
+                    lot_size=lot_size,
+                    lots=int(lots),
+                    target_pct=tgt_pct,
+                    stop_loss_pct=sl_pct,
+                    entry_bar=self._estimate_current_bar_index(),
+                )
+                mc_eval = {
+                    "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
+                    "p_win_target": round(float(mc_res["p_win_target"]) * 100, 1),
+                    "p_loss_hard_stop": round(float(mc_res["p_loss_hard_stop"]) * 100, 1),
+                    "p_intrabar_wick_stop": round(float(mc_res["p_intrabar_wick_stop"]) * 100, 1),
+                    "cvar5_inr": round(float(mc_res["cvar5_inr"]), 2),
+                    "profit_factor": round(float(mc_res["profit_factor"]), 3),
+                    "gpu_execution_ms": round(float(mc_res["gpu_execution_ms"]), 2),
+                }
+                # Catastrophic negative EV circuit breaker (e.g. EV worse than -75% of max risk)
+                if float(mc_res["expected_value_inr"]) < -max(500.0, max_risk * 0.75):
+                    return {
+                        "status": "REJECTED",
+                        "reason": f"SEVERELY_NEGATIVE_MONTE_CARLO_EV:{mc_res['expected_value_inr']:.2f}_INR (P_Wick_Stop: {mc_res['p_intrabar_wick_stop']*100:.1f}%)",
+                        "monte_carlo": mc_eval,
+                    }
+            except Exception:
+                mc_eval = None
+
         result = self.broker.execute_entry(
             symbol=sym,
             direction=d_upper,
@@ -1343,6 +1502,8 @@ class TraderCockpit:
             short_contract=short_tsym,
             short_exec_px=short_exec_px,
         )
+        if mc_eval is not None:
+            result["monte_carlo"] = mc_eval
         if result.get("status") == "OPENED_TRADE":
             append_alert("INFO", "TRADE_OPENED", f"Opened #{result.get('trade_id')} {long_tsym} @ ₹{exec_px:.2f} SL ₹{sl_px:.2f}", result)
         return result

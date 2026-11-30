@@ -112,7 +112,6 @@ class TradingPolicy:
         return self.eod_square_off
 
 
-@lru_cache(maxsize=1)
 def get_trading_policy() -> TradingPolicy:
     """Load the repository policy and reject any autonomous-execution configuration."""
     try:

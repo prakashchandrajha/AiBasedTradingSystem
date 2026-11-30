@@ -33,3 +33,4 @@ execution/runtime/
 .env
 .env.*
 !.env.example
+.kite_session

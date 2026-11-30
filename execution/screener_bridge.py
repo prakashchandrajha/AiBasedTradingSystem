@@ -534,17 +534,18 @@ class ScreenerBridgeState:
             else:
                 candidates = score_screen_capture(capture)
                 existing["last_screen_query"] = job.query or capture.get("url", "")
-                existing["screen_candidates"] = candidates
-                companies = existing.get("companies") if isinstance(existing.get("companies"), dict) else {}
-                for c in candidates:
-                    companies[c["symbol"]] = c
-                existing["companies"] = companies
+                if candidates:
+                    existing["screen_candidates"] = candidates
+                    companies = existing.get("companies") if isinstance(existing.get("companies"), dict) else {}
+                    for c in candidates:
+                        companies[c["symbol"]] = c
+                    existing["companies"] = companies
                 scored_out = {
                     "status": "OK",
                     "job_id": job_id,
                     "job_type": "screen",
-                    "candidate_count": len(candidates),
-                    "screen_candidates": candidates,
+                    "candidate_count": len(existing.get("screen_candidates") or []),
+                    "screen_candidates": existing.get("screen_candidates") or [],
                 }
 
             _atomic_write_json(self.intel_path, existing)

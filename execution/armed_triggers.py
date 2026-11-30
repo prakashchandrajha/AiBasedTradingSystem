@@ -193,10 +193,19 @@ def list_triggers(
     active_only: bool = False,
     trigger_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Lists persisted triggers (optionally filtered to status == 'ARMED')."""
+    """Lists persisted triggers (optionally filtered to status == 'ARMED' and not expired)."""
     path = trigger_path or DEFAULT_TRIGGERS_PATH
+    ts = time.time()
     with _trigger_file_lock(path):
         triggers = _load_triggers_unlocked(path)
+        dirty = False
+        for trg in triggers:
+            if trg.get("status") == "ARMED" and ts >= float(trg.get("expires_ts") or 0.0):
+                trg["status"] = "EXPIRED"
+                trg["status_reason"] = "TTL_EXPIRED"
+                dirty = True
+        if dirty:
+            _save_triggers_unlocked(path, triggers)
     if active_only:
         return [t for t in triggers if t.get("status") == "ARMED"]
     return triggers

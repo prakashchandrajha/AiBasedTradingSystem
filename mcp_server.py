@@ -28,6 +28,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
         sys.path.insert(0, _p)
 
 import armed_triggers  # noqa: E402
+import cio_helper  # noqa: E402
 import screener_bridge  # noqa: E402
 from trader_cockpit import TraderCockpit, check_alerts as _check_alerts_impl, get_cockpit  # noqa: E402
 
@@ -35,14 +36,13 @@ _TRADER_INSTRUCTIONS = (
     "You are the Sole AI Trader and Master Decision-Maker for Indian F&O (Nifty, BankNifty, "
     "and liquid F&O stocks). The Python backend (Cockpit + Guardian + Desk + Varuma + Coiled EMA + "
     "Sensibull + Nuvama/GEX + NSE MCP + Screener :8776) is strictly your execution hand: it NEVER "
-    "takes autonomous entries or profit-taking exits. Call `get_briefing` first during market hours "
-    "to spot COILED_READY (pre-move compression near VWAP) and FLOW_BREAKOUT setups, use "
-    "`inspect_symbol` to verify exact barriers/option chain/walls/GEX/friction, and use either "
-    "`authorize_entry` (immediate fill with mandatory Option SL) or `arm_trigger` (wait for spot "
-    "breakout with max_ask ceiling). Manage winners/losers actively via `manage_position` "
-    "(TRAIL_SL, PARTIAL_BOOK, BOOK_PROFIT, EXIT) respecting ATR-scaled trailing cushions, "
-    "exact-entry microstructure buffer, and 50% graduated SL steps (check `get_portfolio` trailing_guidance), "
-    "or record discipline via `log_stand_aside`."
+    "takes autonomous entries or profit-taking exits. Follow the modular playbooks per phase: "
+    "`ai-docs/01_pre_market.md` (boot/morning prep), `ai-docs/02_trade_selection.md` (money flow, "
+    "setup audit, SL calibration, entry), and `ai-docs/03_trade_management.md` (active trades: "
+    "Scenario 1/2/3, patience vs exit, trailing guardrails). Use fast compact shortcuts "
+    "(`get_compact_radar`, `audit_sl_sizing`, `get_trade_pulse`, `get_eod_review`) in-session to "
+    "avoid heavy JSON overhead, `inspect_symbol` for deep chain/walls/GEX/friction, and "
+    "`authorize_entry` / `arm_trigger` / `manage_position` / `log_stand_aside` for all execution."
 )
 
 mcp = FastMCP(name="ai-trader", instructions=_TRADER_INSTRUCTIONS)
@@ -262,6 +262,55 @@ def nse_query(
         arguments=arguments or {},
         server=server,
     )
+
+
+def _run_shortcut(fn: Callable[..., Dict[str, Any]], as_json: bool = False, **kwargs: Any) -> str:
+    """Runs a read-only cio_helper shortcut on the hot in-memory cockpit."""
+    with contextlib.redirect_stdout(sys.stderr):
+        res = fn(cockpit=_active_cockpit(), **kwargs)
+    if as_json:
+        clean = {k: v for k, v in res.items() if k != "formatted_text"}
+        return json.dumps(clean, indent=2, ensure_ascii=False, default=str)
+    return str(res.get("formatted_text") or json.dumps(res, indent=2, ensure_ascii=False, default=str))
+
+
+@mcp.tool
+def get_compact_radar(top_n: int = 8, force_refresh: bool = True, as_json: bool = False) -> str:
+    """Compact ~20-line live money-flow & candidate radar (avoids 130KB JSON bloat of get_briefing)."""
+    return _run_shortcut(cio_helper.run_radar, as_json=as_json, top_n=top_n, force_briefing=force_refresh)
+
+
+@mcp.tool
+def get_trade_pulse(force_refresh: bool = True, mark_read: bool = False, as_json: bool = False) -> str:
+    """Compact active-trade monitoring pulse: MTM bid mark, minutes_open, combined PnL, trailing_guidance & live flow."""
+    return _run_shortcut(cio_helper.run_pulse, as_json=as_json, mark_read=mark_read, force_briefing=force_refresh)
+
+
+@mcp.tool
+def audit_sl_sizing(
+    symbol: str,
+    direction: str,
+    spot_sl: Optional[float] = None,
+    strike: Optional[float] = None,
+    lots: int = 1,
+    as_json: bool = False,
+) -> str:
+    """Pre-entry ATR-synced Option SL, ₹3,000 risk cap, and vertical debit spread hurdle calculator."""
+    return _run_shortcut(
+        cio_helper.run_sl_audit,
+        as_json=as_json,
+        symbol=symbol,
+        direction=direction,
+        spot_sl=spot_sl,
+        strike=strike,
+        lots=lots,
+    )
+
+
+@mcp.tool
+def get_eod_review(target_date: Optional[str] = None, as_json: bool = False) -> str:
+    """Read-only post-market review of session trades, statutory friction, hold times, decisions & triggers."""
+    return _run_shortcut(cio_helper.run_eod_review, as_json=as_json, target_date=target_date)
 
 
 if __name__ == "__main__":  # pragma: no cover

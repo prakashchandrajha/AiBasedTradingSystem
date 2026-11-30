@@ -116,7 +116,7 @@ def run_guardian_cycle(
     clock = evaluate_session_clock(cockpit.policy, now_ist=now_dt)
 
     open_trades = cockpit.ledger.get_open_trades()
-    active_triggers = armed_triggers.list_triggers(active_only=True, trigger_path=trigger_path)
+    active_triggers = armed_triggers.list_triggers(active_only=True, trigger_path=trigger_path, now_ts=ts)
 
     opt_syms, spot_syms = _collect_contracts_for_trades_and_triggers(open_trades, active_triggers)
     quotes = cockpit.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}

@@ -476,10 +476,10 @@ class TechnicalLensEngine:
             confluence_points.append(f"Options OI confirms ({options_recommendation} with {int(options_confidence*100)}% conviction)")
 
         # 3. GEX & Squeeze Telemetry (Quantsapp) - 20 pts
-        if gex_regime == "SHORT_GAMMA_VOL" or gamma_squeeze_score >= 60.0:
+        if gex_regime in ("SHORT_GAMMA_VOLATILITY", "SHORT_GAMMA_VOL") or gamma_squeeze_score >= 60.0:
             score += 20
             confluence_points.append(f"Gamma Squeeze active (Score: {gamma_squeeze_score:.0f}/100, Dealer short gamma)")
-        elif gex_regime != "LONG_GAMMA_PIN":
+        elif gex_regime not in ("LONG_GAMMA_PINNING", "LONG_GAMMA_PIN"):
             score += 10
 
         # 4. Live breadth & Generals - 20 pts.  No data, no points.

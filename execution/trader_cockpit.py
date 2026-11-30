@@ -902,7 +902,7 @@ class TraderCockpit:
             score -= 20.0
         if sensi and ((bias == "CE" and sensi.is_viable_ce) or (bias == "PE" and sensi.is_viable_pe)):
             score += 12.0
-        if frontier.gex_regime == "SHORT_GAMMA_VOL":
+        if frontier.gex_regime in ("SHORT_GAMMA_VOLATILITY", "SHORT_GAMMA_VOL"):
             score += 8.0
         score += min(10.0, frontier.gamma_squeeze_score * 0.1)
         if primary_list and primary_list[0]["spread_pct"] <= 1.5:

@@ -997,3 +997,46 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     )
     assert r_live["status"] == "REJECTED"
     assert "ATR_CHANDELIER_VETO" in r_live["reason"]
+
+
+def test_cio_helper_preflight_pulse_and_sl_audit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import cio_helper
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    pre = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
+    assert pre["status"] == "OK"
+    assert pre["authority"]["execution_authority_mode"] == "EXTERNAL_CIO_ONLY"
+    assert "PREFLIGHT" in pre["formatted_text"]
+
+    audit = cio_helper.run_sl_audit("NIFTY", "CE", spot_sl=24450.0, lots=1, cockpit=cockpit)
+    assert audit["status"] == "OK"
+    assert audit["spot"] == 24500.0
+    assert len(audit["candidates"]) >= 1
+    assert audit["vertical_spread"] is not None
+    assert "SL-AUDIT NIFTY CE" in audit["formatted_text"]
+
+    # Too-wide spot SL flags deep wipeout instead of falsely reporting OK
+    bad_audit = cio_helper.run_sl_audit("RELIANCE", "CE", spot_sl=1100.0, lots=1, cockpit=cockpit)
+    assert bad_audit["status"] == "OK"
+    assert any(not c["sl_viable"] for c in bad_audit["candidates"])
+    assert "SL_TOO_DEEP_FOR_STRIKE" in bad_audit["formatted_text"]
+
+    ent = cockpit.authorize_entry(
+        "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0, spot_stop_loss=24450.0
+    )
+    assert ent["status"] == "OPENED_TRADE"
+
+    pulse = cio_helper.run_pulse(cockpit=cockpit, mark_read=False, force_briefing=True)
+    assert pulse["status"] == "OK"
+    assert len(pulse["open_trades"]) == 1
+    assert pulse["open_trades"][0]["trailing_guidance"]["atr_cushion"] > 0
+    assert pulse["pnl"]["combined_daily_pnl_inr"] == pulse["pnl"]["today_realized_pnl_inr"] + pulse["pnl"]["total_unrealized_pnl_inr"]
+    assert "Trade #" in pulse["formatted_text"]
+    assert "DeskFresh=" in pulse["formatted_text"]
+

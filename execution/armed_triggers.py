@@ -192,10 +192,11 @@ def cancel_trigger(
 def list_triggers(
     active_only: bool = False,
     trigger_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Lists persisted triggers (optionally filtered to status == 'ARMED' and not expired)."""
     path = trigger_path or DEFAULT_TRIGGERS_PATH
-    ts = time.time()
+    ts = float(now_ts if now_ts is not None else time.time())
     with _trigger_file_lock(path):
         triggers = _load_triggers_unlocked(path)
         dirty = False
@@ -335,7 +336,9 @@ def evaluate_triggers_against_quotes(
             trg["triggered_ts"] = ts
             trg["triggered_spot"] = spot
             dirty = True
-            ready_to_execute.append(dict(trg))
+            ready_item = dict(trg)
+            ready_item["_resolved_entry_px"] = effective_debit if short_contract else long_ask
+            ready_to_execute.append(ready_item)
 
         if dirty:
             _save_triggers_unlocked(path, triggers)
@@ -346,8 +349,9 @@ def evaluate_triggers_against_quotes(
         sym = str(trg["symbol"])
         try:
             sl_val = trg.get("stop_loss_option")
-            if sl_val is None and long_ask > 0.0:
-                sl_val = round(max(0.05, long_ask * 0.70), 2)
+            resolved_entry = float(trg.get("_resolved_entry_px") or 0.0)
+            if sl_val is None and resolved_entry > 0.0:
+                sl_val = round(max(0.05, resolved_entry * 0.70), 2)
 
             exec_res = entry_executor(
                 symbol=sym,

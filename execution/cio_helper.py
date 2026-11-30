@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""
+Read-Only AI CIO Operational Shortcut CLI (`preflight` | `pulse` | `sl-audit`).
+
+Strictly non-mutating diagnostic and deterministic math helper for the External AI CIO.
+Never places orders, never modifies SQLite trades/SLs, and never mutates armed triggers.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional
+
+try:
+    from zoneinfo import ZoneInfo
+    IST = ZoneInfo("Asia/Kolkata")
+except Exception:  # pragma: no cover
+    IST = timezone.utc
+
+EXECUTION_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = EXECUTION_DIR.parent
+REPO_ROOT = PROJECT_ROOT.parent
+
+for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import armed_triggers  # noqa: E402
+from broker_execution import parse_option_strike, round_nse_tick  # noqa: E402
+from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
+from paper_ledger import AIPaperLedger  # noqa: E402
+import screener_bridge  # noqa: E402
+from trader_cockpit import TraderCockpit, check_alerts, get_cockpit  # noqa: E402
+
+
+def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
+    if not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw_ts))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _compute_minutes_open(entry_ts: Optional[str], now_dt: datetime) -> Optional[float]:
+    opened = _parse_iso_utc(entry_ts)
+    if opened is None:
+        return None
+    ref = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=timezone.utc)
+    return round(max(0.0, (ref - opened).total_seconds() / 60.0), 1)
+
+
+def _check_guardian_heartbeat() -> Dict[str, Any]:
+    hb_path = EXECUTION_DIR / "runtime" / "guardian_heartbeat.json"
+    pid_path = EXECUTION_DIR / "runtime" / "guardian.pid"
+    running_pid: Optional[int] = None
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+            import os
+            os.kill(pid, 0)
+            running_pid = pid
+        except Exception:
+            running_pid = None
+
+    hb_age_s: Optional[float] = None
+    hb_phase: Optional[str] = None
+    if hb_path.exists():
+        try:
+            data = json.loads(hb_path.read_text(encoding="utf-8"))
+            ts = float(data.get("ts") or 0.0)
+            if ts > 0:
+                hb_age_s = round(max(0.0, datetime.now(timezone.utc).timestamp() - ts), 1)
+            hb_phase = data.get("phase")
+        except Exception:
+            pass
+
+    return {
+        "guardian_running": running_pid is not None,
+        "guardian_pid": running_pid,
+        "heartbeat_age_s": hb_age_s,
+        "heartbeat_phase": hb_phase,
+    }
+
+
+def _check_cuda_status() -> Dict[str, Any]:
+    try:
+        import torch
+        avail = bool(torch.cuda.is_available())
+        name = torch.cuda.get_device_name(0) if avail else None
+        return {"available": avail, "device": name}
+    except Exception as exc:
+        return {"available": False, "device": None, "error": str(exc)}
+
+
+def run_preflight(
+    cockpit: Optional[TraderCockpit] = None,
+    check_cuda: bool = True,
+) -> Dict[str, Any]:
+    """Runs read-only pre-market health & authority verification."""
+    cp = cockpit or get_cockpit()
+    auth = cp.get_trading_authority()
+    bridge_sess: Dict[str, Any] = {}
+    if hasattr(cp.bridge, "get_kite_session"):
+        try:
+            bridge_sess = cp.bridge.get_kite_session() or {}
+        except Exception as exc:
+            bridge_sess = {"valid": False, "error": str(exc)}
+
+    screener = screener_bridge.is_bridge_running()
+    guardian = _check_guardian_heartbeat()
+    triggers = armed_triggers.list_triggers(active_only=True)
+    cuda = _check_cuda_status() if check_cuda else {"available": None, "device": "SKIPPED"}
+
+    report = {
+        "status": "OK",
+        "checked_at_ist": datetime.now(IST).isoformat(),
+        "kite_session": {
+            "valid": bool(bridge_sess.get("valid")),
+            "is_today": bool(bridge_sess.get("is_today")),
+            "user_id": bridge_sess.get("user_id"),
+            "date": bridge_sess.get("date"),
+        },
+        "guardian": guardian,
+        "screener_bridge": screener,
+        "cuda": cuda,
+        "armed_triggers_count": len(triggers),
+        "authority": auth,
+    }
+    report["formatted_text"] = _format_preflight_text(report)
+    return report
+
+
+def _format_preflight_text(rep: Dict[str, Any]) -> str:
+    ks = rep["kite_session"]
+    gd = rep["guardian"]
+    sc = rep["screener_bridge"]
+    cu = rep["cuda"]
+    au = rep["authority"]
+    bg = au["budget"]
+    sess = au["session"]
+    st = au["state"]
+    lines = [
+        f"=== PREFLIGHT ({sess['date_ist']} {sess['hhmm_ist']} IST | {sess['phase']} | {sess['expiry_regime']}) ===",
+        f"Authority: {au['execution_authority_mode']} | Venue={au['venue']} ({au['product']}) | EOD={sess['eod_square_off_hhmm']} | Cutoff={sess['entry_cutoff_hhmm']}",
+        f"KiteSession: valid={ks['valid']} is_today={ks['is_today']} date={ks['date']} user={ks['user_id']}",
+        f"Daemons: Guardian={'RUNNING' if gd['guardian_running'] else 'STOPPED'} (hb_age={gd['heartbeat_age_s']}s) | Screener(:8776)={sc.get('running')} | CUDA={cu.get('available')} ({cu.get('device')})",
+        f"Budget: Demat=₹{bg['demat_budget_inr']:.0f} | Tier1=₹{bg['tier_1_super_setup_budget_inr']:.0f} | MaxRisk/Trade=₹{bg['max_single_trade_risk_inr']:.0f} | MaxPos={bg['max_concurrent_positions']} | Halt=₹{bg['daily_drawdown_hard_halt_inr']:.0f}",
+        f"State: OpenPos={st['open_positions_count']} ({st['open_symbols']}) | ArmedTriggers={rep['armed_triggers_count']} | TodayRealized=₹{bg['today_realized_pnl_inr']:.2f} | Halted={bg['drawdown_halted']} | DeskOpen={st['desk_open_symbols']}",
+    ]
+    return "\n".join(lines)
+
+
+def run_pulse(
+    cockpit: Optional[TraderCockpit] = None,
+    mark_read: bool = False,
+    force_briefing: bool = True,
+) -> Dict[str, Any]:
+    """Produces a compact active-trade management digest combining portfolio, alerts, and live flow."""
+    cp = cockpit or get_cockpit()
+    now_dt = cp._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+    portfolio = cp.get_portfolio_status()
+    alerts = check_alerts(mark_read=mark_read, limit=5)
+    briefing = cp.build_briefing(top_n=4, force_refresh=force_briefing)
+
+    finalists_by_sym = {
+        str(item.get("symbol") or "").upper(): item
+        for item in (briefing.get("all_finalists") or [])
+    }
+
+    open_enriched: List[Dict[str, Any]] = []
+    for trade in portfolio.get("open_trades") or []:
+        und = str(trade.get("underlying") or "").upper()
+        setup = finalists_by_sym.get(und)
+        if setup is None and und:
+            setup = cp.analyze_symbol_setup(und)
+        sens = (setup or {}).get("sensibull") or {}
+        gex = (setup or {}).get("gex_nuvama") or {}
+        tech = (setup or {}).get("technicals") or {}
+        minutes_open = _compute_minutes_open(trade.get("entry_timestamp"), now_dt)
+        open_enriched.append({
+            **trade,
+            "minutes_open": minutes_open,
+            "setup_snapshot": {
+                "vwap": (setup or {}).get("vwap"),
+                "ema_9": tech.get("ema_9"),
+                "ema_20": tech.get("ema_20"),
+                "ema_40": tech.get("ema_40"),
+                "z_vwap": tech.get("z_vwap"),
+                "spot_l1_imb": tech.get("spot_l1_imb"),
+                "call_wall": sens.get("call_wall"),
+                "put_wall": sens.get("put_wall"),
+                "call_headroom_atr": sens.get("call_headroom_atr"),
+                "put_headroom_atr": sens.get("put_headroom_atr"),
+                "ce_state": sens.get("ce_state"),
+                "pe_state": sens.get("pe_state"),
+                "gex_regime": gex.get("gex_regime"),
+                "max_pain": sens.get("max_pain"),
+            },
+        })
+
+    realized = float(portfolio.get("today_realized_pnl_inr") or 0.0)
+    unrealized = float(portfolio.get("total_unrealized_pnl_inr") or 0.0)
+    combined_pnl = round(realized + unrealized, 2)
+    daily_limit = float(cp.policy.daily_loss_limit_inr)
+
+    report = {
+        "status": "OK",
+        "timestamp_ist": now_dt.isoformat(),
+        "session": briefing.get("session") or {},
+        "desk_macro": briefing.get("desk_macro") or {},
+        "six_generals": briefing.get("six_generals") or {},
+        "market_breadth": briefing.get("market_breadth") or {},
+        "pnl": {
+            "today_realized_pnl_inr": realized,
+            "total_unrealized_pnl_inr": unrealized,
+            "combined_daily_pnl_inr": combined_pnl,
+            "daily_loss_limit_inr": -daily_limit,
+            "cooldown_half_limit_inr": round(-daily_limit * 0.5, 2),
+            "remaining_budget_inr": portfolio.get("remaining_budget_inr"),
+        },
+        "open_trades": open_enriched,
+        "armed_triggers": portfolio.get("armed_triggers") or [],
+        "recent_alerts": alerts.get("alerts") or [],
+        "unread_alerts": alerts.get("unread_count", 0),
+    }
+    report["formatted_text"] = _format_pulse_text(report)
+    return report
+
+
+def _format_pulse_text(rep: Dict[str, Any]) -> str:
+    sess = rep["session"]
+    dm = rep["desk_macro"]
+    gen = rep["six_generals"]
+    mb = rep["market_breadth"]
+    pnl = rep["pnl"]
+    is_exp = bool(sess.get("is_expiry_day"))
+    stag_limit = 25 if is_exp else 45
+
+    desk_ofi = dm.get("nifty_fut_ofi_z") if dm.get("desk_pulse_fresh") else "STALE/OFFLINE"
+    lines = [
+        f"=== LIVE PULSE ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | EOD={sess.get('eod_square_off_hhmm')}) ===",
+        f"Flow: Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% | VWAP {gen.get('above_vwap_count')}) | Breadth={mb.get('advances', 0)}A/{mb.get('declines', 0)}D (AD={mb.get('ad_ratio')}) | VIX={dm.get('india_vix')} | DeskFresh={dm.get('desk_pulse_fresh')} OFI_Z={desk_ofi}",
+        f"PnL: Realized=₹{pnl['today_realized_pnl_inr']:+.2f} | Unr=₹{pnl['total_unrealized_pnl_inr']:+.2f} | Combined=₹{pnl['combined_daily_pnl_inr']:+.2f} (50% Cool={pnl['cooldown_half_limit_inr']:.0f}, Halt={pnl['daily_loss_limit_inr']:.0f}) | RemCap=₹{pnl['remaining_budget_inr']}",
+    ]
+
+    trades = rep["open_trades"]
+    if not trades:
+        lines.append("OpenTrades: NONE")
+    for t in trades:
+        tg = t.get("trailing_guidance") or {}
+        ss = t.get("setup_snapshot") or {}
+        m_open = t.get("minutes_open")
+        stag_flag = " [STAGNATION_CHECK]" if (m_open is not None and m_open >= stag_limit and float(t.get("unrealized_pct") or 0.0) < 15.0) else ""
+        lines.append(
+            f"Trade #{t['trade_id']} {t['symbol']} ({t['direction']} x{t['lots']}|qty={t['quantity']}) open={m_open}m{stag_flag}"
+        )
+        lines.append(
+            f"  Px: entry=₹{t['entry_price']} mark(bid)=₹{t['live_mark']} PnL=₹{t['unrealized_pnl_inr']:+.2f} ({t['unrealized_pct']:+.2f}%) | SL=₹{t['stop_loss']} Target=₹{t['target']} | Spot={t.get('live_spot')} SpotSL={t.get('spot_stop_loss')}"
+        )
+        lines.append(
+            f"  TrailCtx: ATR15m={tg.get('atr_15m')} Δ={tg.get('delta_eff')} Spread=₹{tg.get('spread_width')} Cushion=₹{tg.get('atr_cushion')} | BE_Unlocked={tg.get('breakeven_unlocked')} (need>=₹{tg.get('required_breakeven_mark')}) Avoid={tg.get('entry_avoid_band')} | SafeMaxSL={tg.get('safe_max_trail_sl')} ChandSL={tg.get('chandelier_max_sl')} Step50={tg.get('max_trail_step')}"
+        )
+        lines.append(
+            f"  Structure: VWAP={ss.get('vwap')} E9/20/40={ss.get('ema_9')}/{ss.get('ema_20')}/{ss.get('ema_40')} Zvw={ss.get('z_vwap')} L1Imb={ss.get('spot_l1_imb')} | PutW={ss.get('put_wall')}({ss.get('put_headroom_atr')}ATR) CallW={ss.get('call_wall')}({ss.get('call_headroom_atr')}ATR) | CE={ss.get('ce_state')} PE={ss.get('pe_state')} | GEX={ss.get('gex_regime')}"
+        )
+
+    trgs = rep["armed_triggers"]
+    lines.append(f"ArmedTriggers ({len(trgs)}): " + (", ".join(f"{x['trigger_id']} {x['contract']} ({x['spot_condition']} {x['spot_trigger']}, maxAsk=₹{x.get('max_ask_price')})" for x in trgs) if trgs else "NONE"))
+    alerts = rep["recent_alerts"]
+    if alerts:
+        latest = alerts[-1]
+        lines.append(f"Alerts(unread={rep['unread_alerts']}): latest=[{latest.get('level')}] {latest.get('code')}: {latest.get('message')}")
+    return "\n".join(lines)
+
+
+def _calibrate_contract(
+    contract: Dict[str, Any],
+    spot: float,
+    spot_sl: float,
+    atr_15m: float,
+    dte_days: float,
+    lots: int,
+    policy: Any,
+) -> Dict[str, Any]:
+    entry_ask = float(contract.get("premium") or 0.0)
+    spread_w = float(contract.get("spread_pts") or 0.0)
+    lot_sz = int(contract.get("lot_size") or 1)
+    strike_val = float(contract.get("strike") or 0.0)
+    is_ce = str(contract.get("direction") or "CE").upper() == "CE"
+
+    delta_abs = abs(float(contract.get("delta") or 0.50))
+    if spot > 0 and strike_val > 0:
+        g = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=strike_val, dte=max(0.15, float(dte_days)), iv=0.18)
+        bs_delta = abs(g.delta_call if is_ce else g.delta_put)
+        if 0.05 <= bs_delta <= 0.99:
+            delta_abs = round(bs_delta, 3)
+
+    opt_atr_15m = round(max(spread_w, atr_15m * delta_abs), 2)
+    atr_cushion = round(
+        max(policy.atr_trail_multiple * opt_atr_15m, policy.microstructure_spread_multiple * spread_w),
+        2,
+    )
+    delta_sl_pts = round(delta_abs * abs(spot - spot_sl), 2)
+    required_room = max(atr_cushion, delta_sl_pts)
+    raw_sl = entry_ask - required_room
+    rec_sl = round_nse_tick(max(0.05, raw_sl))
+    sl_viable = bool(entry_ask > 0 and raw_sl > 0.05 and (required_room <= entry_ask * 0.65))
+    risk_per_share = round(max(0.05, entry_ask - rec_sl), 2)
+    qty = int(lots) * lot_sz
+    max_risk_inr = round(risk_per_share * qty, 2)
+    ticket_inr = round(entry_ask * qty, 2)
+
+    return {
+        "tradingsymbol": contract.get("tradingsymbol"),
+        "strike": contract.get("strike"),
+        "moneyness": contract.get("moneyness"),
+        "ask": entry_ask,
+        "bid": contract.get("bid"),
+        "spread_pts": spread_w,
+        "spread_pct": contract.get("spread_pct"),
+        "delta_abs": round(delta_abs, 3),
+        "option_atr_15m": opt_atr_15m,
+        "atr_cushion": atr_cushion,
+        "spot_sl_delta_pts": delta_sl_pts,
+        "recommended_option_sl": rec_sl,
+        "sl_viable": sl_viable,
+        "recommended_target": round_nse_tick(entry_ask + max(2.2 * risk_per_share, float(contract.get("hurdle_3x_pts") or 0.0))),
+        "lots": lots,
+        "lot_size": lot_sz,
+        "ticket_inr": ticket_inr,
+        "within_tier1_cap": ticket_inr <= policy.tier_1_super_setup_budget_inr,
+        "max_risk_inr": max_risk_inr,
+        "within_risk_cap": max_risk_inr <= policy.max_single_trade_risk_inr,
+        "hurdle_3x_pts": contract.get("hurdle_3x_pts"),
+    }
+
+
+def _calibrate_vertical_spread(
+    spread_hint: Dict[str, Any],
+    primary: Dict[str, Any],
+    symbol: str,
+    direction: str,
+    spot: float,
+    spot_sl: float,
+    atr_15m: float,
+    dte_days: float,
+    lots: int,
+    lot_size: int,
+    policy: Any,
+) -> Dict[str, Any]:
+    long_sym = str(spread_hint["long_contract"])
+    short_sym = str(spread_hint["short_contract"])
+    long_strike = parse_option_strike(long_sym)
+    short_strike = float(spread_hint.get("short_strike") or parse_option_strike(short_sym))
+    is_ce = direction.upper() == "CE"
+
+    dte = max(0.15, float(dte_days or 2.0))
+    gl = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=long_strike, dte=dte, iv=0.18)
+    gs = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=short_strike, dte=dte, iv=0.18)
+    d_long = abs(gl.delta_call if is_ce else gl.delta_put)
+    d_short = abs(gs.delta_call if is_ce else gs.delta_put)
+    net_delta = round(max(0.05, min(0.95, abs(d_long - d_short))), 3)
+
+    net_debit = float(spread_hint["net_debit"])
+    spread_w = float(primary.get("spread_pts") or 0.0)
+    opt_atr_15m = round(max(spread_w, atr_15m * net_delta), 2)
+    atr_cushion = round(max(policy.atr_trail_multiple * opt_atr_15m, spread_w), 2)
+    delta_sl_pts = round(net_delta * abs(spot - spot_sl), 2)
+    required_room = max(atr_cushion, delta_sl_pts)
+    raw_sl = net_debit - required_room
+    rec_sl = round_nse_tick(max(0.05, raw_sl))
+    sl_viable = bool(net_debit > 0 and raw_sl > 0.05 and (required_room <= net_debit * 0.70))
+    qty = int(lots) * int(lot_size)
+    risk_per_share = round(max(0.05, net_debit - rec_sl), 2)
+    max_risk_inr = round(risk_per_share * qty, 2)
+    net_ticket = round(net_debit * qty, 2)
+
+    long_entry = float(primary.get("premium") or net_debit)
+    short_entry = float(spread_hint.get("short_bid") or 0.0)
+    fric_4leg = AIPaperLedger.calculate_vertical_spread_friction(
+        long_entry=long_entry,
+        long_exit=long_entry,
+        short_entry=short_entry,
+        short_exit=short_entry,
+        quantity=qty,
+    )
+    fps = round(fric_4leg / max(1, qty), 3)
+
+    return {
+        "underlying": symbol,
+        "long_contract": long_sym,
+        "short_contract": short_sym,
+        "net_debit": net_debit,
+        "net_delta_abs": net_delta,
+        "atr_cushion": atr_cushion,
+        "recommended_net_sl": rec_sl,
+        "sl_viable": sl_viable,
+        "net_ticket_inr": net_ticket,
+        "max_risk_inr": max_risk_inr,
+        "within_risk_cap": max_risk_inr <= policy.max_single_trade_risk_inr,
+        "within_spread_debit_cap": net_ticket <= policy.max_spread_net_debit_inr,
+        "friction_4leg_inr": fric_4leg,
+        "hurdle_3x_pts_4leg": round(fps * 3.0, 2),
+    }
+
+
+def run_sl_audit(
+    symbol: str,
+    direction: str,
+    spot_sl: Optional[float] = None,
+    strike: Optional[float] = None,
+    lots: int = 1,
+    cockpit: Optional[TraderCockpit] = None,
+) -> Dict[str, Any]:
+    """Deterministically calibrates ATR-synced Option SL, ₹3,000 risk cap, and vertical spread fallback."""
+    cp = cockpit or get_cockpit()
+    sym = str(symbol or "").upper().strip()
+    d_upper = str(direction or "CE").upper().strip()
+    if d_upper not in ("CE", "PE"):
+        return {"status": "ERROR", "reason": f"INVALID_DIRECTION:{d_upper}", "formatted_text": f"Invalid direction: {d_upper}"}
+
+    setup = cp.inspect_symbol(sym, query_screener_live=False, query_nse_mcp=False)
+    if setup.get("status") != "OK":
+        msg = f"=== SL-AUDIT {sym} {d_upper}: {setup.get('status')} ==="
+        return {**setup, "formatted_text": msg}
+
+    spot = float(setup["spot"])
+    atr_15m = float(setup.get("atr_15m") or 0.0)
+    atr_5m = float(setup.get("atr_5m") or 0.0)
+    lot_size = int(setup.get("lot_size") or 1)
+    meta = cp.feed.get_symbol_meta(sym) or {}
+    dte_days = float(meta.get("dte_days") or setup.get("trading_days_to_expiry") or 2.0)
+
+    if spot_sl is not None:
+        eff_spot_sl = round(float(spot_sl), 2)
+    else:
+        sign = -1.0 if d_upper == "CE" else 1.0
+        eff_spot_sl = round(spot + sign * max(atr_15m * 1.25, atr_5m), 2)
+
+    pool_key = "ce_top" if d_upper == "CE" else "pe_top"
+    cands = list((setup.get("contracts") or {}).get(pool_key) or [])
+    for rec in (setup.get("contracts") or {}).get("recommended") or []:
+        if str(rec.get("direction") or "").upper() == d_upper and rec.get("tradingsymbol") not in {x.get("tradingsymbol") for x in cands}:
+            cands.append(rec)
+
+    if strike is not None:
+        filtered = [c for c in cands if abs(float(c.get("strike") or 0.0) - float(strike)) < 1e-6]
+        if filtered:
+            cands = filtered
+
+    calibrated = [
+        _calibrate_contract(c, spot=spot, spot_sl=eff_spot_sl, atr_15m=atr_15m, dte_days=dte_days, lots=lots, policy=cp.policy)
+        for c in cands
+    ]
+
+    spread_audit = None
+    spread_hint = (setup.get("contracts") or {}).get("vertical_spread_hint")
+    if spread_hint and cands and str(cands[0].get("direction") or "").upper() == d_upper:
+        spread_audit = _calibrate_vertical_spread(
+            spread_hint=spread_hint,
+            primary=cands[0],
+            symbol=sym,
+            direction=d_upper,
+            spot=spot,
+            spot_sl=eff_spot_sl,
+            atr_15m=atr_15m,
+            dte_days=dte_days,
+            lots=lots,
+            lot_size=lot_size,
+            policy=cp.policy,
+        )
+
+    rep = {
+        "status": "OK",
+        "symbol": sym,
+        "direction": d_upper,
+        "spot": spot,
+        "atr_5m": atr_5m,
+        "atr_15m": atr_15m,
+        "spot_sl": eff_spot_sl,
+        "delivery_blocked": bool(setup.get("delivery_blocked")),
+        "gex_regime": (setup.get("gex_nuvama") or {}).get("gex_regime"),
+        "candidates": calibrated,
+        "vertical_spread": spread_audit,
+    }
+    rep["formatted_text"] = _format_sl_audit_text(rep)
+    return rep
+
+
+def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
+    lines = [
+        f"=== SL-AUDIT {rep['symbol']} {rep['direction']} | Spot={rep['spot']} | 5mATR={rep['atr_5m']} 15mATR={rep['atr_15m']} | SpotSL={rep['spot_sl']} | GEX={rep.get('gex_regime')} | DelivBan={rep['delivery_blocked']} ==="
+    ]
+    for c in rep.get("candidates") or []:
+        if not c["sl_viable"]:
+            cap_tag = "SL_TOO_DEEP_FOR_STRIKE"
+        elif not c["within_risk_cap"]:
+            cap_tag = "EXCEEDS_RISK_CAP"
+        else:
+            cap_tag = "OK"
+        lines.append(
+            f"  Naked {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['ask']} spread={c['spread_pct']}% Δ={c['delta_abs']} | OptATR15m=₹{c['option_atr_15m']} Cushion=₹{c['atr_cushion']} SpotΔ=₹{c['spot_sl_delta_pts']} | RecSL=₹{c['recommended_option_sl']} Tgt=₹{c['recommended_target']} | Ticket=₹{c['ticket_inr']:.0f} Risk=₹{c['max_risk_inr']:.0f} [{cap_tag}] 3xHurdle={c['hurdle_3x_pts']}pts"
+        )
+    vs = rep.get("vertical_spread")
+    if vs:
+        if not vs["sl_viable"]:
+            sp_tag = "SL_TOO_DEEP_FOR_SPREAD"
+        elif not (vs["within_risk_cap"] and vs["within_spread_debit_cap"]):
+            sp_tag = "EXCEEDS_CAP"
+        else:
+            sp_tag = "OK"
+        lines.append(
+            f"  Spread {vs['long_contract']} / -{vs['short_contract']}: netDebit=₹{vs['net_debit']} netΔ={vs['net_delta_abs']} Cushion=₹{vs['atr_cushion']} | RecNetSL=₹{vs['recommended_net_sl']} | NetTicket=₹{vs['net_ticket_inr']:.0f} Risk=₹{vs['max_risk_inr']:.0f} [{sp_tag}] 4LegFric=₹{vs['friction_4leg_inr']} 3xHurdle={vs['hurdle_3x_pts_4leg']}pts"
+        )
+    return "\n".join(lines)
+
+
+def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
+    barriers = st.get("spot_barriers") or {}
+    sens = st.get("sensibull") or {}
+    gex = st.get("gex_nuvama") or {}
+    tech = st.get("technicals") or {}
+    mc = st.get("monte_carlo") or {}
+    rec = ((st.get("contracts") or {}).get("recommended") or [{}])[0]
+    return {
+        "symbol": st.get("symbol"),
+        "setup_type": st.get("setup_type"),
+        "bias": st.get("bias"),
+        "score": st.get("score"),
+        "spot": st.get("spot"),
+        "chg_pct": st.get("chg_pct"),
+        "vwap": st.get("vwap"),
+        "atr_5m": st.get("atr_5m"),
+        "atr_15m": st.get("atr_15m"),
+        "ce_trigger": barriers.get("ce_trigger"),
+        "pe_trigger": barriers.get("pe_trigger"),
+        "spot_sl_hint": barriers.get("spot_sl_hint"),
+        "ribbon_width_atr": tech.get("ribbon_width_atr"),
+        "z_vwap": tech.get("z_vwap"),
+        "put_wall": sens.get("put_wall"),
+        "put_headroom_atr": sens.get("put_headroom_atr"),
+        "call_wall": sens.get("call_wall"),
+        "call_headroom_atr": sens.get("call_headroom_atr"),
+        "ce_state": sens.get("ce_state"),
+        "pe_state": sens.get("pe_state"),
+        "gex_regime": gex.get("gex_regime"),
+        "delivery_blocked": st.get("delivery_blocked"),
+        "best_contract": rec.get("tradingsymbol"),
+        "best_ask": rec.get("premium"),
+        "best_spread_pct": rec.get("spread_pct"),
+        "hurdle_3x_pts": rec.get("hurdle_3x_pts"),
+        "mc_ev_inr": mc.get("expected_value_inr"),
+        "mc_p_win_pct": mc.get("p_win_target"),
+    }
+
+
+def run_radar(
+    top_n: int = 8,
+    force_briefing: bool = True,
+    cockpit: Optional[TraderCockpit] = None,
+) -> Dict[str, Any]:
+    """Produces an ultra-compact (~25-line) setup radar instead of 130KB raw briefing JSON."""
+    cp = cockpit or get_cockpit()
+    briefing = cp.build_briefing(top_n=top_n, force_refresh=force_briefing)
+    all_setups = briefing.get("all_finalists") or []
+
+    # Prioritize actionable COILED_READY / FLOW_BREAKOUT + NIFTY / BANKNIFTY
+    priority = [
+        _compact_setup_row(s)
+        for s in all_setups
+        if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT") or s.get("symbol") in ("NIFTY", "BANKNIFTY")
+    ]
+    others = [
+        _compact_setup_row(s)
+        for s in all_setups
+        if s.get("symbol") not in {p["symbol"] for p in priority}
+    ]
+    rows = (priority + others)[: max(4, min(10, int(top_n)))]
+
+    rep = {
+        "status": "OK",
+        "generated_at_ist": briefing.get("generated_at_ist"),
+        "cache_hit": briefing.get("cache_hit", False),
+        "session": briefing.get("session") or {},
+        "desk_macro": briefing.get("desk_macro") or {},
+        "six_generals": briefing.get("six_generals") or {},
+        "market_breadth": briefing.get("market_breadth") or {},
+        "sector_heatmap": briefing.get("sector_heatmap") or {},
+        "candidates": rows,
+    }
+    rep["formatted_text"] = _format_radar_text(rep)
+    return rep
+
+
+def _format_radar_text(rep: Dict[str, Any]) -> str:
+    sess = rep["session"]
+    dm = rep["desk_macro"]
+    gen = rep["six_generals"]
+    mb = rep["market_breadth"]
+    secs = rep["sector_heatmap"]
+    desk_ofi = dm.get("nifty_fut_ofi_z") if dm.get("desk_pulse_fresh") else "STALE/OFFLINE"
+    sec_str = " | ".join(f"{k}:{v['avg_chg_pct']:+}%(₹{v['turnover_cr']:.0f}Cr)" for k, v in secs.items())
+    lines = [
+        f"=== COMPACT RADAR ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | cache={rep.get('cache_hit')}) ===",
+        f"Macro: Nifty={dm.get('nifty_ltp')} BNF={dm.get('banknifty_ltp')} VIX={dm.get('india_vix')} | Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% VWAP:{gen.get('above_vwap_count')}) | AD={mb.get('ad_ratio')} ({mb.get('advances', 0)}/{mb.get('declines', 0)}) | DeskFresh={dm.get('desk_pulse_fresh')} OFI={desk_ofi}",
+        f"Sectors: {sec_str}" if sec_str else "Sectors: N/A",
+    ]
+    for r in rep.get("candidates") or []:
+        ban_tag = " [E4_BAN]" if r.get("delivery_blocked") else ""
+        lines.append(
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']} sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} EV=₹{r['mc_ev_inr']}{ban_tag}"
+        )
+    return "\n".join(lines)
+
+
+def run_eod_review(
+    target_date: Optional[str] = None,
+    cockpit: Optional[TraderCockpit] = None,
+    trigger_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Summarizes realized trades, friction, hold durations, CIO decisions, and trigger stats for a session date."""
+    cp = cockpit or get_cockpit()
+    date_ist = target_date or datetime.now(IST).strftime("%Y-%m-%d")
+
+    all_trades = cp.ledger.get_all_trades()
+    day_trades: List[Dict[str, Any]] = []
+    for t in all_trades:
+        opened = _parse_iso_utc(t.get("entry_timestamp"))
+        if opened is None:
+            continue
+        if opened.astimezone(IST).strftime("%Y-%m-%d") != date_ist:
+            continue
+        closed_dt = _parse_iso_utc(t.get("exit_timestamp"))
+        hold_m = round(max(0.0, (closed_dt - opened).total_seconds() / 60.0), 1) if closed_dt else None
+        day_trades.append({
+            "trade_id": t["trade_id"],
+            "underlying": t["underlying"],
+            "symbol": t["symbol"],
+            "direction": t["direction"],
+            "status": t["status"],
+            "lots": t["lots"],
+            "entry_price": t["entry_price"],
+            "exit_price": t.get("exit_price"),
+            "stop_loss": t["stop_loss"],
+            "spot_stop_loss": t.get("spot_stop_loss"),
+            "hold_minutes": hold_m,
+            "gross_pnl": t.get("gross_pnl") or 0.0,
+            "statutory_friction": t.get("statutory_friction") or 0.0,
+            "net_pnl": t.get("net_pnl") or 0.0,
+            "exit_reason": t.get("exit_reason") or "",
+        })
+
+    day_trades.sort(key=lambda x: x["trade_id"])
+    closed_like = [t for t in day_trades if t["status"] in ("CLOSED", "ARCHIVED")]
+    wins = sum(1 for t in closed_like if float(t["net_pnl"]) > 0)
+    losses = sum(1 for t in closed_like if float(t["net_pnl"]) <= 0)
+    gross_tot = round(sum(float(t["gross_pnl"]) for t in closed_like), 2)
+    fric_tot = round(sum(float(t["statutory_friction"]) for t in closed_like), 2)
+    net_tot = round(sum(float(t["net_pnl"]) for t in closed_like), 2)
+
+    recent_decisions = cp.ledger.get_recent_cio_decisions(limit=100)
+    day_decisions = [d for d in recent_decisions if str(d.get("timestamp_ist") or "").startswith(date_ist)]
+    action_counts: Dict[str, int] = {}
+    for d in day_decisions:
+        act = str(d.get("action") or "UNKNOWN")
+        action_counts[act] = action_counts.get(act, 0) + 1
+
+    all_trgs = armed_triggers.list_triggers(active_only=False, trigger_path=trigger_path)
+    day_trgs = [trg for trg in all_trgs if str(trg.get("created_at_ist") or "").startswith(date_ist)]
+    trg_counts: Dict[str, int] = {}
+    for trg in day_trgs:
+        st = str(trg.get("status") or "UNKNOWN")
+        trg_counts[st] = trg_counts.get(st, 0) + 1
+
+    rep = {
+        "status": "OK",
+        "date_ist": date_ist,
+        "summary": {
+            "total_trades": len(day_trades),
+            "closed_or_archived": len(closed_like),
+            "open": sum(1 for t in day_trades if t["status"] == "OPEN"),
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": round((wins / len(closed_like)) * 100.0, 1) if closed_like else 0.0,
+            "gross_pnl_inr": gross_tot,
+            "total_friction_inr": fric_tot,
+            "net_pnl_inr": net_tot,
+        },
+        "trades": day_trades,
+        "cio_action_counts": action_counts,
+        "trigger_status_counts": trg_counts,
+    }
+    rep["formatted_text"] = _format_eod_review_text(rep)
+    return rep
+
+
+def _format_eod_review_text(rep: Dict[str, Any]) -> str:
+    sm = rep["summary"]
+    lines = [
+        f"=== EOD REVIEW ({rep['date_ist']}) ===",
+        f"Summary: Trades={sm['total_trades']} (Win={sm['wins']}/Loss={sm['losses']}, WR={sm['win_rate_pct']}%) | Gross=₹{sm['gross_pnl_inr']:+.2f} | Friction=₹{sm['total_friction_inr']:.2f} | Net=₹{sm['net_pnl_inr']:+.2f}",
+        f"Actions: {rep['cio_action_counts']} | Triggers: {rep['trigger_status_counts']}",
+    ]
+    for t in rep.get("trades") or []:
+        lines.append(
+            f"  #{t['trade_id']} [{t['status']}] {t['symbol']} x{t['lots']}: in=₹{t['entry_price']} out=₹{t['exit_price']} sl=₹{t['stop_loss']} spotSL={t['spot_stop_loss']} hold={t['hold_minutes']}m | net=₹{t['net_pnl']:+.2f} (fric=₹{t['statutory_friction']:.2f}) | {str(t['exit_reason'])[:72]}"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:  # pragma: no cover
+    parser = argparse.ArgumentParser(description="Read-only AI CIO Operational Shortcuts")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_pre = sub.add_parser("preflight", help="Pre-market system & authority health check")
+    p_pre.add_argument("--no-cuda", action="store_true", help="Skip CUDA check")
+    p_pre.add_argument("--json", action="store_true", help="Emit JSON instead of compact text")
+
+    p_pls = sub.add_parser("pulse", help="Compact active-trade management digest")
+    p_pls.add_argument("--cached", action="store_true", help="Allow <12s cached briefing instead of forced refresh")
+    p_pls.add_argument("--mark-read", action="store_true", help="Advance unread alerts cursor")
+    p_pls.add_argument("--json", action="store_true", help="Emit JSON instead of compact text")
+
+    p_rad = sub.add_parser("radar", help="Compact money-flow & candidate setup radar (~25 lines)")
+    p_rad.add_argument("--top-n", type=int, default=8, help="Max finalist rows (default 8)")
+    p_rad.add_argument("--cached", action="store_true", help="Allow <12s cached briefing instead of forced refresh")
+    p_rad.add_argument("--json", action="store_true", help="Emit JSON instead of compact text")
+
+    p_sl = sub.add_parser("sl-audit", help="Pre-entry Option ATR / Spot SL & Spread risk calculator")
+    p_sl.add_argument("symbol", help="Underlying symbol (e.g. NIFTY, BANKNIFTY, RELIANCE)")
+    p_sl.add_argument("direction", choices=["CE", "PE", "ce", "pe"], help="Option direction")
+    p_sl.add_argument("--spot-sl", type=float, default=None, help="Planned structural spot_stop_loss")
+    p_sl.add_argument("--strike", type=float, default=None, help="Filter to exact strike price")
+    p_sl.add_argument("--lots", type=int, default=1, help="Number of lots (default 1)")
+    p_sl.add_argument("--json", action="store_true", help="Emit JSON instead of compact text")
+
+    p_eod = sub.add_parser("eod-review", help="Post-market session trades, friction & trigger digest")
+    p_eod.add_argument("--date", type=str, default=None, help="IST date YYYY-MM-DD (default today)")
+    p_eod.add_argument("--json", action="store_true", help="Emit JSON instead of compact text")
+
+    args = parser.parse_args()
+    if args.cmd == "preflight":
+        out = run_preflight(check_cuda=not args.no_cuda)
+    elif args.cmd == "pulse":
+        out = run_pulse(mark_read=args.mark_read, force_briefing=not args.cached)
+    elif args.cmd == "radar":
+        out = run_radar(top_n=args.top_n, force_briefing=not args.cached)
+    elif args.cmd == "eod-review":
+        out = run_eod_review(target_date=args.date)
+    else:
+        out = run_sl_audit(
+            symbol=args.symbol,
+            direction=args.direction,
+            spot_sl=args.spot_sl,
+            strike=args.strike,
+            lots=args.lots,
+        )
+
+    if args.json:
+        clean = {k: v for k, v in out.items() if k != "formatted_text"}
+        print(json.dumps(clean, indent=2, ensure_ascii=False, default=str))
+    else:
+        print(out["formatted_text"])
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

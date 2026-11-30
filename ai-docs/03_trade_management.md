@@ -1,0 +1,71 @@
+# 03 — ACTIVE TRADE MANAGEMENT ("DEAL WITH TRADE")
+
+**Scope:** Read whenever **>= 1 position is OPEN** or **>= 1 trigger is ARMED**.  
+**Control Split:** AI Agent controls all `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`. Guardian polls ~4s strictly for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`). System **never** trails or books profit autonomously.
+
+---
+
+## 1. MONITORING LOOP (EVERY 2–4 MIN, FASTER ON 0-DTE)
+
+- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `desk_pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, armed triggers, and latest alerts in ~15 compact lines.
+
+Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT**.
+
+---
+
+## 2. SCENARIO 1 — MOVING IN OUR DIRECTION (HOLD / TRAIL / BOOK)
+
+Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before every `TRAIL_SL`:
+
+| Phase | Condition | AI Action |
+| :--- | :--- | :--- |
+| **0. Ignition Noise** | `mark - entry < atr_cushion`, spot holds VWAP/structure, Generals aligned. | **HOLD.** Do not touch Option SL (`ATR_BREAKEVEN_VETO` protects here). Only tighten `new_spot_sl` if a new 5m/15m swing low/high forms `>= 1.25× atr_15m` away. |
+| **1. Early Risk Cut** | Clean trend (`z_vwap` expanding, aligned flow) below `atr_cushion`, new swing formed. | Trail Option SL up to `trailing_guidance.safe_max_trail_sl` (**below** `entry_avoid_band[0]`); tighten `new_spot_sl` under VWAP / 20-EMA. |
+| **2. Breakeven Unlocked** | `breakeven_unlocked == true` (`mark >= entry + atr_cushion`). | Step up in 1–2 graduated calls (`<= 50%` of `mark - current_SL` per call). Once `max_trail_step` clears `entry_avoid_band[1]`, park `new_sl >= entry_avoid_band[1]` (net-green above spread bounce; **never** inside `[entry - buf, entry + buf)`). |
+| **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl`. *(Note: `exit_lots >= open_lots` auto-exits 100%.)*<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
+| **4. Climax / Exhaustion** | `|z_vwap| > 2.2`, `< 0.4 atr_5m` to wall, opposing orderflow spike. | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
+
+- **4 Broker Guards on `TRAIL_SL`:** `ATR_BREAKEVEN_VETO`, `ATR_CHANDELIER_VETO`, `GRADUATED_TRAIL_VETO`, `MICROSTRUCTURE_ENTRY_VETO`.
+- **Overrides:** `new_sl <= current_sl` is **always** rejected (even with `FORCE`). `"FORCE"` in `reason` overrides the 4 trailing guards and spot-widening checks only; `EXIT` / `BOOK_PROFIT` / `PARTIAL_BOOK` have zero trail vetoes.
+
+---
+
+## 3. SCENARIO 2 — NOT MOVING IN OUR DIRECTION (PATIENCE VS EXIT)
+
+**Iron Law:** **NEVER widen (lower) `stop_loss` underwater.** Allow for expected T=0 entry spread (`ask - bid`) + friction (~₹60–₹70 naked / double on spreads) right after entry before judging price action.
+
+| Signal | HOLD PATIENCE (Normal Noise) | CUT EARLY (`EXIT` / `PARTIAL_BOOK`) |
+| :--- | :--- | :--- |
+| **Spot vs Structure** | Spot holds above `spot_stop_loss` & VWAP/20-EMA on shrinking pullback volume. | Decisive 5m close across VWAP/20-EMA on expanding volume toward `spot_stop_loss`. |
+| **6 Generals & Breadth** | Aligned (`>= 5/8` CE / `<= 3/8` PE); `ad_ratio` supportive. | Heavyweights break VWAP against you; `ad_ratio` flips neutral/opposing. |
+| **Orderflow** | Light passive pullback (`|nifty_fut_ofi_z| < 2.0`, or calm `spot_l1_imb` if Desk offline). | Sustained aggressive sweep against trade (`|ofi_z| >= 2.0` or sharp `spot_l1_imb` reversal). |
+| **OI Walls / GEX** | Target wall still `>= 0.8 atr_5m` away; writers supportive. | Heavy opposing `SHORT_BUILDUP` wall forms `< 0.8 atr_5m` away or GEX flips `LONG_GAMMA_PINNING`. |
+| **Stagnation Clock** | `< 30–45 min` in active window. | `>= 45 min` elapsed (`25–30 min` on 0-DTE) without reaching `+atr_cushion` -> theta bleed. |
+
+- **Verdict Rules:**
+  - **All/4+ Green:** **HOLD PATIENCE** — let Guardian's initial `stop_loss_option` & `spot_stop_loss` guard silently.
+  - **Stalling / Generals Neutral:** Multi-lot -> `PARTIAL_BOOK` 50%; 1-lot stagnant `>= 45m` (`25–30m` 0-DTE) -> `EXIT` early, preserving 50%–75% of risk.
+  - **Generals + VWAP + Flow Break:** Call `EXIT` immediately **before** full `HARD_OPTION_SL`.
+  - **Stopped Out by Guardian:** Accept loss; wait **10–15 min** (2–3 completed 5m bars) for a fresh coiled structure, then re-enter only a clean fresh strike via `02_trade_selection.md`.
+
+---
+
+## 4. SCENARIO 3 — MARKET CONDITIONS CHANGE MID-TRADE
+
+| Regime / Clock Shift | Detection | Required Adjustment |
+| :--- | :--- | :--- |
+| **`MIDDAY_LULL` (`11:15–12:00`)** | `session.phase == "MIDDAY_LULL"`, breadth/IV compresses. | If `breakeven_unlocked`, lock `new_sl >= entry_avoid_band[1]` or tighten `spot_stop_loss` under 15m swing. Cancel weak `ARMED` triggers. |
+| **Europe / LSE Opens (`12:00–13:30+`)** | `session.phase` transition + flow spike. | Hold if flow confirms direction; `EXIT` or `BOOK_PROFIT` immediately if opening sweep reverses against position. |
+| **GEX Flip to Pin** | `gex_nuvama.gex_regime == "LONG_GAMMA_PINNING"` near `max_pain`. | Take `BOOK_PROFIT` earlier at wall / straddle boundary instead of holding for home runs. |
+| **India VIX Spike (`> 22` or `+10%`)** | `india_vix` surges; spreads widen. | Scale out `>= 50%` of profitable naked longs into the IV pop (`PARTIAL_BOOK`/`BOOK_PROFIT`). New entries = Debit Spreads only. |
+| **IV Crush / Theta Bleed** | Spot flat/slow grind, yet option `live_mark` drops steadily. | `Spot SL` will **not** catch IV crush. If option drops `> 1.25× option_atr_15m` off peak while spot stalls, `PARTIAL_BOOK` or `EXIT`. |
+| **`14:40` & `14:55` Clocks** | `hhmm_ist >= "14:40"` or `EXPIRY_DAY` near `14:55`. | Cancel all remaining `ARMED` triggers at `14:40`. Close ALL 0-DTE index trades manually by `14:55` (`BOOK_PROFIT`/`EXIT`). |
+| **Stock `E-5` Delivery** | Non-index `trading_days_to_expiry <= 5`. | Close manually before `15:05 IST` (ahead of Guardian's `15:10` `HARD_E5_DELIVERY_EXIT`). |
+
+---
+
+## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
+
+- Track **Closed + Open Unrealized PnL** (`today_realized_pnl_inr + total_unrealized_pnl_inr`) from `get_portfolio()`.
+- **2 consecutive losses OR combined loss >= 50% of daily limit:** Mandatory **30-min cooldown** before any new trigger.
+- **Combined loss >= daily loss limit (`-10%` of demat budget):** Hard stop for the day.

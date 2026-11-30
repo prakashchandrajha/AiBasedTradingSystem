@@ -85,6 +85,26 @@ PY
     "$PYTHON_BIN" -c 'from execution.trader_cockpit import get_cockpit; print(get_cockpit().build_morning_prep(force_refresh_nse=True)["formatted_text"])'
     ;;
 
+  preflight)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" preflight ${1+"$@"}
+    ;;
+
+  pulse)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" pulse ${1+"$@"}
+    ;;
+
+  radar)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" radar ${1+"$@"}
+    ;;
+
+  sl-audit)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" sl-audit ${1+"$@"}
+    ;;
+
+  eod-review)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" eod-review ${1+"$@"}
+    ;;
+
   screener-server)
     exec "$PYTHON_BIN" "$ROOT_DIR/execution/screener_bridge.py"
     ;;
@@ -95,7 +115,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {start|stop|status|briefing|prep|screener-server|clean}"
+    echo "Usage: $0 {start|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|screener-server|clean}"
     exit 1
     ;;
 esac

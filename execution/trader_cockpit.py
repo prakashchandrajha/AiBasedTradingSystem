@@ -1578,6 +1578,7 @@ class TraderCockpit:
         new_sl: Optional[float] = None,
         exit_lots: Optional[int] = None,
         reason: str = "",
+        new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
         open_trades = self.ledger.get_open_trades()
         trade = next((t for t in open_trades if int(t["trade_id"]) == int(trade_id)), None)
@@ -1599,6 +1600,7 @@ class TraderCockpit:
             exit_lots=exit_lots,
             new_sl=round_nse_tick(float(new_sl)) if new_sl is not None else None,
             short_mark=short_mark,
+            new_spot_sl=round_nse_tick(float(new_spot_sl)) if new_spot_sl is not None else None,
         )
         return res
 

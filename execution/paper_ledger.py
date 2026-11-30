@@ -270,14 +270,28 @@ class AIPaperLedger:
             conn.commit()
             return cursor.lastrowid
 
-    def update_stop_loss(self, trade_id: int, new_stop_loss: float) -> bool:
-        """Trails or tightens stop loss for an open trade."""
+    def update_stop_loss(
+        self,
+        trade_id: int,
+        new_stop_loss: Optional[float] = None,
+        new_spot_stop_loss: Optional[float] = None,
+    ) -> bool:
+        """Trails or tightens stop loss (option price and/or spot price) for an open trade."""
+        updates = []
+        params = []
+        if new_stop_loss is not None:
+            updates.append("stop_loss = ?")
+            params.append(round(float(new_stop_loss), 2))
+        if new_spot_stop_loss is not None:
+            updates.append("spot_stop_loss = ?")
+            params.append(round(float(new_spot_stop_loss), 2))
+        if not updates:
+            return False
+        params.append(trade_id)
+        sql = f"UPDATE ai_paper_trades SET {', '.join(updates)} WHERE trade_id = ? AND status = 'OPEN'"
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE ai_paper_trades SET stop_loss = ? WHERE trade_id = ? AND status = 'OPEN'",
-                (new_stop_loss, trade_id),
-            )
+            cursor.execute(sql, tuple(params))
             conn.commit()
             return cursor.rowcount > 0
 

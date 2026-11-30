@@ -206,10 +206,11 @@ def manage_position(
     new_sl: Optional[float] = None,
     exit_lots: Optional[int] = None,
     reason: str = "",
+    new_spot_sl: Optional[float] = None,
 ) -> str:
     """
     Manages an open trade on Master discretion.
-    action: 'TRAIL_SL' (needs new_sl) | 'PARTIAL_BOOK' (needs exit_lots) | 'BOOK_PROFIT' | 'EXIT'.
+    action: 'TRAIL_SL' (needs new_sl and/or new_spot_sl) | 'PARTIAL_BOOK' (needs exit_lots) | 'BOOK_PROFIT' | 'EXIT'.
     """
     return _run_silent(
         _active_cockpit().manage_position,
@@ -218,6 +219,7 @@ def manage_position(
         new_sl=new_sl,
         exit_lots=exit_lots,
         reason=reason,
+        new_spot_sl=new_spot_sl,
     )
 
 

@@ -84,6 +84,7 @@ class BaseExecutionBroker(ABC):
         exit_lots: Optional[int] = None,
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
+        new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Manages active position: exit, book profit, partial book, or trail SL."""
         raise NotImplementedError
@@ -197,23 +198,57 @@ class PaperExecutionBroker(BaseExecutionBroker):
         exit_lots: Optional[int] = None,
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
+        new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
         trade_id = int(trade["trade_id"])
         contract = trade["symbol"]
         act = action.upper()
 
         if act == "TRAIL_SL":
-            if new_sl is None or new_sl <= float(trade["stop_loss"]):
+            if new_sl is None and new_spot_sl is None:
+                return {"status": "REJECTED", "reason": "INVALID_TRAIL_SL: must provide new_sl or new_spot_sl"}
+
+            entry_px = float(trade.get("entry_price") or 0.0)
+            # Anti-choke validation: Do NOT allow moving option SL to entry price before +20% gain
+            if new_sl is not None and entry_px > 0 and float(new_sl) >= entry_px:
+                gain_pct = (mark - entry_px) / entry_px
+                if gain_pct < 0.20 and "FORCE" not in reason.upper():
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"ANTI_CHOKE_VETO: Option gain +{gain_pct*100:.1f}% is below +20.0% threshold. "
+                            f"Moving SL to entry price (₹{entry_px:.2f}) prematurely chokes winning trends due to normal option bid-ask noise. "
+                            f"Trail 'new_spot_sl' instead or wait until mark >= ₹{entry_px*1.20:.2f} (or append 'FORCE' to override)."
+                        ),
+                    }
+
+            if new_sl is not None and new_sl <= float(trade["stop_loss"]):
                 return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:{new_sl} <= {trade['stop_loss']}"}
-            ok = self.ledger.update_stop_loss(trade_id, round(float(new_sl), 2))
+
+            ok = self.ledger.update_stop_loss(
+                trade_id,
+                new_stop_loss=round(float(new_sl), 2) if new_sl is not None else None,
+                new_spot_stop_loss=round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+            )
             if ok:
+                trail_desc = []
+                if new_sl is not None:
+                    trail_desc.append(f"Option SL ₹{trade['stop_loss']} -> ₹{new_sl:.2f}")
+                if new_spot_sl is not None:
+                    trail_desc.append(f"Spot SL ₹{trade.get('spot_stop_loss')} -> ₹{new_spot_sl:.2f}")
                 self.ledger.log_cio_decision(
                     action="TRAIL_SL", trade_id=trade_id, underlying=trade["underlying"],
                     contract=contract, regime=regime,
-                    reasoning=f"Trailed SL from ₹{trade['stop_loss']} -> ₹{new_sl:.2f}: {reason}",
-                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "mark": mark, "venue": "PAPER"},
+                    reasoning=f"Trailed {', '.join(trail_desc)}: {reason}",
+                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "new_spot_sl": new_spot_sl, "mark": mark, "venue": "PAPER"},
                 )
-                return {"status": "SL_UPDATED", "trade_id": trade_id, "new_sl": round(float(new_sl), 2), "new_stop_loss": round(float(new_sl), 2), "mark": mark}
+                return {
+                    "status": "SL_UPDATED",
+                    "trade_id": trade_id,
+                    "new_sl": round(float(new_sl), 2) if new_sl is not None else None,
+                    "new_spot_sl": round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+                    "mark": mark,
+                }
             return {"status": "ERROR", "reason": "TRAIL_UPDATE_FAILED"}
 
         if act == "PARTIAL_BOOK":
@@ -634,6 +669,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         exit_lots: Optional[int] = None,
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
+        new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
         kite = self._get_kite()
         trade_id = int(trade["trade_id"])
@@ -641,17 +677,50 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         act = action.upper()
 
         if act == "TRAIL_SL":
-            if new_sl is None or new_sl <= float(trade["stop_loss"]):
+            if new_sl is None and new_spot_sl is None:
+                return {"status": "REJECTED", "reason": "INVALID_TRAIL_SL: must provide new_sl or new_spot_sl"}
+
+            entry_px = float(trade.get("entry_price") or 0.0)
+            if new_sl is not None and entry_px > 0 and float(new_sl) >= entry_px:
+                gain_pct = (mark - entry_px) / entry_px
+                if gain_pct < 0.20 and "FORCE" not in reason.upper():
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"ANTI_CHOKE_VETO: Option gain +{gain_pct*100:.1f}% is below +20.0% threshold. "
+                            f"Moving SL to entry price (₹{entry_px:.2f}) prematurely chokes winning trends. "
+                            f"Trail 'new_spot_sl' instead or wait until mark >= ₹{entry_px*1.20:.2f}."
+                        ),
+                    }
+
+            if new_sl is not None and new_sl <= float(trade["stop_loss"]):
                 return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:{new_sl} <= {trade['stop_loss']}"}
-            ok = self.ledger.update_stop_loss(trade_id, round(float(new_sl), 2))
+
+            ok = self.ledger.update_stop_loss(
+                trade_id,
+                new_stop_loss=round(float(new_sl), 2) if new_sl is not None else None,
+                new_spot_stop_loss=round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+            )
             if ok:
+                trail_desc = []
+                if new_sl is not None:
+                    trail_desc.append(f"Option SL ₹{trade['stop_loss']} -> ₹{new_sl:.2f}")
+                if new_spot_sl is not None:
+                    trail_desc.append(f"Spot SL ₹{trade.get('spot_stop_loss')} -> ₹{new_spot_sl:.2f}")
                 self.ledger.log_cio_decision(
                     action="TRAIL_SL", trade_id=trade_id, underlying=trade["underlying"],
                     contract=contract, regime=regime,
-                    reasoning=f"Trailed SL from ₹{trade['stop_loss']} -> ₹{new_sl:.2f}: {reason}",
-                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "mark": mark, "venue": "LIVE"},
+                    reasoning=f"Trailed {', '.join(trail_desc)}: {reason}",
+                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "new_spot_sl": new_spot_sl, "mark": mark, "venue": "LIVE"},
                 )
-                return {"status": "SL_UPDATED", "venue": "LIVE", "trade_id": trade_id, "new_sl": round(float(new_sl), 2), "new_stop_loss": round(float(new_sl), 2), "mark": mark}
+                return {
+                    "status": "SL_UPDATED",
+                    "venue": "LIVE",
+                    "trade_id": trade_id,
+                    "new_sl": round(float(new_sl), 2) if new_sl is not None else None,
+                    "new_spot_sl": round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+                    "mark": mark,
+                }
             return {"status": "ERROR", "reason": "TRAIL_UPDATE_FAILED"}
 
         if act in ("BOOK_PROFIT", "EXIT"):

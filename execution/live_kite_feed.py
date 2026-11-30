@@ -40,6 +40,7 @@ except ImportError:
                 return Path("/tmp/instruments.json")
 
 from options_analytics import OptionStrikeData
+from technical_lens import TechnicalLensEngine
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -75,6 +76,7 @@ class LiveMarketSnapshot:
     spot_volume_today: int = 0
     spot_buy_qty: int = 0
     spot_sell_qty: int = 0
+    bar_timestamps: List[str] = field(default_factory=list)
 
 
 def _extract_5level_depth(depth_dict: Optional[Dict[str, Any]]) -> Tuple[List[Tuple[float, int]], List[Tuple[float, int]]]:
@@ -616,7 +618,7 @@ class LiveKiteFeed:
         if baseline_updated:
             self._save_baseline_oi()
 
-        ohlcv = self._fetch_spot_5m_ohlcv(spot_sym, meta.get("spot_token"), days=2)
+        ohlcv = self._fetch_spot_5m_ohlcv(spot_sym, meta.get("spot_token"), days=5)
         return LiveMarketSnapshot(
             symbol=sym,
             spot_symbol=spot_sym,
@@ -640,6 +642,7 @@ class LiveKiteFeed:
             spot_volume_today=spot_vol_today,
             spot_buy_qty=spot_buy_q,
             spot_sell_qty=spot_sell_q,
+            bar_timestamps=ohlcv["timestamps"],
         )
 
     def fetch_contract_quotes(self, tradingsymbols: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -707,4 +710,29 @@ class LiveKiteFeed:
             if px > 0:
                 out[sym] = px
         return out
+
+    def fetch_spot_atr_15m(self, symbol: str, days: int = 5) -> Tuple[float, float]:
+        """Returns `(spot_price, atr_15m)` for an underlying using live/cached 5m bars."""
+        sym = str(symbol or "").upper().strip()
+        spot_map = self.fetch_spot_ltps([sym]) or {}
+        spot_px = float(spot_map.get(sym) or 0.0)
+        meta = self.get_symbol_meta(sym) or {}
+        spot_sym = meta.get("spot_symbol") or (INDEX_SPOT_MAP[sym][0] if sym in INDEX_SPOT_MAP else f"NSE:{sym}")
+        spot_tok = meta.get("spot_token")
+
+        ohlcv = self._fetch_spot_5m_ohlcv(spot_sym, spot_tok, days=days)
+        closes = ohlcv.get("closes") or []
+        if closes and spot_px <= 0:
+            spot_px = float(closes[-1])
+
+        atr_15m = TechnicalLensEngine.calculate_atr_15m(
+            closes=closes,
+            highs=ohlcv.get("highs"),
+            lows=ohlcv.get("lows"),
+            timestamps=ohlcv.get("timestamps"),
+            period=14,
+        )
+        if atr_15m <= 0 and spot_px > 0:
+            atr_15m = round(spot_px * 0.0025, 2)
+        return round(spot_px, 2), round(atr_15m, 2)
 

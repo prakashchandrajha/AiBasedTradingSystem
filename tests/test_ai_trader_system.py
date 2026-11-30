@@ -838,3 +838,162 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
     assert any(c.endswith("bhavcopy/cm/mcp|get_stock_history") for c in called)
     assert any(c.endswith("cmmkt/mcp|cm_get_live_gainers") for c in called)
 
+
+def test_atr_15m_aggregation_and_overnight_gap_isolation() -> None:
+    from technical_lens import TechnicalLensEngine
+
+    # Build 6 intraday 15m candles across 2 dates separated by a +300pt overnight gap.
+    # Each 5m bar spans ~4 pts (each 15m candle spans ~10 pts).
+    closes: List[float] = []
+    highs: List[float] = []
+    lows: List[float] = []
+    timestamps: List[str] = []
+
+    for day, base in (("2026-11-27", 25500.0), ("2026-11-30", 25800.0)):
+        for b in range(9):  # 3 x 15m buckets per day
+            hh = 9 + (15 + b * 5) // 60
+            mm = (15 + b * 5) % 60
+            timestamps.append(f"{day}T{hh:02d}:{mm:02d}:00+05:30")
+            sub_idx = b % 3
+            c = base + (sub_idx * 2.0)
+            closes.append(c)
+            highs.append(c + 3.0)
+            lows.append(c - 3.0)
+
+    atr_15m = TechnicalLensEngine.calculate_atr_15m(
+        closes=closes, highs=highs, lows=lows, timestamps=timestamps, period=14
+    )
+    # Must reflect ~10pt intraday 15m ranges, NOT the 300pt overnight gap
+    assert 8.0 <= atr_15m <= 13.0
+
+
+def test_atr_microstructure_and_graduated_trailing_guards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from broker_execution import LiveKiteExecutionBroker
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+
+    class _TrailTestFeed(_FakeFeed):
+        def __init__(self, atr_15m: float, spot_px: float = 25860.0) -> None:
+            super().__init__(universe=["NIFTY"], expiry="2026-12-01", lot_size=65)
+            self._atr_15m = atr_15m
+            self.spot_ltps["NIFTY"] = spot_px
+            self.contract_quotes["NIFTY26D0125800CE"] = {
+                "ltp": 137.40, "bid": 136.60, "ask": 137.60, "mark": 136.60, "oi": 1000000, "volume": 100000,
+            }
+            self.contract_quotes["NIFTY26D0125750CE"] = {
+                "ltp": 199.60, "bid": 199.20, "ask": 200.00, "mark": 199.20, "oi": 1000000, "volume": 100000,
+            }
+            self.contract_quotes["NIFTY26D0125900CE"] = {
+                "ltp": 99.60, "bid": 99.20, "ask": 100.00, "mark": 99.20, "oi": 1000000, "volume": 100000,
+            }
+
+        def get_symbol_meta(self, symbol: str) -> Dict[str, Any]:
+            return {
+                "symbol": "NIFTY",
+                "spot_symbol": "NSE:NIFTY 50",
+                "spot_token": 256265,
+                "expiry": self.expiry,
+                "dte_days": 1,
+                "lot_size": 65,
+                "strike_step": 50.0,
+            }
+
+        def fetch_spot_atr_15m(self, symbol: str, days: int = 5) -> tuple[float, float]:
+            return float(self.spot_ltps.get(symbol, 25860.0)), float(self._atr_15m)
+
+    market_dt = datetime(2026, 11, 30, 11, 15, tzinfo=IST)
+
+    # Scenario A: Reproduces Nov 30 Trade #2 (mark 146.55 = +6.5%, high 15m ATR = 45)
+    fd_a = _TrailTestFeed(atr_15m=45.0, spot_px=25860.0)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, feed=fd_a)
+    cockpit._mc_engine = None  # Isolate deterministic trailing validation from GPU availability
+    ent = cockpit.authorize_entry(
+        "NIFTY", "CE", "NIFTY26D0125800CE", lots=1, stop_loss_option=105.0, spot_stop_loss=25790.0
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    tid = ent["trade_id"]
+
+    fd_a.contract_quotes["NIFTY26D0125800CE"].update({"bid": 146.55, "ask": 147.55, "mark": 146.55, "ltp": 146.90})
+
+    # Premature breakeven at +6.5% is blocked by ATR cushion (NOT a magic 20% rule)
+    r_choke = cockpit.manage_position(tid, "TRAIL_SL", new_sl=137.60, reason="Move SL to entry")
+    assert r_choke["status"] == "REJECTED"
+    assert "ATR_BREAKEVEN_VETO" in r_choke["reason"]
+
+    # Portfolio exposes exact trailing_guidance
+    port = cockpit.get_portfolio_status()
+    tg = port["open_trades"][0]["trailing_guidance"]
+    assert tg["atr_15m"] == 45.0
+    assert tg["breakeven_unlocked"] is False
+    assert tg["safe_max_trail_sl"] is not None
+
+    # Trailing inside safe ATR + graduated window succeeds
+    safe_sl = tg["safe_max_trail_sl"]
+    r_safe = cockpit.manage_position(tid, "TRAIL_SL", new_sl=safe_sl, new_spot_sl=25810.0, reason="Trail risk safely")
+    assert r_safe["status"] == "SL_UPDATED"
+    assert r_safe["new_sl"] == safe_sl
+    assert r_safe["new_spot_sl"] == 25810.0
+
+    # Loosening Spot SL is rejected; spot SL >= live spot is rejected
+    assert "INVALID_SPOT_SL" in cockpit.manage_position(tid, "TRAIL_SL", new_spot_sl=25800.0, reason="Loosen")["reason"]
+    assert "INVALID_SPOT_SL" in cockpit.manage_position(tid, "TRAIL_SL", new_spot_sl=25870.0, reason="Above spot")["reason"]
+
+    # Clean close before Scenario B
+    assert cockpit.manage_position(tid, "EXIT", reason="Close scenario A")["status"] == "CLOSED"
+
+    # Scenario B: Calm low-ATR day unlocks breakeven+profit lock at ONLY +14% gain (< 20%!)
+    fd_b = _TrailTestFeed(atr_15m=16.0, spot_px=25870.0)
+    cockpit.feed = fd_b
+    cockpit.broker.feed = fd_b
+    ent_b = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26D0125750CE", lots=1, stop_loss_option=170.0, spot_stop_loss=25800.0)
+    assert ent_b["status"] == "OPENED_TRADE"
+    tid_b = ent_b["trade_id"]
+
+    # +14% gain: mark 228 vs entry 200 (below old hardcoded +20%, yet >> 1.25 * 16 * 0.65 ≈ 13)
+    fd_b.contract_quotes["NIFTY26D0125750CE"].update({"bid": 228.00, "ask": 228.80, "mark": 228.00, "ltp": 228.40})
+
+    # Jumping straight past 50% step (170 + 0.5*(228-170) = 199.0) in one step is rejected
+    r_jump = cockpit.manage_position(tid_b, "TRAIL_SL", new_sl=205.0, reason="Big jump")
+    assert r_jump["status"] == "REJECTED"
+    assert "GRADUATED_TRAIL_VETO" in r_jump["reason"]
+
+    # Step 1: graduated trail to 197.0
+    assert cockpit.manage_position(tid_b, "TRAIL_SL", new_sl=197.0, reason="Step 1 graduated")["status"] == "SL_UPDATED"
+
+    # Step 2: parking SL on exact entry 200.0 (inside [198.40, 201.60)) is blocked by microstructure guard
+    r_exact = cockpit.manage_position(tid_b, "TRAIL_SL", new_sl=200.0, reason="Exact entry")
+    assert r_exact["status"] == "REJECTED"
+    assert "MICROSTRUCTURE_ENTRY_VETO" in r_exact["reason"]
+
+    # Locking true net profit >= entry + 2*spread (202.0) succeeds at +14% gain!
+    r_profit = cockpit.manage_position(tid_b, "TRAIL_SL", new_sl=202.0, reason="Lock profit past spread")["status"]
+    assert r_profit == "SL_UPDATED"
+    assert cockpit.manage_position(tid_b, "EXIT", reason="Close scenario B")["status"] == "CLOSED"
+
+    # Scenario C: Volatile 0-DTE regime STILL blocks breakeven even at +22% gain when ATR cushion > +22%
+    fd_c = _TrailTestFeed(atr_15m=55.0, spot_px=25900.0)
+    cockpit.feed = fd_c
+    cockpit.broker.feed = fd_c
+    ent_c = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26D0125900CE", lots=1, stop_loss_option=70.0, spot_stop_loss=25840.0)
+    assert ent_c["status"] == "OPENED_TRADE"
+    tid_c = ent_c["trade_id"]
+
+    fd_c.contract_quotes["NIFTY26D0125900CE"].update({"bid": 122.00, "ask": 122.80, "mark": 122.00, "ltp": 122.40})
+    r_vol = cockpit.manage_position(tid_c, "TRAIL_SL", new_sl=102.0, reason="Too tight for 55pt ATR")
+    assert r_vol["status"] == "REJECTED"
+    assert "ATR_BREAKEVEN_VETO" in r_vol["reason"]
+
+    # Explicit FORCE override works and LIVE broker shares the exact same guardrails
+    assert cockpit.manage_position(tid_c, "TRAIL_SL", new_sl=102.0, reason="EOD lock FORCE")["status"] == "SL_UPDATED"
+
+    live_broker = LiveKiteExecutionBroker(ledger=cockpit.ledger, feed=fd_c, policy=cockpit.policy)
+    open_row = cockpit.ledger.get_open_trades()[0]
+    # Now unlock breakeven (mark 140 >= 134.95), max_step = 121, yet new_sl=115 leaves 25 < 34.93 ATR cushion
+    fd_c.contract_quotes["NIFTY26D0125900CE"].update({"bid": 140.00, "ask": 140.80, "mark": 140.00, "ltp": 140.40})
+    r_live = live_broker.execute_exit(
+        trade=open_row, mark=140.0, action="TRAIL_SL", reason="Tighten inside ATR", regime="EXPIRY_DAY", new_sl=115.0
+    )
+    assert r_live["status"] == "REJECTED"
+    assert "ATR_CHANDELIER_VETO" in r_live["reason"]

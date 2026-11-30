@@ -133,6 +133,101 @@ class TechnicalLensEngine:
         return round(atr, 2), round(realized_vol, 4)
 
     @staticmethod
+    def _parse_15m_bucket(ts_raw: str) -> Optional[Tuple[str, str]]:
+        """Extracts (date_str, 15m_bucket_key) from an ISO or space-separated timestamp."""
+        s = str(ts_raw or "").strip()
+        if not s:
+            return None
+        sep = "T" if "T" in s else (" " if " " in s else "")
+        if not sep:
+            return None
+        date_part, time_part = s.split(sep, 1)
+        if len(time_part) < 5 or ":" not in time_part:
+            return None
+        try:
+            hh = int(time_part[0:2])
+            mm = int(time_part[3:5])
+            bucket_mm = (mm // 15) * 15
+            return date_part, f"{date_part}T{hh:02d}:{bucket_mm:02d}"
+        except ValueError:
+            return None
+
+    @classmethod
+    def calculate_atr_15m(
+        cls,
+        closes: List[float],
+        highs: Optional[List[float]] = None,
+        lows: Optional[List[float]] = None,
+        timestamps: Optional[List[str]] = None,
+        period: int = 14,
+    ) -> float:
+        """
+        Aggregates 5m OHLC bars into 15-minute candles and computes N-period intraday ATR.
+        Uses intraday H-L across session boundaries to prevent overnight gaps from distorting ATR.
+        """
+        if not closes or len(closes) < 3:
+            return 0.0
+
+        n = len(closes)
+        has_hl = bool(highs and lows and len(highs) == n and len(lows) == n)
+        has_ts = bool(timestamps and len(timestamps) == n)
+
+        bars_15m: List[Tuple[str, float, float, float]] = []
+        if has_ts and timestamps is not None:
+            buckets: Dict[str, Tuple[str, float, float, float]] = {}
+            bucket_order: List[str] = []
+            for i in range(n):
+                c = float(closes[i])
+                if c <= 0:
+                    continue
+                h = float(highs[i]) if has_hl and highs is not None else c
+                l = float(lows[i]) if has_hl and lows is not None else c
+                parsed = cls._parse_15m_bucket(timestamps[i])
+                if parsed is None:
+                    d_key, b_key = "UNKNOWN", str(i // 3)
+                else:
+                    d_key, b_key = parsed
+                if b_key not in buckets:
+                    buckets[b_key] = (d_key, h, l, c)
+                    bucket_order.append(b_key)
+                else:
+                    pd_key, ph, pl, _ = buckets[b_key]
+                    buckets[b_key] = (pd_key, max(ph, h), min(pl, l), c)
+            bars_15m = [buckets[k] for k in bucket_order]
+        else:
+            start = n % 3
+            for i in range(start, n - 2, 3):
+                c_slice = [float(x) for x in closes[i : i + 3]]
+                if has_hl and highs is not None and lows is not None:
+                    h = max(float(x) for x in highs[i : i + 3])
+                    l = min(float(x) for x in lows[i : i + 3])
+                else:
+                    h = max(c_slice)
+                    l = min(c_slice)
+                bars_15m.append(("SAME", h, l, c_slice[-1]))
+
+        if len(bars_15m) < 3:
+            atr_5m, _ = cls.calculate_atr_and_vol(closes, highs, lows, period=period)
+            return round(atr_5m * math.sqrt(3.0), 2) if atr_5m > 0 else 0.0
+
+        true_ranges: List[float] = []
+        for i in range(1, len(bars_15m)):
+            d_cur, h_cur, l_cur, _ = bars_15m[i]
+            d_prev, _, _, c_prev = bars_15m[i - 1]
+            if d_cur != d_prev and d_cur != "UNKNOWN" and d_prev != "UNKNOWN":
+                tr = max(0.0, h_cur - l_cur)
+            else:
+                tr = max(h_cur - l_cur, abs(h_cur - c_prev), abs(l_cur - c_prev))
+            true_ranges.append(max(0.0, tr))
+
+        recent_trs = true_ranges[-period:]
+        atr_15m = sum(recent_trs) / len(recent_trs) if recent_trs else 0.0
+        if atr_15m <= 0:
+            atr_5m, _ = cls.calculate_atr_and_vol(closes, highs, lows, period=period)
+            return round(atr_5m * math.sqrt(3.0), 2)
+        return round(atr_15m, 2)
+
+    @staticmethod
     def calculate_vwap(prices: List[float], volumes: List[int]) -> float:
         """Calculates cumulative Volume Weighted Average Price."""
         if not prices or not volumes or len(prices) != len(volumes):

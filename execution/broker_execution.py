@@ -7,12 +7,15 @@ Toggled seamlessly via strategy.yaml: external_cio_authority.target_venue = "PAP
 """
 from __future__ import annotations
 
+import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
+from greeks_gex import FrontierAnalyticsEngine
 from live_kite_feed import LiveKiteFeed
 from paper_ledger import AIPaperLedger
+from technical_lens import TechnicalLensEngine
 from trading_policy import TradingPolicy, get_trading_policy
 
 
@@ -21,6 +24,32 @@ def round_nse_tick(price: float, tick: float = 0.05) -> float:
     if price <= 0:
         return 0.05
     return max(0.05, round(round(price / tick) * tick, 2))
+
+
+def parse_option_strike(tradingsymbol: str) -> float:
+    """Extracts numeric strike price from an NSE weekly/monthly option tradingsymbol."""
+    sym = str(tradingsymbol or "").upper().strip()
+    if not sym:
+        return 0.0
+    m_wk = re.search(r"\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
+    if m_wk:
+        return float(m_wk.group(1))
+    m_mo = re.search(r"[A-Z]{3}(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
+    if m_mo:
+        return float(m_mo.group(1))
+    m_fall = re.search(r"(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
+    return float(m_fall.group(1)) if m_fall else 0.0
+
+
+def _leg_spread_width(quote: Optional[Dict[str, Any]]) -> float:
+    """Returns coherent bid-ask spread width for a single contract quote, else 0.0."""
+    if not quote:
+        return 0.0
+    bid = float(quote.get("bid") or 0.0)
+    ask = float(quote.get("ask") or 0.0)
+    if ask >= bid > 0:
+        return round(ask - bid, 2)
+    return 0.0
 
 
 def _spread_net_mark_from_quotes(
@@ -45,6 +74,10 @@ def _spread_net_mark_from_quotes(
 
 class BaseExecutionBroker(ABC):
     """Abstract Base Execution Broker (Spring Boot Service Interface equivalent)."""
+
+    ledger: AIPaperLedger
+    feed: LiveKiteFeed
+    policy: TradingPolicy
 
     @abstractmethod
     def get_mode(self) -> str:
@@ -99,6 +132,342 @@ class BaseExecutionBroker(ABC):
         """Executes mandatory EOD square-off across all open positions."""
         raise NotImplementedError
 
+    # ------------------------------------------------------------------
+    # Shared ATR-Scaled, Microstructure & Graduated Trailing Validation
+    # ------------------------------------------------------------------
+    def _resolve_spot_and_atr_15m(self, underlying: str) -> Tuple[float, float]:
+        """Resolves live underlying spot price and genuine 15-minute ATR from feed/history."""
+        sym = str(underlying or "").upper().strip()
+        if hasattr(self.feed, "fetch_spot_atr_15m"):
+            try:
+                spot_px, atr_15m = self.feed.fetch_spot_atr_15m(sym)
+                if atr_15m > 0:
+                    return float(spot_px), float(atr_15m)
+            except Exception:
+                pass
+
+        spot_px = 0.0
+        try:
+            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+            spot_px = float(spot_map.get(sym) or 0.0)
+        except Exception:
+            spot_px = 0.0
+
+        atr_15m = 0.0
+        if hasattr(self.feed, "fetch_historical_5m_bars"):
+            try:
+                bars = self.feed.fetch_historical_5m_bars(sym, days=5) or []
+                if bars:
+                    closes = [float(b["close"]) for b in bars if b.get("close")]
+                    highs = [float(b.get("high") or b["close"]) for b in bars if b.get("close")]
+                    lows = [float(b.get("low") or b["close"]) for b in bars if b.get("close")]
+                    timestamps = [str(b.get("date") or b.get("timestamp") or "") for b in bars if b.get("close")]
+                    atr_15m = TechnicalLensEngine.calculate_atr_15m(
+                        closes=closes, highs=highs, lows=lows, timestamps=timestamps, period=14
+                    )
+                    if spot_px <= 0 and closes:
+                        spot_px = float(closes[-1])
+            except Exception:
+                atr_15m = 0.0
+
+        if atr_15m <= 0 and spot_px > 0:
+            atr_15m = round(spot_px * 0.0025, 2)
+        return round(spot_px, 2), round(atr_15m, 2)
+
+    def _estimate_effective_delta(
+        self,
+        trade: Dict[str, Any],
+        spot_px: float,
+    ) -> float:
+        """Estimates absolute option delta (or net vertical spread delta) via Black-Scholes."""
+        long_sym = str(trade.get("symbol") or "").upper()
+        short_sym = str(trade.get("short_contract") or "").upper() or None
+        is_ce = "PE" not in str(trade.get("direction") or "CE").upper()
+        strike_long = parse_option_strike(long_sym)
+
+        if spot_px <= 0 or strike_long <= 0:
+            return 0.20 if short_sym else 0.50
+
+        dte_days = 2.0
+        if hasattr(self.feed, "get_symbol_meta"):
+            try:
+                meta = self.feed.get_symbol_meta(str(trade.get("underlying") or "")) or {}
+                if meta.get("dte_days") is not None:
+                    dte_days = max(0.15, float(meta["dte_days"]))
+            except Exception:
+                pass
+
+        greeks_long = FrontierAnalyticsEngine.calculate_greeks(
+            spot=spot_px, strike=strike_long, dte=dte_days, iv=0.18
+        )
+        delta_long = abs(greeks_long.delta_call if is_ce else greeks_long.delta_put)
+
+        if short_sym:
+            strike_short = parse_option_strike(short_sym)
+            if strike_short > 0:
+                greeks_short = FrontierAnalyticsEngine.calculate_greeks(
+                    spot=spot_px, strike=strike_short, dte=dte_days, iv=0.18
+                )
+                delta_short = abs(greeks_short.delta_call if is_ce else greeks_short.delta_put)
+                return round(max(0.05, min(0.95, abs(delta_long - delta_short))), 3)
+            return 0.20
+
+        return round(max(0.15, min(0.95, delta_long)), 3)
+
+    def compute_trail_context(
+        self,
+        trade: Dict[str, Any],
+        mark: float,
+        quotes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Computes live ATR cushion, bid-ask microstructure buffer, and 50% graduated trail bounds."""
+        policy = getattr(self, "policy", None) or get_trading_policy()
+        atr_mult = float(getattr(policy, "atr_trail_multiple", 1.25))
+        step_frac = float(getattr(policy, "graduated_trail_max_step_pct", 0.50))
+        spread_mult = float(getattr(policy, "microstructure_spread_multiple", 2.0))
+        entry_floor_pct = float(getattr(policy, "microstructure_entry_floor_pct", 0.005))
+
+        long_sym = str(trade.get("symbol") or "")
+        short_sym = trade.get("short_contract")
+        q_map = quotes
+        if q_map is None and hasattr(self.feed, "fetch_contract_quotes"):
+            try:
+                syms = [long_sym] + ([short_sym] if short_sym else [])
+                q_map = self.feed.fetch_contract_quotes(syms) or {}
+            except Exception:
+                q_map = {}
+        q_map = q_map or {}
+
+        spread_width = _leg_spread_width(q_map.get(long_sym))
+        if short_sym:
+            spread_width = round(spread_width + _leg_spread_width(q_map.get(short_sym)), 2)
+
+        entry_px = float(trade.get("entry_price") or 0.0)
+        current_sl = float(trade.get("stop_loss") or 0.0)
+        underlying = str(trade.get("underlying") or "")
+
+        spot_px, atr_15m = self._resolve_spot_and_atr_15m(underlying)
+        delta_eff = self._estimate_effective_delta(trade, spot_px)
+
+        if atr_15m > 0:
+            option_atr_15m = round(max(spread_width, atr_15m * delta_eff), 2)
+        else:
+            option_atr_15m = round(max(spread_width, entry_px * 0.05), 2)
+
+        atr_cushion = round(max(atr_mult * option_atr_15m, spread_width * spread_mult), 2)
+        raw_micro_buf = max(spread_width * spread_mult, entry_px * entry_floor_pct, 0.10)
+        # Bound microstructure zone at 5% of entry so wide synthetic/vertical spreads do not deadlock
+        min_breakeven_buffer = round(min(raw_micro_buf, max(0.10, entry_px * 0.05)), 2) if entry_px > 0 else 0.10
+
+        if mark > current_sl:
+            raw_step = current_sl + (mark - current_sl) * step_frac
+            max_trail_step = round_nse_tick(raw_step)
+        else:
+            raw_step = current_sl
+            max_trail_step = current_sl
+
+        chandelier_max_sl = round_nse_tick(max(0.05, mark - atr_cushion)) if mark > atr_cushion else 0.05
+        entry_zone_low = round_nse_tick(max(0.05, entry_px - min_breakeven_buffer)) if entry_px > 0 else 0.0
+        entry_zone_high = round_nse_tick(entry_px + min_breakeven_buffer) if entry_px > 0 else 0.0
+        breakeven_unlocked = bool(entry_px > 0 and (mark - entry_px) >= atr_cushion)
+
+        safe_max_trail_sl: Optional[float] = None
+        if mark > current_sl and chandelier_max_sl > current_sl and max_trail_step > current_sl:
+            cand = round_nse_tick(min(chandelier_max_sl, max_trail_step))
+            if entry_px > 0 and not breakeven_unlocked and cand >= entry_zone_low:
+                cand = round_nse_tick(max(0.05, entry_zone_low - 0.05))
+            if entry_px > 0 and entry_zone_low <= cand < entry_zone_high:
+                cand = round_nse_tick(max(0.05, entry_zone_low - 0.05))
+            if current_sl < cand < mark:
+                safe_max_trail_sl = cand
+
+        return {
+            "spot_price": spot_px,
+            "atr_15m": atr_15m,
+            "atr_trail_multiple": atr_mult,
+            "graduated_step_pct": step_frac,
+            "delta_eff": delta_eff,
+            "spread_width": spread_width,
+            "option_atr_15m": option_atr_15m,
+            "atr_cushion": atr_cushion,
+            "min_breakeven_buffer": min_breakeven_buffer,
+            "entry_avoid_band": [entry_zone_low, entry_zone_high],
+            "raw_max_trail_step": round(raw_step, 4),
+            "max_trail_step": max_trail_step,
+            "chandelier_max_sl": chandelier_max_sl,
+            "safe_max_trail_sl": safe_max_trail_sl,
+            "breakeven_unlocked": breakeven_unlocked,
+            "required_breakeven_mark": round_nse_tick(entry_px + atr_cushion) if entry_px > 0 else None,
+        }
+
+    def _validate_and_execute_trail(
+        self,
+        trade: Dict[str, Any],
+        mark: float,
+        reason: str,
+        regime: str,
+        venue_label: str,
+        new_sl: Optional[float] = None,
+        new_spot_sl: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Unified TRAIL_SL validator & executor shared identically across PAPER and LIVE brokers."""
+        if new_sl is None and new_spot_sl is None:
+            return {"status": "REJECTED", "reason": "INVALID_TRAIL_SL: must provide new_sl or new_spot_sl"}
+
+        trade_id = int(trade["trade_id"])
+        contract = str(trade["symbol"])
+        underlying = str(trade["underlying"]).upper()
+        entry_px = float(trade.get("entry_price") or 0.0)
+        current_sl = float(trade.get("stop_loss") or 0.0)
+        old_spot_sl = trade.get("spot_stop_loss")
+        is_ce = "PE" not in str(trade.get("direction") or "CE").upper()
+        force_override = "FORCE" in str(reason or "").upper()
+
+        ctx = self.compute_trail_context(trade, mark)
+
+        if new_spot_sl is not None:
+            s_new = float(new_spot_sl)
+            spot_px = float(ctx.get("spot_price") or 0.0)
+            if spot_px > 0:
+                if is_ce and s_new >= spot_px:
+                    return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: CE spot SL ₹{s_new:.2f} >= live spot ₹{spot_px:.2f}"}
+                if (not is_ce) and s_new <= spot_px:
+                    return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: PE spot SL ₹{s_new:.2f} <= live spot ₹{spot_px:.2f}"}
+            if old_spot_sl is not None and not force_override:
+                s_old = float(old_spot_sl)
+                if is_ce and s_new <= s_old:
+                    return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: CE spot SL ₹{s_new:.2f} <= current ₹{s_old:.2f} (must tighten upward)"}
+                if (not is_ce) and s_new >= s_old:
+                    return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: PE spot SL ₹{s_new:.2f} >= current ₹{s_old:.2f} (must tighten downward)"}
+
+        if new_sl is not None:
+            sl_req = float(new_sl)
+            if sl_req <= current_sl:
+                return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:{sl_req:.2f} <= {current_sl:.2f}"}
+            if mark > 0 and sl_req >= mark:
+                return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:₹{sl_req:.2f} >= live mark ₹{mark:.2f} (instant stop-out)"}
+
+            if not force_override:
+                atr_cushion = float(ctx["atr_cushion"])
+                atr_mult = float(ctx["atr_trail_multiple"])
+                step_pct_label = int(round(float(ctx["graduated_step_pct"]) * 100))
+                min_buf = float(ctx["min_breakeven_buffer"])
+                low_b, high_b = float(ctx["entry_avoid_band"][0]), float(ctx["entry_avoid_band"][1])
+                safe_max = ctx["safe_max_trail_sl"]
+                safe_hint = f" Max safe option SL right now is ₹{safe_max:.2f}." if safe_max is not None else " Trail 'new_spot_sl' instead."
+
+                # 1. ATR-scaled breakeven unlock (replaces fixed 20% threshold)
+                if entry_px > 0 and sl_req >= (low_b - 1e-6) and not ctx["breakeven_unlocked"]:
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"ATR_BREAKEVEN_VETO: Option profit ₹{max(0.0, mark - entry_px):.2f} is below "
+                            f"{atr_mult:.2f}× 15m Option ATR cushion (₹{atr_cushion:.2f}; 15m_ATR={ctx['atr_15m']:.2f}, Δ={ctx['delta_eff']:.2f}). "
+                            f"Wait until mark >= ₹{ctx['required_breakeven_mark']:.2f} before moving SL into entry zone.{safe_hint}"
+                        ),
+                        "trail_context": ctx,
+                    }
+
+                # 2. ATR Chandelier cushion below live mark
+                if (mark - sl_req) < (atr_cushion - 0.025):
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"ATR_CHANDELIER_VETO: Gap below mark (₹{mark - sl_req:.2f}) is inside "
+                            f"{atr_mult:.2f}× 15m Option ATR noise floor (₹{atr_cushion:.2f}; 15m_ATR={ctx['atr_15m']:.2f}, Δ={ctx['delta_eff']:.2f})."
+                            f"{safe_hint}"
+                        ),
+                        "trail_context": ctx,
+                    }
+
+                # 3. Graduated trailing (at most 50% of current_SL -> mark gap in one step)
+                if mark > current_sl and sl_req > (float(ctx["raw_max_trail_step"]) + 0.025):
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"GRADUATED_TRAIL_VETO: Proposed SL ₹{sl_req:.2f} closes >{step_pct_label}% of (mark ₹{mark:.2f} - SL ₹{current_sl:.2f}) "
+                            f"in one jump (max step ₹{ctx['max_trail_step']:.2f}).{safe_hint}"
+                        ),
+                        "trail_context": ctx,
+                    }
+
+                # 4. Microstructure exact-entry dead-zone guard
+                if entry_px > 0 and (low_b - 1e-6) <= sl_req < (high_b - 1e-6):
+                    pre_entry = round_nse_tick(max(0.05, low_b - 0.05))
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"MICROSTRUCTURE_ENTRY_VETO: Trailing SL ₹{sl_req:.2f} lands in exact-entry spread/bounce zone "
+                            f"[₹{low_b:.2f}, ₹{high_b:.2f}) (buffer=₹{min_buf:.2f}, spread=₹{ctx['spread_width']:.2f}). "
+                            f"Keep SL <= ₹{pre_entry:.2f} or lock net profit >= ₹{high_b:.2f}."
+                        ),
+                        "trail_context": ctx,
+                    }
+
+        ok = self.ledger.update_stop_loss(
+            trade_id,
+            new_stop_loss=round(float(new_sl), 2) if new_sl is not None else None,
+            new_spot_stop_loss=round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+        )
+        if not ok:
+            return {"status": "ERROR", "reason": "TRAIL_UPDATE_FAILED"}
+
+        trail_desc = []
+        if new_sl is not None:
+            trail_desc.append(f"Option SL ₹{current_sl} -> ₹{float(new_sl):.2f}")
+        if new_spot_sl is not None:
+            trail_desc.append(f"Spot SL ₹{old_spot_sl} -> ₹{float(new_spot_sl):.2f}")
+        self.ledger.log_cio_decision(
+            action="TRAIL_SL",
+            trade_id=trade_id,
+            underlying=underlying,
+            contract=contract,
+            regime=regime,
+            reasoning=f"Trailed {', '.join(trail_desc)}: {reason}",
+            context={
+                "old_sl": current_sl,
+                "new_sl": new_sl,
+                "old_spot_sl": old_spot_sl,
+                "new_spot_sl": new_spot_sl,
+                "mark": mark,
+                "venue": venue_label,
+                "force_override": force_override,
+                "atr_15m": ctx["atr_15m"],
+                "option_atr_15m": ctx["option_atr_15m"],
+                "spread_width": ctx["spread_width"],
+                "max_trail_step": ctx["max_trail_step"],
+            },
+        )
+        out: Dict[str, Any] = {
+            "status": "SL_UPDATED",
+            "trade_id": trade_id,
+            "new_sl": round(float(new_sl), 2) if new_sl is not None else None,
+            "new_spot_sl": round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+            "mark": mark,
+            "trail_context": ctx,
+        }
+        if venue_label == "LIVE":
+            out["venue"] = "LIVE"
+        return out
+
+    def _apply_partial_runner_sl(
+        self,
+        trade: Dict[str, Any],
+        res: Dict[str, Any],
+        new_sl: Optional[float],
+        new_spot_sl: Optional[float],
+    ) -> None:
+        """Updates remaining runner stop loss (option and/or spot) cleanly after a partial book."""
+        trade_id = int(trade["trade_id"])
+        sl_upd = round(float(new_sl), 2) if (new_sl is not None and new_sl > float(trade["stop_loss"])) else None
+        spot_upd = round(float(new_spot_sl), 2) if new_spot_sl is not None else None
+        if sl_upd is not None or spot_upd is not None:
+            self.ledger.update_stop_loss(trade_id, new_stop_loss=sl_upd, new_spot_stop_loss=spot_upd)
+            if sl_upd is not None:
+                res["runner_new_sl"] = sl_upd
+            if spot_upd is not None:
+                res["runner_new_spot_sl"] = spot_upd
+
 
 class PaperExecutionBroker(BaseExecutionBroker):
     """
@@ -106,9 +475,15 @@ class PaperExecutionBroker(BaseExecutionBroker):
     Fills at genuine live market quotes, tracking PnL and statutory taxes in SQLite.
     """
 
-    def __init__(self, ledger: Optional[AIPaperLedger] = None, feed: Optional[LiveKiteFeed] = None) -> None:
+    def __init__(
+        self,
+        ledger: Optional[AIPaperLedger] = None,
+        feed: Optional[LiveKiteFeed] = None,
+        policy: Optional[TradingPolicy] = None,
+    ) -> None:
         self.ledger = ledger or AIPaperLedger()
         self.feed = feed or LiveKiteFeed()
+        self.policy = policy or get_trading_policy()
 
     def get_mode(self) -> str:
         return "PAPER"
@@ -205,51 +580,15 @@ class PaperExecutionBroker(BaseExecutionBroker):
         act = action.upper()
 
         if act == "TRAIL_SL":
-            if new_sl is None and new_spot_sl is None:
-                return {"status": "REJECTED", "reason": "INVALID_TRAIL_SL: must provide new_sl or new_spot_sl"}
-
-            entry_px = float(trade.get("entry_price") or 0.0)
-            # Anti-choke validation: Do NOT allow moving option SL to entry price before +20% gain
-            if new_sl is not None and entry_px > 0 and float(new_sl) >= entry_px:
-                gain_pct = (mark - entry_px) / entry_px
-                if gain_pct < 0.20 and "FORCE" not in reason.upper():
-                    return {
-                        "status": "REJECTED",
-                        "reason": (
-                            f"ANTI_CHOKE_VETO: Option gain +{gain_pct*100:.1f}% is below +20.0% threshold. "
-                            f"Moving SL to entry price (₹{entry_px:.2f}) prematurely chokes winning trends due to normal option bid-ask noise. "
-                            f"Trail 'new_spot_sl' instead or wait until mark >= ₹{entry_px*1.20:.2f} (or append 'FORCE' to override)."
-                        ),
-                    }
-
-            if new_sl is not None and new_sl <= float(trade["stop_loss"]):
-                return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:{new_sl} <= {trade['stop_loss']}"}
-
-            ok = self.ledger.update_stop_loss(
-                trade_id,
-                new_stop_loss=round(float(new_sl), 2) if new_sl is not None else None,
-                new_spot_stop_loss=round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+            return self._validate_and_execute_trail(
+                trade=trade,
+                mark=mark,
+                reason=reason,
+                regime=regime,
+                venue_label="PAPER",
+                new_sl=new_sl,
+                new_spot_sl=new_spot_sl,
             )
-            if ok:
-                trail_desc = []
-                if new_sl is not None:
-                    trail_desc.append(f"Option SL ₹{trade['stop_loss']} -> ₹{new_sl:.2f}")
-                if new_spot_sl is not None:
-                    trail_desc.append(f"Spot SL ₹{trade.get('spot_stop_loss')} -> ₹{new_spot_sl:.2f}")
-                self.ledger.log_cio_decision(
-                    action="TRAIL_SL", trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime,
-                    reasoning=f"Trailed {', '.join(trail_desc)}: {reason}",
-                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "new_spot_sl": new_spot_sl, "mark": mark, "venue": "PAPER"},
-                )
-                return {
-                    "status": "SL_UPDATED",
-                    "trade_id": trade_id,
-                    "new_sl": round(float(new_sl), 2) if new_sl is not None else None,
-                    "new_spot_sl": round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
-                    "mark": mark,
-                }
-            return {"status": "ERROR", "reason": "TRAIL_UPDATE_FAILED"}
 
         if act == "PARTIAL_BOOK":
             book_lots = int(exit_lots or max(1, int(trade["lots"]) // 2))
@@ -260,9 +599,8 @@ class PaperExecutionBroker(BaseExecutionBroker):
                 exit_reason=f"CIO_PARTIAL_BOOK:{reason[:40]}",
                 short_exit_price=short_mark,
             )
-            if res and new_sl is not None and new_sl > float(trade["stop_loss"]):
-                self.ledger.update_stop_loss(trade_id, round(float(new_sl), 2))
-                res["runner_new_sl"] = round(float(new_sl), 2)
+            if res and (new_sl is not None or new_spot_sl is not None):
+                self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
             if res:
                 self.ledger.log_cio_decision(
                     action="PARTIAL_BOOK", trade_id=trade_id, underlying=trade["underlying"],
@@ -671,59 +1009,23 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         short_mark: Optional[float] = None,
         new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
-        kite = self._get_kite()
         trade_id = int(trade["trade_id"])
         contract = trade["symbol"]
         act = action.upper()
 
         if act == "TRAIL_SL":
-            if new_sl is None and new_spot_sl is None:
-                return {"status": "REJECTED", "reason": "INVALID_TRAIL_SL: must provide new_sl or new_spot_sl"}
-
-            entry_px = float(trade.get("entry_price") or 0.0)
-            if new_sl is not None and entry_px > 0 and float(new_sl) >= entry_px:
-                gain_pct = (mark - entry_px) / entry_px
-                if gain_pct < 0.20 and "FORCE" not in reason.upper():
-                    return {
-                        "status": "REJECTED",
-                        "reason": (
-                            f"ANTI_CHOKE_VETO: Option gain +{gain_pct*100:.1f}% is below +20.0% threshold. "
-                            f"Moving SL to entry price (₹{entry_px:.2f}) prematurely chokes winning trends. "
-                            f"Trail 'new_spot_sl' instead or wait until mark >= ₹{entry_px*1.20:.2f}."
-                        ),
-                    }
-
-            if new_sl is not None and new_sl <= float(trade["stop_loss"]):
-                return {"status": "REJECTED", "reason": f"INVALID_TRAIL_SL:{new_sl} <= {trade['stop_loss']}"}
-
-            ok = self.ledger.update_stop_loss(
-                trade_id,
-                new_stop_loss=round(float(new_sl), 2) if new_sl is not None else None,
-                new_spot_stop_loss=round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
+            return self._validate_and_execute_trail(
+                trade=trade,
+                mark=mark,
+                reason=reason,
+                regime=regime,
+                venue_label="LIVE",
+                new_sl=new_sl,
+                new_spot_sl=new_spot_sl,
             )
-            if ok:
-                trail_desc = []
-                if new_sl is not None:
-                    trail_desc.append(f"Option SL ₹{trade['stop_loss']} -> ₹{new_sl:.2f}")
-                if new_spot_sl is not None:
-                    trail_desc.append(f"Spot SL ₹{trade.get('spot_stop_loss')} -> ₹{new_spot_sl:.2f}")
-                self.ledger.log_cio_decision(
-                    action="TRAIL_SL", trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime,
-                    reasoning=f"Trailed {', '.join(trail_desc)}: {reason}",
-                    context={"old_sl": trade["stop_loss"], "new_sl": new_sl, "new_spot_sl": new_spot_sl, "mark": mark, "venue": "LIVE"},
-                )
-                return {
-                    "status": "SL_UPDATED",
-                    "venue": "LIVE",
-                    "trade_id": trade_id,
-                    "new_sl": round(float(new_sl), 2) if new_sl is not None else None,
-                    "new_spot_sl": round(float(new_spot_sl), 2) if new_spot_sl is not None else None,
-                    "mark": mark,
-                }
-            return {"status": "ERROR", "reason": "TRAIL_UPDATE_FAILED"}
 
         if act in ("BOOK_PROFIT", "EXIT"):
+            kite = self._get_kite()
             qty = int(trade["quantity"])
             order_id, fill_net, fill_short, err = self._exit_live_position(
                 kite, trade, qty, mark, short_mark, is_partial=False,
@@ -747,8 +1049,9 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
             open_lots = int(trade["lots"])
             book_lots = int(exit_lots or max(1, open_lots // 2))
             if book_lots >= open_lots:
-                return self.execute_exit(trade, mark, "EXIT", reason, regime, exit_lots=None, new_sl=new_sl, short_mark=short_mark)
+                return self.execute_exit(trade, mark, "EXIT", reason, regime, exit_lots=None, new_sl=new_sl, short_mark=short_mark, new_spot_sl=new_spot_sl)
 
+            kite = self._get_kite()
             lot_size = max(1, int(trade["quantity"]) // max(1, open_lots))
             exit_qty = book_lots * lot_size
             order_id, fill_net, fill_short, err = self._exit_live_position(
@@ -762,9 +1065,8 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                 exit_reason=f"LIVE_EXCHANGE_PARTIAL:{order_id}",
                 short_exit_price=fill_short,
             )
-            if res and new_sl is not None and new_sl > float(trade["stop_loss"]):
-                self.ledger.update_stop_loss(trade_id, round(float(new_sl), 2))
-                res["runner_new_sl"] = round(float(new_sl), 2)
+            if res and (new_sl is not None or new_spot_sl is not None):
+                self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
             if res:
                 self.ledger.log_cio_decision(
                     action="PARTIAL_BOOK", trade_id=trade_id, underlying=trade["underlying"],
@@ -842,10 +1144,10 @@ def get_execution_broker(
     Reads policy.target_venue ('PAPER' or 'LIVE'). Always returns PAPER if force_paper=True.
     """
     if force_paper:
-        return PaperExecutionBroker(ledger=ledger, feed=feed)
+        return PaperExecutionBroker(ledger=ledger, feed=feed, policy=policy)
     active_policy = policy or get_trading_policy()
     target_venue = getattr(active_policy, "target_venue", "PAPER").upper()
 
     if target_venue == "LIVE":
         return LiveKiteExecutionBroker(ledger=ledger, feed=feed, policy=active_policy)
-    return PaperExecutionBroker(ledger=ledger, feed=feed)
+    return PaperExecutionBroker(ledger=ledger, feed=feed, policy=active_policy)

@@ -40,7 +40,9 @@ _TRADER_INSTRUCTIONS = (
     "`inspect_symbol` to verify exact barriers/option chain/walls/GEX/friction, and use either "
     "`authorize_entry` (immediate fill with mandatory Option SL) or `arm_trigger` (wait for spot "
     "breakout with max_ask ceiling). Manage winners/losers actively via `manage_position` "
-    "(TRAIL_SL, PARTIAL_BOOK, BOOK_PROFIT, EXIT) or record discipline via `log_stand_aside`."
+    "(TRAIL_SL, PARTIAL_BOOK, BOOK_PROFIT, EXIT) respecting ATR-scaled trailing cushions, "
+    "exact-entry microstructure buffer, and 50% graduated SL steps (check `get_portfolio` trailing_guidance), "
+    "or record discipline via `log_stand_aside`."
 )
 
 mcp = FastMCP(name="ai-trader", instructions=_TRADER_INSTRUCTIONS)
@@ -211,6 +213,8 @@ def manage_position(
     """
     Manages an open trade on Master discretion.
     action: 'TRAIL_SL' (needs new_sl and/or new_spot_sl) | 'PARTIAL_BOOK' (needs exit_lots) | 'BOOK_PROFIT' | 'EXIT'.
+    For TRAIL_SL, new_sl enforces 1.25x 15m option ATR cushion, exact-entry microstructure buffer,
+    and max 50% graduated step closure unless reason explicitly contains 'FORCE'.
     """
     return _run_silent(
         _active_cockpit().manage_position,

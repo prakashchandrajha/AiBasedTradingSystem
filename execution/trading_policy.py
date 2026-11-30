@@ -47,6 +47,10 @@ class TradingPolicy:
     vertical_spreads_enabled: bool = True
     max_spread_net_debit_inr: float = 14000.0
     physical_delivery_t4_blackout: bool = True
+    atr_trail_multiple: float = 1.25
+    graduated_trail_max_step_pct: float = 0.50
+    microstructure_spread_multiple: float = 2.0
+    microstructure_entry_floor_pct: float = 0.005
 
     @property
     def external_cio_only(self) -> bool:
@@ -123,7 +127,9 @@ def get_trading_policy() -> TradingPolicy:
 
     authority = raw.get("external_cio_authority") or {}
     risk = raw.get("position_sizing_and_risk") or {}
-    schedule = ((raw.get("active_trade_management") or {}).get("eod_square_off_schedule") or {})
+    atm_cfg = raw.get("active_trade_management") or {}
+    schedule = atm_cfg.get("eod_square_off_schedule") or {}
+    trail_cfg = atm_cfg.get("scale_and_trail_engine") or {}
     sebi_rules = ((raw.get("three_trader_zero_collision") or {}).get("collision_firewall") or {}).get("sebi_april_2026_rules") or {}
 
     if authority.get("execution_mode") != "EXTERNAL_CIO_ONLY":
@@ -156,6 +162,13 @@ def get_trading_policy() -> TradingPolicy:
     if max_spread_debit <= 0:
         raise PolicyError("max_spread_net_debit_inr must be positive")
 
+    atr_trail_mult = float(trail_cfg.get("atr_trail_multiple", 1.25))
+    graduated_max_step = float(trail_cfg.get("graduated_trail_max_step_pct", 0.50))
+    micro_spread_mult = float(trail_cfg.get("microstructure_spread_multiple", 2.0))
+    micro_entry_pct = float(trail_cfg.get("microstructure_entry_floor_pct", 0.005))
+    if atr_trail_mult <= 0 or not (0.0 < graduated_max_step <= 1.0) or micro_spread_mult < 0 or not (0.0 <= micro_entry_pct <= 0.10):
+        raise PolicyError("Trading policy contains invalid trailing stop bounds")
+
     target_venue = str(authority.get("target_venue") or "PAPER").strip().upper()
     if target_venue not in ("PAPER", "LIVE"):
         raise PolicyError(f"Invalid target_venue {target_venue!r}; expected 'PAPER' or 'LIVE'")
@@ -185,4 +198,8 @@ def get_trading_policy() -> TradingPolicy:
         vertical_spreads_enabled=bool(risk.get("vertical_spreads_enabled", True)),
         max_spread_net_debit_inr=max_spread_debit,
         physical_delivery_t4_blackout=bool(sebi_rules.get("physical_delivery_t4_blackout", True)),
+        atr_trail_multiple=atr_trail_mult,
+        graduated_trail_max_step_pct=graduated_max_step,
+        microstructure_spread_multiple=micro_spread_mult,
+        microstructure_entry_floor_pct=micro_entry_pct,
     )

@@ -88,6 +88,10 @@ active_trade_management:
   momentum_time_stop:
     max_stagnation_minutes: 45 # If trade fails to reach +15% within 45m, exit flat
   scale_and_trail_engine:
+    atr_trail_multiple: 1.25           # Chandelier & breakeven unlock cushion = 1.25 x 15m option ATR (|delta| * 15m ATR)
+    graduated_trail_max_step_pct: 0.50 # Max gap closure per single TRAIL_SL step: current_SL + (mark - current_SL) * 0.50
+    microstructure_spread_multiple: 2.0 # Exact-entry dead-zone buffer multiplier of live bid-ask spread
+    microstructure_entry_floor_pct: 0.005 # Minimum 0.5% entry-price buffer around breakeven
     trail_to_minus_5_pct_trigger: 0.25 # At +25% gain, trail stop to -5%
     scale_out_40_pct_trigger: 0.35     # At +35% gain, sell 40% lots into cash
     breakeven_lock_trigger: 0.35       # Lock +2% breakeven on remaining 60%

@@ -12,6 +12,7 @@ Design:
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +46,7 @@ from broker_execution import (  # noqa: E402
     BaseExecutionBroker,
     _spread_net_mark_from_quotes,
     get_execution_broker,
+    parse_option_strike,
     round_nse_tick,
 )
 from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
@@ -805,6 +807,15 @@ class TraderCockpit:
         )
 
         atr_5m = float(coiled_eval.atr_5m if coiled_eval and coiled_eval.atr_5m > 0 else max(tech.atr_5m, snap.spot_price * 0.002))
+        atr_15m = TechnicalLensEngine.calculate_atr_15m(
+            closes=snap.price_history,
+            highs=snap.high_history or None,
+            lows=snap.low_history or None,
+            timestamps=getattr(snap, "bar_timestamps", None) or None,
+            period=14,
+        )
+        if atr_15m <= 0:
+            atr_15m = round(atr_5m * math.sqrt(3.0), 2) if atr_5m > 0 else round(snap.spot_price * 0.0025, 2)
         sensi_chain = _to_sensibull_chain(snap.chain)
         spot_chg = round(snap.spot_price - snap.prev_close, 2) if snap.prev_close > 0 else 0.0
         sensi = self.sensibull.analyze(
@@ -930,6 +941,7 @@ class TraderCockpit:
             "chg_pct": chg_pct,
             "vwap": round(coiled_eval.vwap if coiled_eval else tech.vwap, 2),
             "atr_5m": round(atr_5m, 2),
+            "atr_15m": round(atr_15m, 2),
             "expiry": expiry,
             "trading_days_to_expiry": t_days,
             "delivery_blocked": delivery_blocked,
@@ -1469,21 +1481,7 @@ class TraderCockpit:
         sim = self._get_mc_engine()
         if sim is not None:
             try:
-                import re
-                strike_val = 0.0
-                # 1. Weekly format (e.g. NIFTY26D0224050CE)
-                m_wk = re.search(r"\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
-                if m_wk:
-                    strike_val = float(m_wk.group(1))
-                else:
-                    # 2. Monthly format (e.g. SBIN26MAR820CE)
-                    m_mo = re.search(r"[A-Z]{3}(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
-                    if m_mo:
-                        strike_val = float(m_mo.group(1))
-                    else:
-                        m_fall = re.search(r"(\d+(?:\.\d+)?)(?:CE|PE)$", long_tsym)
-                        if m_fall:
-                            strike_val = float(m_fall.group(1))
+                strike_val = parse_option_strike(long_tsym)
 
                 # Fetch real spot price for accurate moneyness simulation
                 spot_map = self.feed.fetch_spot_ltps([sym]) or {}
@@ -1659,13 +1657,22 @@ class TraderCockpit:
             unr = round((mark - entry_p) * qty, 2)
             total_unr += unr
             capital_used += entry_p * qty
-            enriched.append({
+            trail_ctx = None
+            if hasattr(self.broker, "compute_trail_context"):
+                try:
+                    trail_ctx = self.broker.compute_trail_context(t, mark, quotes=quotes)
+                except Exception:
+                    trail_ctx = None
+            item = {
                 **t,
                 "live_mark": round(mark, 2),
                 "live_spot": spots.get(t["underlying"]),
                 "unrealized_pnl_inr": unr,
                 "unrealized_pct": round(((mark - entry_p) / max(0.05, entry_p)) * 100.0, 2),
-            })
+            }
+            if trail_ctx is not None:
+                item["trailing_guidance"] = trail_ctx
+            enriched.append(item)
 
         from armed_triggers import list_triggers
         active_triggers = list_triggers(active_only=True)
@@ -1759,7 +1766,7 @@ class TraderCockpit:
         gex = st.get("gex_nuvama") or {}
         lines = [
             f"=== INSPECT {st.get('symbol')} ({st.get('setup_type')} | Bias={st.get('bias')} | Score={st.get('score')}) ===",
-            f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
+            f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | 15m ATR: {st.get('atr_15m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
             f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={st.get('technicals', {}).get('ribbon_width_atr')} | Z_vwap={st.get('technicals', {}).get('z_vwap')}",
             f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')})",
         ]

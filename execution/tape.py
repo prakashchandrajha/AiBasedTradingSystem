@@ -277,6 +277,30 @@ def load_tape(path: Path | str, symbol: Optional[str] = None) -> Dict[str, np.nd
     return {k: v[order] for k, v in out.items()}
 
 
+def _causal_ffill_session(
+    arr: np.ndarray,
+    ts: np.ndarray,
+    max_gap_s: float = 300.0,
+    positive_only: bool = False,
+) -> np.ndarray:
+    """Strictly causal forward-fill within the same session (resets across >max_gap_s breaks)."""
+    out = np.asarray(arr, dtype=np.float64).copy()
+    last = np.nan
+    prev_t = -math.inf
+    for i in range(out.size):
+        t = float(ts[i])
+        if (t - prev_t) > max_gap_s:
+            last = np.nan
+        prev_t = t
+        val = out[i]
+        ok = math.isfinite(val) and ((not positive_only) or (val > 0.0))
+        if ok:
+            last = val
+        elif math.isfinite(last):
+            out[i] = last
+    return out
+
+
 def build_dataset(
     tape: Dict[str, np.ndarray],
     horizon_seconds: float = 1800.0,
@@ -286,8 +310,10 @@ def build_dataset(
     """(X, y, ts) where y = sign of the forward spot return over `horizon_seconds`.
 
     Lookahead discipline: every feature at row i uses only rows <= i (a trailing mean over
-    `lookback` samples). The label uses the first sample at or after `ts_i + horizon`, which is
-    the price you could actually have exited into. Rows without a complete future are dropped.
+    `lookback` samples). Sparse 15s snapshot fields (l1_imb, aggressor, vwap) are forward-filled
+    strictly causally within the same session across intermediate 4s spot ticks. The label uses
+    the first sample at or after `ts_i + horizon`, which is the price you could actually have
+    exited into. Rows without a complete future are dropped.
     """
     ts = np.asarray(tape["ts"], dtype=np.float64)
     spot = np.asarray(tape["spot"], dtype=np.float64)
@@ -297,7 +323,8 @@ def build_dataset(
     # Feature matrix: trailing mean of each feature (causal) + normalised distance from VWAP.
     feats: List[np.ndarray] = []
     for c in feature_cols:
-        v = np.asarray(tape.get(c, np.zeros_like(spot)), dtype=np.float64)
+        raw_v = np.asarray(tape.get(c, np.zeros_like(spot)), dtype=np.float64)
+        v = _causal_ffill_session(raw_v, ts)
         v = np.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0)
         if lookback > 1:
             cs = np.cumsum(np.insert(v, 0, 0.0))
@@ -306,7 +333,8 @@ def build_dataset(
         else:
             ma = v
         feats.append(ma)
-    vwap = np.asarray(tape.get("vwap", np.zeros_like(spot)), dtype=np.float64)
+    raw_vwap = np.asarray(tape.get("vwap", np.zeros_like(spot)), dtype=np.float64)
+    vwap = _causal_ffill_session(raw_vwap, ts, positive_only=True)
     with np.errstate(divide="ignore", invalid="ignore"):
         vwap_dist = np.where((vwap > 0) & (spot > 0), (spot - vwap) / spot, 0.0)
     feats.append(np.nan_to_num(vwap_dist, nan=0.0))

@@ -1461,3 +1461,194 @@ def test_gex_flip_finds_spot_zero_gamma_crossing() -> None:
         "NIFTY", 25000.0, chain, dte=2.0, iv=0.14, lot_size=65, strike_step=100.0
     )
     assert 24980.0 <= res.gex_flip_strike <= 25060.0, res.gex_flip_strike
+
+
+def test_cas_78_bars_mcuda_calib_load_and_spot_vol_leverage(tmp_path: Path) -> None:
+    import numpy as np
+    from mcuda import (
+        APEXConfig,
+        EnhancedAPEXOptionMonteCarlo,
+        variance_profile_from_calibration_file,
+    )
+
+    calib_path = tmp_path / "calib.json"
+    calib_blob = {
+        "format": 1,
+        "params": {"diffusion_df": 6.0, "rv_iv_ratio": 0.9},
+        "vol_state": {"phi": 0.90, "nu": 0.18, "vu": 0.20},
+        "spot_vol_rho": -0.60,
+        "variance_profile": np.linspace(1.5, 0.8, 75).tolist(),
+    }
+    calib_path.write_text(json.dumps(calib_blob), encoding="utf-8")
+
+    cfg = APEXConfig.from_calibration_file(
+        calib_path,
+        n_paths=400,
+        use_cuda_graph=False,
+        session_bars=78,
+        eod_bar=74,
+        executor_poll_seconds=4.0,
+    )
+    prof_78 = variance_profile_from_calibration_file(calib_path, n_bars=78)
+    assert cfg.session_bars == 78
+    assert cfg.eod_bar == 74
+    assert cfg.realized_volvol == pytest.approx(0.18)
+    assert cfg.realized_vol_persistence == pytest.approx(0.90)
+    assert cfg.spot_realized_vol_corr == pytest.approx(-0.60)
+    assert prof_78 is not None and prof_78.shape == (78,)
+
+    sim = EnhancedAPEXOptionMonteCarlo(config=cfg, device="cpu", variance_profile=prof_78)
+    # 15:15 IST = bar 72 only exists in post-CAS 78-bar non-expiry sessions
+    res = sim.simulate(
+        spot=24500.0,
+        strike=24500.0,
+        option_type="CE",
+        days_to_expiry=1.0,
+        iv=0.16,
+        entry_bar=72,
+        seed=42,
+    )
+    assert np.isfinite(float(res["expected_value_inr"]))
+    assert 0.0 <= float(res["p_win_target"]) <= 1.0
+
+
+def test_compliance_guard_ops_throttle_and_17070_exit_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from broker_execution import ComplianceGuard, LiveKiteExecutionBroker
+
+    now_t = [100.0]
+    sleeps: List[float] = []
+
+    def _clock() -> float:
+        return now_t[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now_t[0] += sec
+
+    guard = ComplianceGuard(max_ops_per_sec=2.0, clock_fn=_clock, sleep_fn=_sleep)
+    assert guard.acquire() == 0.0
+    assert guard.acquire() == 0.0
+    waited = guard.acquire()  # 3rd order inside 1s window must sleep past oldest timestamp
+    assert waited >= 1.0
+    assert guard.throttled_count == 1
+
+    # Mock Kite where SELL LIMIT exit hits Error 17070 (outside LPP band) and must recover via MARKET exit
+    placed: List[Dict[str, Any]] = []
+
+    class _LppRejectKite:
+        VARIETY_REGULAR = "regular"
+        EXCHANGE_NFO = "NFO"
+        PRODUCT_NRML = "NRML"
+        ORDER_TYPE_LIMIT = "LIMIT"
+        ORDER_TYPE_MARKET = "MARKET"
+
+        def place_order(self, **kwargs: Any) -> str:
+            placed.append(kwargs)
+            if kwargs.get("order_type") == "LIMIT" and kwargs.get("transaction_type") == "SELL":
+                raise RuntimeError("Error 17070: Order price is outside LPP range")
+            return f"OID_{len(placed)}"
+
+        def order_history(self, oid: str) -> List[Dict[str, Any]]:
+            return [{"status": "COMPLETE", "average_price": 41.5}]
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    led = AIPaperLedger(db_path=tmp_path / "lpp.db")
+    fd = _FakeFeed()
+    live = LiveKiteExecutionBroker(ledger=led, feed=fd, policy=get_trading_policy())
+    monkeypatch.setattr(live, "_get_kite", lambda: _LppRejectKite())
+
+    oid, px = live._place_protected_order(
+        _LppRejectKite(),
+        tradingsymbol="RELIANCE26DEC1300CE",
+        trans_type="SELL",
+        quantity=250,
+        ref_price=42.0,
+    )
+    assert oid == "OID_2"
+    assert px == pytest.approx(41.5)
+    assert placed[0]["order_type"] == "LIMIT"
+    assert placed[1]["order_type"] == "MARKET"
+    assert live.compliance.lpp_recoveries == 1
+
+
+def test_zero_dte_spread_elm_margin_gate_and_briefing_snapshot_tape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import numpy as np
+    import guardian
+    import tape as tape_mod
+    import cio_helper
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    exp_tue = datetime(2026, 12, 8, 10, 15, tzinfo=IST)  # Tuesday NSE NIFTY expiry -> is_expiry_day=True
+
+    class _RichSnapshotFeed(_FakeFeed):
+        def fetch_spot_and_option_chain(self, symbol: str, num_strikes: int = 6) -> Optional[LiveMarketSnapshot]:
+            snap = super().fetch_spot_and_option_chain(symbol, num_strikes=num_strikes)
+            if snap is None:
+                return None
+            snap.spot_bid_depth = [(snap.spot_price - 1.0, 2500)]
+            snap.spot_ask_depth = [(snap.spot_price + 1.0, 1000)]
+            snap.spot_buy_qty = 45000
+            snap.spot_sell_qty = 15000
+            snap.vwap_live = snap.spot_price - 5.0
+            return snap
+
+    fd = _RichSnapshotFeed(universe=["NIFTY", "RELIANCE"], expiry="2026-12-08")
+    fd.contract_quotes["NIFTY26DEC24500CE"] = {"ltp": 110.0, "bid": 109.5, "ask": 110.5, "mark": 110.0, "oi": 2000000}
+    fd.contract_quotes["NIFTY26DEC24550CE"] = {"ltp": 65.0, "bid": 64.5, "ask": 65.5, "mark": 65.0, "oi": 2200000}
+
+    cockpit = _make_test_cockpit(tmp_path, now_dt=exp_tue, feed=fd)
+    cockpit._mc_engine = None
+
+    # 1. SL-Audit + Entry gate must enforce +2% 0-DTE index expiry ELM (~₹80k > ₹60k demat budget)
+    audit = cio_helper.run_sl_audit("NIFTY", "CE", spot_sl=24460.0, cockpit=cockpit)
+    assert audit["vertical_spread"]["within_demat_budget"] is False
+    assert audit["vertical_spread"]["expiry_elm_surcharge_inr"] > 0.0
+    assert "0DTE_ELM" in audit["formatted_text"]
+
+    rej = cockpit.authorize_entry(
+        "NIFTY",
+        "CE",
+        "NIFTY26DEC24500CE",
+        lots=1,
+        stop_loss_option=20.0,
+        short_contract="NIFTY26DEC24550CE",
+        now_ist=exp_tue,
+    )
+    assert rej["status"] == "REJECTED"
+    assert "EXCEEDS_DEMAT_BUDGET_WITH_ELM" in rej["reason"]
+
+    # 2. Guardian briefing refresh records full L1/VWAP snapshot features and build_dataset forward-fills causally
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_rich", flush_every=1)
+    guardian.run_guardian_cycle(
+        cockpit, now_ist=exp_tue, refresh_briefing=True, trigger_path=tmp_path / "armed.json", tape=rec
+    )
+    for step in range(1, 20):
+        guardian.run_guardian_cycle(
+            cockpit,
+            now_ist=exp_tue + timedelta(minutes=2 * step),
+            refresh_briefing=False,
+            trigger_path=tmp_path / "armed.json",
+            tape=rec,
+        )
+    rec.close()
+
+    dbs = sorted((tmp_path / "tape_rich").glob("tape_*.db"))
+    assert dbs
+    raw = tape_mod.load_ticks(dbs[0], "NIFTY")
+    assert raw["ts"].size >= 20
+    assert float(raw["l1_imb"][0]) > 0.0
+    assert float(raw["vwap"][0]) == pytest.approx(24495.0)
+    # Adjust last spot tick so labels are non-zero for build_dataset
+    X, y, _ = tape_mod.build_dataset(
+        {**raw, "spot": raw["spot"] + np.arange(raw["spot"].size) * 0.5},
+        horizon_seconds=120.0,
+        lookback=1,
+    )
+    assert X.shape[0] > 0
+    assert float(X[-1, 0]) > 0.0  # Causal forward-fill carried snapshot l1_imb across sparse intervals
+    assert abs(float(X[-1, 2])) > 0.0  # Causal forward-fill carried snapshot vwap_dist
+

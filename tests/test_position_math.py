@@ -331,3 +331,54 @@ def test_open_risk_and_leg_exposure() -> None:
     assert short_leg["theta_inr_per_day"] > 0, "the short hedge leg earns the decay"
     net_delta = long_leg["delta"] + short_leg["delta"]
     assert 0 < net_delta < long_leg["delta"]
+
+
+def test_cas_2_session_minutes_and_spread_elm_margin() -> None:
+    import pytest
+
+    common = dict(
+        direction="CE",
+        entry_price=100.0,
+        mark=110.0,
+        stop_loss=85.0,
+        target=150.0,
+        quantity=75,
+        spot=25000.0,
+        strike=25000.0,
+        dte_days=2.0,
+        atr_15m=40.0,
+        horizon_minutes=120.0,
+    )
+    m_375 = pm.analyze_position(**common, session_minutes=375.0)
+    m_390 = pm.analyze_position(**common, session_minutes=390.0)
+    assert m_390["session_minutes"] == 390.0
+    assert m_390["theta_burn_inr_per_hour"] < m_375["theta_burn_inr_per_hour"]
+
+    norm = pm.estimate_spread_margin_inr(
+        spot=24500.0, quantity=75, net_debit=80.0, is_expiry_day=False, is_index=True
+    )
+    exp = pm.estimate_spread_margin_inr(
+        spot=24500.0, quantity=75, net_debit=80.0, is_expiry_day=True, is_index=True
+    )
+    assert norm["expiry_elm_surcharge_inr"] == 0.0
+    assert norm["total_required_inr"] == pytest.approx(6000.0 + 36750.0)
+    assert exp["expiry_elm_surcharge_inr"] == pytest.approx(36750.0)
+    assert exp["total_required_inr"] > 60_000.0  # Breaches ₹60k demat cap on 0-DTE index expiry
+
+
+def test_session_vrp_0dte_calendar_trap() -> None:
+    from datetime import datetime
+    from greeks_gex import IST, compute_session_vrp
+
+    at_open = datetime(2026, 12, 8, 9, 15, tzinfo=IST)
+    vrp = compute_session_vrp(
+        atm_iv=0.22,
+        realized_vol_annual=0.14,  # 14%/sqrt(252) ~ 0.88% daily move vs 0.22*sqrt(0.2604/365) ~ 0.59% IV move!
+        t_days=0,
+        now_ist=at_open,
+        session_minutes=375.0,
+    )
+    assert vrp["session_vrp_regime"] == "CHEAP_IV_BELOW_RV"
+    assert vrp["session_vrp_ratio"] < 0.85
+    assert vrp["breakeven_iv_pct"] > 22.0
+

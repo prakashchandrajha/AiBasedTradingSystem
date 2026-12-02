@@ -295,6 +295,7 @@ def analyze_position(
     short_mark: Optional[float] = None,
     spot_stop: Optional[float] = None,
     max_mark_seen: Optional[float] = None,
+    session_minutes: float = SESSION_MINUTES,
 ) -> Dict[str, Any]:
     """Hold-vs-exit arithmetic for one open position.
 
@@ -317,8 +318,9 @@ def analyze_position(
     qty = max(1, int(quantity))
     t_years = max(0.02, float(dte_days or 0.02)) / 365.0
     # Decision window = time left before the mandatory flat, not the option's whole life.
-    horizon = max(1.0, float(horizon_minutes or SESSION_MINUTES))
-    t_horizon = horizon / (SESSION_MINUTES * TRADING_DAYS_PER_YEAR)
+    sess_min = max(60.0, float(session_minutes or SESSION_MINUTES))
+    horizon = max(1.0, float(horizon_minutes or sess_min))
+    t_horizon = horizon / (sess_min * TRADING_DAYS_PER_YEAR)
 
     if mark <= 0 or entry_price <= 0 or stop_loss <= 0 or target <= 0 or spot <= 0 or strike <= 0:
         return {"status": "UNAVAILABLE", "reason": "NON_POSITIVE_INPUT"}
@@ -454,7 +456,7 @@ def analyze_position(
     else:
         p_required = 1.0
 
-    theta_burn_hour = round(abs(min(0.0, theta_net_day)) * qty * (60.0 / SESSION_MINUTES), 2)
+    theta_burn_hour = round(abs(min(0.0, theta_net_day)) * qty * (60.0 / sess_min), 2)
     open_profit = round((mark - entry_price) * qty, 2)
     theta_budget_min = (
         round(open_profit / theta_burn_hour * 60.0, 1) if (theta_burn_hour > 0 and open_profit > 0) else None
@@ -483,6 +485,7 @@ def analyze_position(
         "p_first_required": round(p_required, 3),
         "ev_hold_inr": ev_hold_inr,
         "horizon_minutes": round(horizon, 1),
+        "session_minutes": round(sess_min, 1),
         "theta_cost_to_flat_inr": theta_cost_inr,
         "theta_burn_inr_per_hour": theta_burn_hour,
         "theta_budget_minutes": theta_budget_min,
@@ -499,6 +502,39 @@ def analyze_position(
     # p_first_target vs p_first_required; the gap is the conviction the position needs.
     out["conviction_gap_pct"] = round((p_required - p_first) * 100.0, 1)
     return out
+
+
+def estimate_spread_margin_inr(
+    *,
+    spot: float,
+    quantity: int,
+    net_debit: float,
+    is_expiry_day: bool,
+    is_index: bool = True,
+) -> Dict[str, float]:
+    """Conservative NSE F&O vertical debit spread margin estimate including 0-DTE ELM.
+
+    A bull-call or bear-put debit spread combines an upfront long debit with a hedged
+    short option leg. NSE imposes ~2% notional exposure margin on the hedged short leg
+    plus a SEBI 2% expiry-day Extreme Loss Margin (ELM) surcharge on short index options.
+    """
+    spot_val = max(0.0, float(spot or 0.0))
+    qty = max(1, int(quantity or 1))
+    debit_val = max(0.0, float(net_debit or 0.0))
+    debit_cost_inr = round(debit_val * qty, 2)
+    short_exposure_margin_inr = round(spot_val * qty * 0.02, 2)
+    expiry_elm_surcharge_inr = round(
+        spot_val * qty * (0.02 if (is_expiry_day and is_index) else 0.0), 2
+    )
+    total_required_inr = round(
+        debit_cost_inr + short_exposure_margin_inr + expiry_elm_surcharge_inr, 2
+    )
+    return {
+        "debit_cost_inr": debit_cost_inr,
+        "short_exposure_margin_inr": short_exposure_margin_inr,
+        "expiry_elm_surcharge_inr": expiry_elm_surcharge_inr,
+        "total_required_inr": total_required_inr,
+    }
 
 
 def summarize_book_risk(trades: List[Dict[str, Any]]) -> Dict[str, float]:

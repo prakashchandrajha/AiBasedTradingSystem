@@ -49,15 +49,16 @@ from broker_execution import (  # noqa: E402
     resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
-from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
+from greeks_gex import FrontierAnalyticsEngine, compute_session_vrp, effective_dte_days  # noqa: E402
 from live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 from position_math import (  # noqa: E402
+    SESSION_MINUTES,
     analyze_position,
+    estimate_spread_margin_inr,
     leg_exposure,
     one_sigma_option_move_pts,
     open_risk_inr,
-    SESSION_MINUTES,
 )
 import screener_bridge  # noqa: E402
 from technical_lens import TechnicalLensEngine  # noqa: E402
@@ -75,6 +76,7 @@ MORNING_PREP_PATH = RUNTIME_DIR / "morning_prep.json"
 NSE_MOVERS_CACHE_PATH = RUNTIME_DIR / "nse_movers_cache.json"
 ALERTS_LOG_PATH = RUNTIME_DIR / "alerts.jsonl"
 ALERTS_CURSOR_PATH = RUNTIME_DIR / "alerts_cursor.json"
+MC_CALIBRATION_PATH = RUNTIME_DIR / "calib.json"
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -299,6 +301,11 @@ def evaluate_session_clock(
         "is_expiry_day": is_exp,
         "expiry_regime": "EXPIRY_DAY" if is_exp else "NORMAL_DAY",
         "cas_regime_active": today >= date(2026, 12, 7),
+        "session_bars": pol.get_session_bars(today, is_expiry=is_exp),
+        "session_minutes": pol.get_session_minutes(today, is_expiry=is_exp),
+        "expiry_settlement_note": (
+            "NSE expiry closing settled on 15:00-15:30 IST constituent VWAP" if is_exp else None
+        ),
         "european_schedule": euro_sched,
     }
 
@@ -396,11 +403,14 @@ class TraderCockpit:
         self._desk_solver = desk_solver
         self._desk_solver_attempted = desk_solver is not None
         self._mc_engine = None
+        self._mc_engines: Dict[int, Any] = {}
         self._mc_engine_attempted = False
+        self._last_briefing_snapshots: Dict[str, LiveMarketSnapshot] = {}
         self.now_fn = now_fn
 
     def _current_ist(self) -> Optional[datetime]:
-        return self.now_fn() if self.now_fn else None
+        fn = getattr(self, "now_fn", None)
+        return fn() if fn else None
 
     def _get_desk_solver(self) -> Optional[DeskEngine]:
         if not self._desk_solver_attempted:
@@ -411,31 +421,74 @@ class TraderCockpit:
                 self._desk_solver = None
         return self._desk_solver
 
-    def _get_mc_engine(self) -> Optional[Any]:
-        if not self._mc_engine_attempted:
-            self._mc_engine_attempted = True
-            try:
-                from mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
-                # Price the stop the way THIS executor fills it: guardian.py polls every
-                # `executor_poll_seconds` and sends a market order, so it cannot fill at the
-                # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
-                # and rejects trades whose true EV is positive.
-                poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
-                self._mc_engine = EnhancedAPEXOptionMonteCarlo(
-                    config=APEXConfig(n_paths=10000, use_cuda_graph=True, executor_poll_seconds=poll_s)
+    def _get_mc_engine(self, session_bars: Optional[int] = None) -> Optional[Any]:
+        now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+        is_exp = self.policy.is_expiry_day(now.date())
+        target_bars = int(session_bars or self.policy.get_session_bars(now.date(), is_expiry=is_exp))
+        if self._mc_engine_attempted:
+            if self._mc_engine is None:
+                return None
+            cur_bars = getattr(getattr(self._mc_engine, "cfg", None), "session_bars", target_bars)
+            if int(cur_bars) == target_bars:
+                return self._mc_engine
+
+        engines = getattr(self, "_mc_engines", None)
+        if engines is None:
+            engines = {}
+            self._mc_engines = engines
+        if target_bars in engines:
+            self._mc_engine = engines[target_bars]
+            return self._mc_engine
+
+        self._mc_engine_attempted = True
+        try:
+            from mcuda import (
+                APEXConfig,
+                EnhancedAPEXOptionMonteCarlo,
+                variance_profile_from_calibration_file,
+            )
+            # Price the stop the way THIS executor fills it: guardian.py polls every
+            # `executor_poll_seconds` and sends a market order, so it cannot fill at the
+            # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
+            # and rejects trades whose true EV is positive.
+            poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
+            eod_bar = min(target_bars - 1, 74 if target_bars >= 78 else (73 if is_exp else 72))
+            v_prof = None
+            if MC_CALIBRATION_PATH.exists():
+                cfg = APEXConfig.from_calibration_file(
+                    MC_CALIBRATION_PATH,
+                    n_paths=10000,
+                    use_cuda_graph=True,
+                    executor_poll_seconds=poll_s,
+                    session_bars=target_bars,
+                    eod_bar=eod_bar,
                 )
-            except Exception:
-                self._mc_engine = None
+                v_prof = variance_profile_from_calibration_file(MC_CALIBRATION_PATH, n_bars=target_bars)
+            else:
+                cfg = APEXConfig(
+                    n_paths=10000,
+                    use_cuda_graph=True,
+                    executor_poll_seconds=poll_s,
+                    session_bars=target_bars,
+                    eod_bar=eod_bar,
+                )
+            sim = EnhancedAPEXOptionMonteCarlo(config=cfg, variance_profile=v_prof)
+            engines[target_bars] = sim
+            self._mc_engine = sim
+        except Exception:
+            self._mc_engine = None
         return self._mc_engine
 
-    def _estimate_current_bar_index(self) -> int:
+    def _estimate_current_bar_index(self, session_bars: Optional[int] = None) -> int:
         now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+        sess_bars = int(session_bars or self.policy.get_session_bars(now.date()))
+        max_bar = 73 if sess_bars >= 78 else 71
         open_time = now.replace(hour=9, minute=15, second=0, microsecond=0)
         diff_minutes = (now - open_time).total_seconds() / 60.0
         if diff_minutes <= 0:
             return 0
         bar = int(diff_minutes // 5)
-        return max(0, min(71, bar))
+        return max(0, min(max_bar, bar))
 
     def _run_option_monte_carlo(
         self,
@@ -469,6 +522,8 @@ class TraderCockpit:
             if (realized_vol_annual is not None and float(realized_vol_annual) > 0.04)
             else None
         )
+        cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
+        entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
 
         res = sim.simulate(
             spot=spot_px,
@@ -486,7 +541,7 @@ class TraderCockpit:
             lots=int(lots),
             target_pct=float(target_pct),
             stop_loss_pct=float(stop_loss_pct),
-            entry_bar=self._estimate_current_bar_index(),
+            entry_bar=entry_bar,
         )
         return {
             "status": "OK",
@@ -879,9 +934,13 @@ class TraderCockpit:
         self,
         snap: LiveMarketSnapshot,
         primary: Dict[str, Any],
+        now_ist: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         d_upper = primary["direction"]
         p_strike = float(primary["strike"])
+        ref_dt = now_ist or self._current_ist() or datetime.now(IST)
+        is_exp = self.policy.is_expiry_day(ref_dt.date())
+        is_idx = str(snap.symbol).upper() in INDEX_UNDERLYINGS
         for row in sorted(snap.chain, key=lambda s: abs(s.strike - p_strike)):
             if d_upper == "CE" and row.strike <= p_strike:
                 continue
@@ -903,6 +962,13 @@ class TraderCockpit:
                     short_exit=ref_bid,
                     quantity=int(snap.lot_size),
                 )
+                margin_est = estimate_spread_margin_inr(
+                    spot=float(snap.spot_price),
+                    quantity=int(snap.lot_size),
+                    net_debit=net_debit,
+                    is_expiry_day=is_exp,
+                    is_index=is_idx,
+                )
                 return {
                     "long_contract": primary["tradingsymbol"],
                     "short_contract": tsym,
@@ -912,6 +978,10 @@ class TraderCockpit:
                     "short_spread_pts": short_spread_pts,
                     "net_debit": net_debit,
                     "net_ticket_1lot_inr": net_ticket,
+                    "estimated_margin_1lot_inr": margin_est["total_required_inr"],
+                    "short_exposure_margin_inr": margin_est["short_exposure_margin_inr"],
+                    "expiry_elm_surcharge_inr": margin_est["expiry_elm_surcharge_inr"],
+                    "is_expiry_elm_active": bool(is_exp and is_idx),
                     "friction_4leg_inr": fric_4leg,
                     "friction_to_debit_pct": round((fric_4leg / max(1.0, net_ticket)) * 100.0, 2),
                 }
@@ -924,19 +994,23 @@ class TraderCockpit:
         hist_bars: Optional[List[Dict[str, Any]]] = None,
         breadth_row: Optional[Dict[str, Any]] = None,
         screener_intel: Optional[Dict[str, Any]] = None,
+        _snapshot_out: Optional[Dict[str, LiveMarketSnapshot]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Runs Coiled EMA + TechnicalLens + Sensibull + Nuvama/GEX + Desk selection on a single symbol."""
         sym = str(symbol or "").upper().strip()
         snap = snapshot or self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
         if snap is None or snap.spot_price <= 0:
             return None
+        if _snapshot_out is not None:
+            _snapshot_out[sym] = snap
 
         meta = self.feed.get_symbol_meta(sym) or {}
         expiry = snap.expiry or meta.get("expiry")
         now_ist = self._current_ist() or datetime.now(IST)
         t_days = compute_trading_days_to_expiry(expiry, today=now_ist.date())
         raw_dte = t_days if t_days is not None else meta.get("dte_days")
-        eff_dte = effective_dte_days(raw_dte, now_ist=now_ist)
+        sess_minutes = self.policy.get_session_minutes(now_ist.date())
+        eff_dte = effective_dte_days(raw_dte, now_ist=now_ist, session_minutes=sess_minutes)
         delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry, today=now_ist.date())
 
         bars = _snapshot_to_bars(snap, hist_bars=hist_bars)
@@ -1060,8 +1134,8 @@ class TraderCockpit:
         ce_contracts = self._extract_contract_candidates(snap, "CE", snap.spot_price, snap.lot_size, atr_5m, eff_dte)
         pe_contracts = self._extract_contract_candidates(snap, "PE", snap.spot_price, snap.lot_size, atr_5m, eff_dte)
         primary_list = ce_contracts if bias == "CE" else pe_contracts
-        ce_spread_hint = self._suggest_vertical_spread(snap, ce_contracts[0]) if ce_contracts else None
-        pe_spread_hint = self._suggest_vertical_spread(snap, pe_contracts[0]) if pe_contracts else None
+        ce_spread_hint = self._suggest_vertical_spread(snap, ce_contracts[0], now_ist=now_ist) if ce_contracts else None
+        pe_spread_hint = self._suggest_vertical_spread(snap, pe_contracts[0], now_ist=now_ist) if pe_contracts else None
         spread_hint = ce_spread_hint if bias == "CE" else pe_spread_hint
 
         atm_iv = float(primary_list[0].get("iv") or 0.0) if primary_list else 0.0
@@ -1075,6 +1149,13 @@ class TraderCockpit:
                 default_iv=0.0,
             )
         rv_iv_ratio = round(tech.realized_vol_annual / atm_iv, 2) if atm_iv > 0 else None
+        session_vrp = compute_session_vrp(
+            atm_iv=atm_iv,
+            realized_vol_annual=tech.realized_vol_annual,
+            t_days=raw_dte,
+            now_ist=now_ist,
+            session_minutes=sess_minutes,
+        )
 
         sc_match = screener_bridge.lookup_symbol_intel(sym, screener_intel)
         score = 50.0
@@ -1185,7 +1266,11 @@ class TraderCockpit:
                 "atm_straddle_premium": frontier.nuvama.atm_straddle_premium,
                 "atm_iv": round(atm_iv, 4) if atm_iv > 0 else None,
                 "rv_iv_ratio": rv_iv_ratio,
+                "session_vrp_ratio": session_vrp.get("session_vrp_ratio"),
+                "session_vrp_regime": session_vrp.get("session_vrp_regime"),
+                "breakeven_iv_pct": session_vrp.get("breakeven_iv_pct"),
             },
+            "session_vrp": session_vrp,
             "contracts": {
                 "recommended": primary_list[:2],
                 "ce_top": ce_contracts[:2],
@@ -1392,10 +1477,17 @@ class TraderCockpit:
                     symbols_to_inspect.append((idx_sym, None))
 
         setups: List[Dict[str, Any]] = []
+        snap_map: Dict[str, LiveMarketSnapshot] = {}
         for sym, b_row in symbols_to_inspect:
-            res = self.analyze_symbol_setup(sym, breadth_row=b_row, screener_intel=screener_intel)
+            res = self.analyze_symbol_setup(
+                sym,
+                breadth_row=b_row,
+                screener_intel=screener_intel,
+                _snapshot_out=snap_map,
+            )
             if res:
                 setups.append(res)
+        self._last_briefing_snapshots = snap_map
 
         setups.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
         coiled_ready = [s for s in setups if s["setup_type"] == "COILED_READY"]
@@ -1684,11 +1776,29 @@ class TraderCockpit:
         risk_per_share = max(0.05, exec_px - sl_px)
         max_risk = round(risk_per_share * qty, 2)
 
+        spot_map: Optional[Dict[str, float]] = None
+        required_capital = ticket
+        if short_tsym:
+            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+            spot_for_margin = float(spot_map.get(sym) or parse_option_strike(short_tsym) or 0.0)
+            margin_est = estimate_spread_margin_inr(
+                spot=spot_for_margin,
+                quantity=qty,
+                net_debit=exec_px,
+                is_expiry_day=self.policy.is_expiry_day(ref_date),
+                is_index=(sym in INDEX_UNDERLYINGS),
+            )
+            required_capital = float(margin_est["total_required_inr"])
+
         existing_deployed = mtm["capital_deployed_inr"]
-        if (existing_deployed + ticket) > self.policy.demat_budget_inr:
+        if (existing_deployed + required_capital) > self.policy.demat_budget_inr:
+            elm_tag = "_WITH_ELM" if (short_tsym and self.policy.is_expiry_day(ref_date) and sym in INDEX_UNDERLYINGS) else ""
             return {
                 "status": "REJECTED",
-                "reason": f"EXCEEDS_DEMAT_BUDGET:{(existing_deployed + ticket):.2f}>{self.policy.demat_budget_inr:.2f} (Existing: ₹{existing_deployed:.2f}, New: ₹{ticket:.2f})",
+                "reason": (
+                    f"EXCEEDS_DEMAT_BUDGET{elm_tag}:{(existing_deployed + required_capital):.2f}"
+                    f">{self.policy.demat_budget_inr:.2f} (Existing: ₹{existing_deployed:.2f}, ReqCap: ₹{required_capital:.2f}, Debit: ₹{ticket:.2f})"
+                ),
             }
         if max_risk > (self.policy.max_single_trade_risk_inr * 1.05):
             return {"status": "REJECTED", "reason": f"EXCEEDS_MAX_TRADE_RISK:{max_risk:.2f}>{self.policy.max_single_trade_risk_inr:.2f}"}
@@ -1716,7 +1826,8 @@ class TraderCockpit:
 
         tgt_px = round_nse_tick(float(target_option)) if (target_option and float(target_option) > exec_px) else round_nse_tick(exec_px + (2.2 * risk_per_share))
 
-        spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+        if spot_map is None:
+            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
         live_spot = float(spot_map.get(sym) or 0.0)
         if spot_stop_loss is not None and live_spot > 0:
             if d_upper == "CE" and float(spot_stop_loss) >= live_spot:
@@ -1724,7 +1835,8 @@ class TraderCockpit:
             if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
                 return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
 
-        dte = effective_dte_days(t_days, now_ist=active_now)
+        sess_minutes = self.policy.get_session_minutes(ref_date)
+        dte = effective_dte_days(t_days, now_ist=active_now, session_minutes=sess_minutes)
         real_spot = live_spot
         vwap_val = real_spot
         rv_daily: Optional[float] = None
@@ -1801,6 +1913,8 @@ class TraderCockpit:
                 sim_vwap = vwap_val if vwap_val > 0.0 else sim_spot
                 tgt_pct = round(max(0.30, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
                 sl_pct = round(min(0.90, max(0.05, (exec_px - sl_px) / max(0.1, exec_px))), 3)
+                cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
+                entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
 
                 mc_res = sim.simulate(
                     spot=sim_spot,
@@ -1814,7 +1928,7 @@ class TraderCockpit:
                     lots=int(lots),
                     target_pct=tgt_pct,
                     stop_loss_pct=sl_pct,
-                    entry_bar=self._estimate_current_bar_index(),
+                    entry_bar=entry_bar,
                 )
                 mc_eval = {
                     "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
@@ -1896,19 +2010,22 @@ class TraderCockpit:
             short_sym = trade.get("short_contract")
             short_strike = parse_option_strike(str(short_sym)) if short_sym else None
             meta = self.feed.get_symbol_meta(str(trade.get("underlying") or "")) or {}
-            dte_days = effective_dte_days(meta.get("dte_days"), now_ist=self._current_ist())
+            # Decision horizon is time left before the hard flat, not the option's expiry.
+            now_ist = self._current_ist() or datetime.now(IST)
+            sess_minutes = self.policy.get_session_minutes(now_ist.date())
+            dte_days = effective_dte_days(
+                meta.get("dte_days"), now_ist=self._current_ist(), session_minutes=sess_minutes
+            )
             ctx = trail_ctx or {}
             live_spot = float(spot or ctx.get("spot_price") or 0.0)
             atr_15m = float(ctx.get("atr_15m") or 0.0)
             if live_spot <= 0 or atr_15m <= 0 or strike <= 0:
                 return {"status": "UNAVAILABLE", "reason": "NO_LIVE_SPOT_OR_ATR"}
-            # Decision horizon is time left before the hard flat, not the option's expiry.
-            now_ist = self._current_ist() or datetime.now(IST)
-            horizon_minutes = SESSION_MINUTES
+            horizon_minutes = sess_minutes
             if now_ist is not None:
                 eod_hh, eod_mm = self.policy.get_eod_square_off(now_ist.date())
                 eod_dt = now_ist.replace(hour=eod_hh, minute=eod_mm, second=0, microsecond=0)
-                horizon_minutes = max(1.0, min(SESSION_MINUTES, (eod_dt - now_ist).total_seconds() / 60.0))
+                horizon_minutes = max(1.0, min(sess_minutes, (eod_dt - now_ist).total_seconds() / 60.0))
             short_mark = None
             if short_sym:
                 q_map = quotes
@@ -1933,6 +2050,7 @@ class TraderCockpit:
                 short_mark=short_mark,
                 spot_stop=trade.get("spot_stop_loss"),
                 max_mark_seen=trade.get("max_mark_seen"),
+                session_minutes=sess_minutes,
             )
         except Exception as exc:  # pragma: no cover - defensive: never break the portfolio view
             return {"status": "ERROR", "reason": str(exc)}
@@ -1952,13 +2070,17 @@ class TraderCockpit:
             "delta_inr_per_1pct": 0.0,
         }
         priced = 0
+        now_ist = self._current_ist() or datetime.now(IST)
+        sess_minutes = self.policy.get_session_minutes(now_ist.date())
         for t in open_trades:
             under = str(t.get("underlying") or "").upper()
             spot = float(spots.get(under) or 0.0)
             if spot <= 0:
                 continue
             meta = self.feed.get_symbol_meta(under) or {}
-            dte = effective_dte_days(meta.get("dte_days"), now_ist=self._current_ist())
+            dte = effective_dte_days(
+                meta.get("dte_days"), now_ist=self._current_ist(), session_minutes=sess_minutes
+            )
             t_yr = max(0.02, float(dte)) / 365.0
             direction = "PE" if "PE" in str(t.get("direction") or "").upper() else "CE"
             qty = int(t.get("quantity") or 0)
@@ -2242,7 +2364,7 @@ class TraderCockpit:
             f"=== INSPECT {st.get('symbol')} ({st.get('setup_type')} | Bias={st.get('bias')} | Score={st.get('score')}) ===",
             f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | 15m ATR: {st.get('atr_15m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | EffDTE: {st.get('effective_dte_days')} | DeliveryBan: {st.get('delivery_blocked')}",
             f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={tech.get('ribbon_width_atr')} | Z_vwap={tech.get('z_vwap')} | ER={tech.get('efficiency_ratio')} | VWAP_Aligned={tech.get('vwap_aligned')}",
-            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')})",
+            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')}) | SessVRP={gex.get('session_vrp_ratio')} ({gex.get('session_vrp_regime')})",
         ]
         for c in (st.get("contracts", {}).get("recommended") or [])[:2]:
             lines.append(
@@ -2250,8 +2372,14 @@ class TraderCockpit:
             )
         sp = (st.get("contracts") or {}).get("vertical_spread_hint")
         if sp and sp.get("friction_to_debit_pct") is not None:
+            margin_note = (
+                f" EstMargin=₹{sp['estimated_margin_1lot_inr']:.0f}"
+                + (f" (+₹{sp['expiry_elm_surcharge_inr']:.0f} 0DTE_ELM)" if sp.get("expiry_elm_surcharge_inr") else "")
+                if sp.get("estimated_margin_1lot_inr") is not None
+                else ""
+            )
             lines.append(
-                f"  SpreadHint {sp['long_contract']} / -{sp['short_contract']}: netDebit=₹{sp['net_debit']} (1Lot=₹{sp['net_ticket_1lot_inr']}) 4LegFric=₹{sp.get('friction_4leg_inr')} ({sp.get('friction_to_debit_pct')}% of debit)"
+                f"  SpreadHint {sp['long_contract']} / -{sp['short_contract']}: netDebit=₹{sp['net_debit']} (1Lot=₹{sp['net_ticket_1lot_inr']}{margin_note}) 4LegFric=₹{sp.get('friction_4leg_inr')} ({sp.get('friction_to_debit_pct')}% of debit)"
             )
         return "\n".join(lines)
 

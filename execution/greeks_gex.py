@@ -25,21 +25,97 @@ SESSION_CLOSE_IST = dtime(15, 30)
 def effective_dte_days(
     t_days: Optional[float],
     now_ist: Optional[datetime] = None,
+    session_minutes: float = 375.0,
 ) -> float:
     """Converts integer trading-days-to-expiry (`0` on 0-DTE!) into remaining-life DTE in day units."""
     if t_days is None:
         t_days = 1.0
     t_days_f = max(0.0, float(t_days))
+    sess_min = max(60.0, float(session_minutes or 375.0))
     now = now_ist or datetime.now(IST)
     t = now.time()
+    close_tot = 9 * 60 + 15 + int(round(sess_min))
+    close_t = dtime(close_tot // 60, close_tot % 60)
     if t < SESSION_OPEN_IST:
         frac_today = 1.0
-    elif t >= SESSION_CLOSE_IST:
+    elif t >= close_t:
         frac_today = 0.0
     else:
         mins_open = (t.hour - 9) * 60 + (t.minute - 15)
-        frac_today = max(0.0, 1.0 - (mins_open / 375.0))
+        frac_today = max(0.0, 1.0 - (mins_open / sess_min))
     return round(max(0.02, frac_today + t_days_f), 4)
+
+
+def calendar_session_dte(
+    t_days: Optional[float],
+    now_ist: Optional[datetime] = None,
+    session_minutes: float = 375.0,
+) -> float:
+    """Calendar-clock remaining DTE (a 375m 0-DTE session at 09:15 is 375/1440 = 0.2604 calendar days)."""
+    sess_min = max(60.0, float(session_minutes or 375.0))
+    if t_days is None:
+        t_days = 1.0
+    t_days_f = max(0.0, float(t_days))
+    now = now_ist or datetime.now(IST)
+    t = now.time()
+    close_tot = 9 * 60 + 15 + int(round(sess_min))
+    close_t = dtime(close_tot // 60, close_tot % 60)
+    if t < SESSION_OPEN_IST:
+        rem_min = sess_min
+    elif t >= close_t:
+        rem_min = 0.0
+    else:
+        mins_open = max(0, (t.hour - 9) * 60 + (t.minute - 15))
+        rem_min = max(0.0, sess_min - mins_open)
+    return round(max(0.005, (rem_min / 1440.0) + t_days_f), 4)
+
+
+def compute_session_vrp(
+    *,
+    atm_iv: float,
+    realized_vol_annual: float,
+    t_days: Optional[float],
+    now_ist: Optional[datetime] = None,
+    session_minutes: float = 375.0,
+) -> Dict[str, Any]:
+    """Compares calendar-clock 1-session option-implied move vs trading-day realized daily volatility.
+
+    On 0-DTE at 09:15, a 375m session is only 0.2604 calendar days, so 22% annualized IV prices
+    only 0.22 * sqrt(0.2604/365) = 0.59% expected move — below a 0.80% daily realized move (~30% IV
+    breakeven). Ignoring the calendar/trading clock split misreads cheap 0-DTE options as rich.
+    """
+    cal_dte = calendar_session_dte(t_days, now_ist=now_ist, session_minutes=session_minutes)
+    iv = float(atm_iv or 0.0)
+    rv_ann = float(realized_vol_annual or 0.0)
+    realized_1d_pct = (rv_ann / math.sqrt(252.0)) * 100.0 if rv_ann > 0 else 0.0
+    if iv <= 0 or realized_1d_pct <= 0:
+        return {
+            "calendar_dte_days": cal_dte,
+            "expected_session_move_pct": None,
+            "realized_session_move_pct": round(realized_1d_pct, 3) if realized_1d_pct > 0 else None,
+            "breakeven_iv_pct": None,
+            "session_vrp_ratio": None,
+            "session_vrp_regime": "UNAVAILABLE",
+        }
+    # Expected 1-session move implied on the calendar clock; for >0 DTE scale 1-day slice proportionally.
+    sess_cal_days = max(cal_dte, 0.005) if (t_days is not None and float(t_days) <= 0.0) else (float(session_minutes) / 1440.0)
+    expected_move_pct = iv * math.sqrt(sess_cal_days / 365.0) * 100.0
+    breakeven_iv = (realized_1d_pct / 100.0) * math.sqrt(365.0 / sess_cal_days) * 100.0
+    ratio = expected_move_pct / max(1e-9, realized_1d_pct)
+    if ratio < 0.85:
+        regime = "CHEAP_IV_BELOW_RV"
+    elif ratio > 1.35:
+        regime = "EXPENSIVE_IV_PREMIUM"
+    else:
+        regime = "FAIR_VRP"
+    return {
+        "calendar_dte_days": cal_dte,
+        "expected_session_move_pct": round(expected_move_pct, 3),
+        "realized_session_move_pct": round(realized_1d_pct, 3),
+        "breakeven_iv_pct": round(breakeven_iv, 2),
+        "session_vrp_ratio": round(ratio, 3),
+        "session_vrp_regime": regime,
+    }
 
 
 def norm_cdf(x: float) -> float:

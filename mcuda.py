@@ -52,11 +52,13 @@ Calibration Notice:
 """
 from __future__ import annotations
 
+import json
 import math
 import time
 import warnings
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -112,6 +114,7 @@ _N_PARAMS = 18
 @dataclass(frozen=True)
 class APEXConfig:
     n_paths: int = 10_000
+    session_bars: int = BARS_PER_DAY         # 75 (375m pre-CAS/expiry) or 78 (390m post-CAS normal day)
     eod_bar: int = 72                        # 15:15 IST hard liquidation (avoids 0.15% exercise STT)
     antithetic: bool = True                  # antithetic Student-t diffusion shocks
     use_cuda_graph: bool = True              # capture entire GPU pipeline
@@ -120,6 +123,9 @@ class APEXConfig:
     diffusion_df: float = 6.5                # Student-t dof (> 2)
     vol_uncertainty: float = 0.20            # lognormal dispersion of path vol
     rv_iv_ratio: float = 0.85                # default daily_vol = ratio * IV / sqrt(252)
+    realized_volvol: float = 0.0             # AR(1) intraday log-vol shock std nu (loaded via calib.json)
+    realized_vol_persistence: float = 0.90   # AR(1) intraday log-vol persistence phi in [0, 1)
+    spot_realized_vol_corr: float = 0.0      # spot / next-bar realized-vol leverage corr (Wang-Mykland)
 
     # ---- Hawkes self-exciting jump process --------------------------------
     jump_intensity_per_day: float = 1.6      # stationary expected sweeps / trading day
@@ -212,12 +218,20 @@ class APEXConfig:
             raise ValueError("hawkes_half_life_bars must be positive")
         if not (0.0 < self.ratchet_be_trigger < self.ratchet_partial_trigger):
             raise ValueError("require 0 < ratchet_be_trigger < ratchet_partial_trigger")
-        if not (2 <= self.eod_bar <= BARS_PER_DAY):
-            raise ValueError("eod_bar must be within 2..75")
+        if not (2 <= self.session_bars <= 120):
+            raise ValueError(f"session_bars must be within 2..120; got {self.session_bars}")
+        if not (2 <= self.eod_bar <= self.session_bars):
+            raise ValueError(f"eod_bar must be within 2..{self.session_bars}; got {self.eod_bar}")
         if self.wall_vol_damp > 0.45:
             raise ValueError("wall_vol_damp must be <= 0.45")
         if not (-0.99 <= self.spot_vol_corr <= 0.99):
             raise ValueError("spot_vol_corr must be in [-0.99, 0.99]")
+        if self.realized_volvol < 0.0:
+            raise ValueError("realized_volvol must be non-negative")
+        if not (0.0 <= self.realized_vol_persistence < 1.0):
+            raise ValueError("realized_vol_persistence must be in [0.0, 1.0)")
+        if not (-0.99 <= self.spot_realized_vol_corr <= 0.99):
+            raise ValueError("spot_realized_vol_corr must be in [-0.99, 0.99]")
         if not (0.50 <= self.hmm_p_range_stay < 1.0):
             raise ValueError("hmm_p_range_stay must be in [0.50, 1.0)")
         if self.hmm_p_trend_stay + self.hmm_p_trend_flip >= 1.0:
@@ -230,30 +244,83 @@ class APEXConfig:
                 f"got {self.executor_poll_seconds}"
             )
 
+    @classmethod
+    def from_calibration_file(
+        cls, path: Union[str, Path], **overrides: Any
+    ) -> "APEXConfig":
+        """Build an APEXConfig from a desk_calibrate.py calib.json file with optional overrides."""
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        valid_fields = {f.name for f in fields(cls)}
+        kwargs: Dict[str, Any] = {}
+        params = raw.get("params") if isinstance(raw, dict) else None
+        if isinstance(params, dict):
+            for k, v in params.items():
+                if k in valid_fields and v is not None:
+                    kwargs[k] = float(v) if isinstance(v, (int, float)) else v
+        vol_state = raw.get("vol_state") if isinstance(raw, dict) else None
+        if isinstance(vol_state, dict):
+            if vol_state.get("nu") is not None:
+                kwargs["realized_volvol"] = max(0.0, float(vol_state["nu"]))
+            if vol_state.get("phi") is not None:
+                kwargs["realized_vol_persistence"] = min(0.999, max(0.0, float(vol_state["phi"])))
+        if isinstance(raw, dict) and raw.get("spot_vol_rho") is not None:
+            rho = float(raw["spot_vol_rho"])
+            kwargs["spot_realized_vol_corr"] = max(-0.99, min(0.99, rho))
+        for k, v in overrides.items():
+            if k in valid_fields and v is not None:
+                kwargs[k] = v
+        return cls(**kwargs)
+
 
 # --------------------------------------------------------------------------- #
 # Empirical NSE Intraday U-Shaped Variance Profile
 # --------------------------------------------------------------------------- #
-_PROFILE_MIN = (0, 15, 45, 75, 135, 195, 255, 285, 315, 345, 360, 375)
-_PROFILE_VOL = (2.3, 1.6, 1.2, 1.0, 0.8, 0.72, 0.8, 0.95, 1.1, 1.3, 1.45, 1.7)
+_PROFILE_MIN = (0, 15, 45, 75, 135, 195, 255, 285, 315, 345, 360, 375, 390)
+_PROFILE_VOL = (2.3, 1.6, 1.2, 1.0, 0.8, 0.72, 0.8, 0.95, 1.1, 1.3, 1.45, 1.7, 1.85)
 
 
-def default_intraday_variance_profile() -> np.ndarray:
-    """Share of daily spot variance in each of the 75 five-minute bars (sums to 1)."""
-    t_mid = (np.arange(BARS_PER_DAY) + 0.5) * BAR_MINUTES
+def _resample_positive_profile(w: np.ndarray, n_bars: int) -> np.ndarray:
+    """Resample a positive per-bar variance profile onto `n_bars` normalized to sum 1."""
+    src = np.asarray(w, dtype=np.float64)
+    if src.ndim != 1 or src.size < 2 or not np.all(np.isfinite(src)) or (src <= 0).any():
+        raise ValueError("variance profile must be a 1D array of >=2 finite positive values")
+    if src.size != n_bars:
+        x_old = np.linspace(0.0, 1.0, src.size)
+        x_new = np.linspace(0.0, 1.0, n_bars)
+        src = np.exp(np.interp(x_new, x_old, np.log(src)))
+    return src / src.sum()
+
+
+def default_intraday_variance_profile(n_bars: int = BARS_PER_DAY) -> np.ndarray:
+    """Share of daily spot variance in each 5-minute bar (`75` pre-CAS/expiry, `78` post-CAS)."""
+    t_mid = (np.arange(n_bars) + 0.5) * BAR_MINUTES
     vol = np.exp(np.interp(t_mid, _PROFILE_MIN, np.log(_PROFILE_VOL)))
     w = vol ** 2
     return w / w.sum()
 
 
-def calibrate_intraday_variance_profile(returns_5m: np.ndarray) -> np.ndarray:
-    """Calibrate the 75-bar U-curve from historical [n_days, 75] 5-minute log returns."""
+def calibrate_intraday_variance_profile(
+    returns_5m: np.ndarray, n_bars: Optional[int] = None
+) -> np.ndarray:
+    """Calibrate the intraday U-curve from historical [n_days, m_bars] 5-minute log returns."""
     r = np.asarray(returns_5m, dtype=np.float64)
-    if r.ndim != 2 or r.shape[1] != BARS_PER_DAY:
-        raise ValueError("returns_5m must have shape [n_days, 75]")
+    if r.ndim != 2 or r.shape[1] < 2:
+        raise ValueError("returns_5m must have shape [n_days, n_bars]")
     w = (r ** 2).mean(axis=0)
     w = np.convolve(np.pad(w, (1, 1), mode="edge"), [0.25, 0.5, 0.25], mode="valid")
-    return w / w.sum()
+    target = r.shape[1] if n_bars is None else int(n_bars)
+    return _resample_positive_profile(w, target)
+
+
+def variance_profile_from_calibration_file(
+    path: Union[str, Path], n_bars: int = BARS_PER_DAY
+) -> Optional[np.ndarray]:
+    """Load and adapt `variance_profile` from a calib.json file onto `n_bars`."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    prof = raw.get("variance_profile") if isinstance(raw, dict) else None
+    if prof is None:
+        return None
+    return _resample_positive_profile(np.asarray(prof, dtype=np.float64), int(n_bars))
 
 
 # --------------------------------------------------------------------------- #
@@ -468,12 +535,24 @@ class EnhancedAPEXOptionMonteCarlo:
         self._sign_brk = torch.tensor([[1.0, -1.0]], dtype=f32, device=dev)
         self._sign_pin = torch.tensor([[-1.0, 1.0]], dtype=f32, device=dev)
         self._iv_corr_orth = math.sqrt(max(1.0 - c.spot_vol_corr ** 2, 0.0))
+        self._rv_corr_orth = math.sqrt(max(1.0 - c.spot_realized_vol_corr ** 2, 0.0))
+        self._rv_sigma_stat = (
+            c.realized_volvol / math.sqrt(max(1.0 - c.realized_vol_persistence ** 2, 1e-6))
+            if c.realized_volvol > 0.0
+            else 0.0
+        )
 
     def set_variance_profile(self, w: Optional[np.ndarray] = None) -> None:
-        """Install a 75-bar variance-share profile (default: empirical NSE U-curve)."""
-        w = default_intraday_variance_profile() if w is None else np.asarray(w, dtype=np.float64)
-        if w.shape != (BARS_PER_DAY,) or (w <= 0).any():
-            raise ValueError("variance profile must be 75 positive numbers")
+        """Install an intraday variance-share profile matching cfg.session_bars (75 or 78)."""
+        n_bars = int(self.cfg.session_bars)
+        if w is None:
+            w = default_intraday_variance_profile(n_bars)
+        else:
+            w = np.asarray(w, dtype=np.float64)
+            if w.shape != (n_bars,):
+                w = _resample_positive_profile(w, n_bars)
+        if w.shape != (n_bars,) or (w <= 0).any():
+            raise ValueError(f"variance profile must be {n_bars} positive numbers")
         w = w / w.sum()
         self._w_np = w
         vol_w = np.sqrt(w)
@@ -668,6 +747,15 @@ class EnhancedAPEXOptionMonteCarlo:
         H = torch.full((P,), h0_val, device=dev, dtype=f32)
 
         dyn_vwap = c.dynamic_vwap
+        use_rv_stoch = c.realized_volvol > 0.0
+        if use_rv_stoch:
+            z_rv_ind = torch.randn(K, P, device=dev)
+            ell_shift = self._rv_sigma_stat ** 2
+            ell = self._rv_sigma_stat * torch.randn(P, device=dev)
+            phi_rv = c.realized_vol_persistence
+            nu_rv = c.realized_volvol
+            rho_rv = c.spot_realized_vol_corr
+            orth_rv = self._rv_corr_orth
         c_dev = -c.breakout_sharpness / dvol
         b_dev = c.breakout_sharpness * c.breakout_z
         gamma_h, alpha_h, lam_cap = self._gamma_h, self._alpha_h, c.hawkes_lam_cap
@@ -721,11 +809,18 @@ class EnhancedAPEXOptionMonteCarlo:
             ).clamp(0.50, 1.50)
 
             sk = sig_base[k] * vm_k * w_vol_adj
+            if use_rv_stoch:
+                sk = sk * torch.exp((ell - ell_shift).clamp(-2.0, 2.0))
             dx = torch.addcmul(jk - comp_k, kmr_k * w_ou, d, value=-1.0)
             dx = torch.addcmul(dx, w_drift + dr_k + alpha, sk)
             dx = torch.addcmul(dx, sk, eps[k])
             dx = torch.addcmul(dx, sk, sk, value=-0.5)
             x = x + dx
+
+            if use_rv_stoch:
+                # Causal Wang-Mykland leverage: spot drop (eps<0) with rho_rv<0 lifts next-bar vol
+                eps_rv = rho_rv * eps[k] + orth_rv * z_rv_ind[k]
+                ell = ell * phi_rv + eps_rv * nu_rv
 
             xs.append(x)
             js.append(jk)

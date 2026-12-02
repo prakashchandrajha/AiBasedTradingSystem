@@ -276,6 +276,12 @@ def run_guardian_cycle(
         try:
             cockpit.build_briefing(force_refresh=True)
             briefing_refreshed = True
+            if tape is not None and hasattr(tape, "record_snapshot"):
+                for _snap in (getattr(cockpit, "_last_briefing_snapshots", None) or {}).values():
+                    try:
+                        tape.record_snapshot(_snap, ts=ts)
+                    except Exception:
+                        pass
         except Exception as exc:
             append_alert("WARN", "BRIEFING_REFRESH_ERROR", str(exc))
 

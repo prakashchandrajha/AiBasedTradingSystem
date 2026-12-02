@@ -86,9 +86,10 @@ class Intraday:
 _TS_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M")
 
 
-def load_csv(path: str) -> Intraday:
+def load_csv(path: str, n_bars: int = BARS_PER_DAY) -> Intraday:
     """CSV with a datetime column (datetime/timestamp/date/time) + open/high/low/close[/volume].
-    Days that do not have exactly the 75 regular bars are dropped (and counted)."""
+    Days missing any of the first `n_bars` regular 5-min bars (`75` pre-CAS/expiry, `78` post-CAS)
+    are dropped and counted."""
     with open(path, newline="") as fh:
         rows = list(csv.DictReader(fh))
     if not rows:
@@ -110,15 +111,15 @@ def load_csv(path: str) -> Intraday:
         if t is None:
             raise ValueError(f"unparseable timestamp {r[tcol]!r}")
         idx = (t.hour * 60 + t.minute - NSE.OPEN_MIN) // 5
-        if 0 <= idx < BARS_PER_DAY:
+        if 0 <= idx < n_bars:
             vol = float(r[keys["volume"]]) if "volume" in keys and r[keys["volume"]] != "" else 0.0
             days.setdefault(t.strftime("%Y-%m-%d"), {})[idx] = (
                 float(r[keys["open"]]), float(r[keys["high"]]), float(r[keys["low"]]),
                 float(r[keys["close"]]), vol)
-    good = sorted(d for d, b in days.items() if len(b) == BARS_PER_DAY)
+    good = sorted(d for d, b in days.items() if len(b) == n_bars)
     if len(good) < 30:
-        raise ValueError(f"only {len(good)} complete 75-bar days found; need >= 30 (ideally 250+)")
-    arr = np.array([[days[d][i] for i in range(BARS_PER_DAY)] for d in good], dtype=np.float64)
+        raise ValueError(f"only {len(good)} complete {n_bars}-bar days found; need >= 30 (ideally 250+)")
+    arr = np.array([[days[d][i] for i in range(n_bars)] for d in good], dtype=np.float64)
     return Intraday(good, arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3], arr[:, :, 4])
 
 
@@ -223,6 +224,82 @@ def fit_vol_state(R: np.ndarray, w: np.ndarray, f_med: np.ndarray, max_lag: int 
     phi_shrunk = float(wt * phi + (1 - wt) * pm)
     return {"vol_persistence": phi_shrunk, "phi_raw": phi, "phi_se": float(se[0]), "phi_weight_on_data": float(wt),
             "volvol": nu, "volvol_se": float(se[1]), "vol_uncertainty": vu, "vol_uncertainty_se": float(se[2])}
+
+
+def garman_klass_var(data: Intraday) -> np.ndarray:
+    """Bar-level Garman-Klass range variance (~7.4x-14x lower noise than r^2)."""
+    o = np.maximum(data.open, 1e-8)
+    h = np.maximum(data.high, o)
+    l = np.minimum(np.maximum(data.low, 1e-8), o)
+    c = np.maximum(data.close, 1e-8)
+    u = np.log(h / o)
+    d = np.log(l / o)
+    co = np.log(c / o)
+    return np.maximum(0.5 * (u - d) ** 2 - (2.0 * math.log(2.0) - 1.0) * (co ** 2), 1e-12)
+
+
+def fit_vol_state_gk(
+    data: Intraday,
+    w: np.ndarray,
+    f_med: np.ndarray,
+    max_lag: int = 24,
+    n_boot: int = 30,
+    prior_phi: Tuple[float, float] = (0.92, 0.04),
+    seed: int = 0,
+) -> Dict[str, float]:
+    """AR(1) log-vol + day-level dispersion via Garman-Klass OHLC range variance (higher SNR than log|r|)."""
+    v_gk = garman_klass_var(data)
+    z_sq = v_gk / np.maximum((f_med[:, None] ** 2) * w[None, :], 1e-18)
+    y = 0.5 * np.log(np.maximum(z_sq, 1e-8))
+    y = y - y.mean(0, keepdims=True)
+    phi, nu, vu = _vol_state_core(y, max_lag)
+    rng = np.random.default_rng(seed)
+    boots = np.array([_vol_state_core(y[rng.integers(0, len(y), len(y))], max_lag) for _ in range(n_boot)])
+    se = boots.std(0)
+    pm, ps = prior_phi
+    wt = (1.0 / max(se[0], 1e-3) ** 2) / (1.0 / max(se[0], 1e-3) ** 2 + 1.0 / ps ** 2)
+    phi_shrunk = float(wt * phi + (1 - wt) * pm)
+    return {
+        "vol_persistence": phi_shrunk,
+        "phi_raw": phi,
+        "phi_se": float(se[0]),
+        "phi_weight_on_data": float(wt),
+        "volvol": nu,
+        "volvol_se": float(se[1]),
+        "vol_uncertainty": vu,
+        "vol_uncertainty_se": float(se[2]),
+        "estimator": "garman_klass",
+    }
+
+
+def fit_spot_vol_rho(
+    R: np.ndarray,
+    data: Intraday,
+    w: np.ndarray,
+    f_med: np.ndarray,
+    phi: float = 0.90,
+) -> Dict[str, float]:
+    """Wang-Mykland discrete leverage: correlation between standardized spot return z_k and
+    the next-bar AR(1) Garman-Klass log-vol innovation (g_{k+1} - phi * g_k)."""
+    z = R / np.maximum(f_med[:, None] * np.sqrt(w)[None, :], 1e-12)
+    v_gk = garman_klass_var(data)
+    g = 0.5 * np.log(np.maximum(v_gk / np.maximum((f_med[:, None] ** 2) * w[None, :], 1e-18), 1e-8))
+    g = g - g.mean(0, keepdims=True)
+    if g.shape[1] < 3:
+        return {"spot_vol_rho": 0.0, "se": 1.0, "n_pairs": 0}
+    dg = (g[:, 2:] - float(phi) * g[:, 1:-1]).ravel()
+    zx = z[:, 1:-1].ravel()
+    mask = np.isfinite(dg) & np.isfinite(zx) & (np.abs(zx) < 8.0)
+    dg_c = dg[mask] - dg[mask].mean()
+    zx_c = zx[mask] - zx[mask].mean()
+    denom = float(np.sqrt((dg_c ** 2).sum() * (zx_c ** 2).sum()))
+    rho = float(np.clip((dg_c * zx_c).sum() / max(denom, 1e-12), -0.95, 0.95))
+    n_pairs = int(mask.sum())
+    return {
+        "spot_vol_rho": rho,
+        "se": round(1.0 / math.sqrt(max(n_pairs, 1)), 4),
+        "n_pairs": n_pairs,
+    }
 
 
 def fit_ou_vwap(data: Intraday) -> Dict[str, float]:
@@ -417,14 +494,27 @@ class Calibration:
         return har_next_dvol(self.har["beta"], self.report["vol_uncertainty"], rv_hist)
 
     def save(self, path: str) -> None:
-        """JSON: calibrate offline (nightly), load inside the trading process."""
+        """JSON: calibrate offline (nightly), load inside the trading process or mcuda.APEXConfig."""
         import json
         cfg = {k: ("inf" if isinstance(v, float) and math.isinf(v) else v) for k, v in self.config.__dict__.items()}
         rep = {k: v for k, v in self.report.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)}
-        blob = {"config": cfg, "variance_profile": list(map(float, self.variance_profile)),
-                "iv_tod": None if self.iv_tod is None else list(map(float, self.iv_tod)),
-                "har_beta": list(map(float, self.har["beta"])) if "beta" in self.har else None,
-                "report": rep, "format": 1}
+        params = {k: v for k, v in cfg.items() if v != "inf"}
+        vol_state = {
+            "phi": float(self.config.vol_persistence),
+            "nu": float(self.config.volvol),
+            "vu": float(self.config.vol_uncertainty),
+        }
+        blob = {
+            "config": cfg,
+            "params": params,
+            "vol_state": vol_state,
+            "spot_vol_rho": float(self.report.get("spot_vol_rho", 0.0)),
+            "variance_profile": list(map(float, self.variance_profile)),
+            "iv_tod": None if self.iv_tod is None else list(map(float, self.iv_tod)),
+            "har_beta": list(map(float, self.har["beta"])) if "beta" in self.har else None,
+            "report": rep,
+            "format": 1,
+        }
         with open(path, "w") as fh:
             json.dump(blob, fh, indent=1)
 
@@ -433,9 +523,11 @@ class Calibration:
         L = [f"days used                  : {r['n_days']}",
              f"HAR-RV                     : R^2 {r['har_r2']:.2f}; forecast error log-sd {r['har_resid_sd']:.3f} "
              f"(RV sampling noise {r['rv_noise_sd']:.3f})",
-             f"vol state (AR1)            : persistence {r['vol_persistence']:.3f} (raw {r['phi_raw']:.3f} +/- {r['phi_se']:.3f}; "
-             f"weight on data {r['phi_weight_on_data']:.0%}), volvol {r['volvol']:.3f} +/- {r['volvol_se']:.3f}, "
+             f"vol state (AR1, {r.get('vol_state_estimator', 'log_abs')}) : persistence {r['vol_persistence']:.3f} "
+             f"(raw {r['phi_raw']:.3f} +/- {r['phi_se']:.3f}; weight on data {r['phi_weight_on_data']:.0%}), "
+             f"volvol {r['volvol']:.3f} +/- {r['volvol_se']:.3f}, "
              f"day-level uncertainty {r['vol_uncertainty']:.3f} +/- {r['vol_uncertainty_se']:.3f}",
+             f"spot-vol leverage (WM)     : rho {r.get('spot_vol_rho', 0.0):+.3f} +/- {r.get('spot_vol_rho_se', 0.0):.3f}",
              f"VWAP reversion             : kappa/bar {r['ou']['kappa_per_bar']:+.4f} (t {r['ou']['t_stat']:+.1f}) -> {r['ou']['recommendation']}"]
         if "tails" in r:
             t = r["tails"]
@@ -456,16 +548,28 @@ def calibrate_all(data: Intraday, base: Optional[DeskConfig] = None, smm: bool =
     R = data.returns()
     w = fit_variance_profile(R)
     har = fit_har(R)
-    vs = fit_vol_state(R, w, har["f_med"])
+    has_ohlc_range = float((data.high > data.low).mean()) > 0.5
+    vs = fit_vol_state_gk(data, w, har["f_med"]) if has_ohlc_range else fit_vol_state(R, w, har["f_med"])
+    lev = fit_spot_vol_rho(R, data, w, har["f_med"], phi=vs["vol_persistence"]) if has_ohlc_range else {
+        "spot_vol_rho": 0.0, "se": 1.0, "n_pairs": 0
+    }
     ou = fit_ou_vwap(data)
     cfg = replace(base, vol_persistence=vs["vol_persistence"], volvol=vs["volvol"],
                   vol_uncertainty=min(vs["vol_uncertainty"], 0.6),
                   ou_half_life_bars=(ou["half_life_bars"] if ou["t_stat"] < -2.0 else float("inf")),
                   ou_mode="dynamic")                       # fit_ou_vwap estimates reversion to the MOVING VWAP
-    report: Dict[str, object] = {"n_days": data.n_days, "har_r2": har["r2"], "har_resid_sd": har["resid_sd"],
-                                 "rv_noise_sd": har["rv_noise_sd"], "ou": ou, **{k: vs[k] for k in
-                                 ("vol_persistence", "phi_raw", "phi_se", "phi_weight_on_data", "volvol", "volvol_se",
-                                  "vol_uncertainty", "vol_uncertainty_se")}}
+    report: Dict[str, object] = {
+        "n_days": data.n_days,
+        "har_r2": har["r2"],
+        "har_resid_sd": har["resid_sd"],
+        "rv_noise_sd": har["rv_noise_sd"],
+        "vol_state_estimator": vs.get("estimator", "log_abs"),
+        "spot_vol_rho": lev["spot_vol_rho"],
+        "spot_vol_rho_se": lev["se"],
+        "ou": ou,
+        **{k: vs[k] for k in ("vol_persistence", "phi_raw", "phi_se", "phi_weight_on_data",
+                               "volvol", "volvol_se", "vol_uncertainty", "vol_uncertainty_se")},
+    }
     if smm:
         tl = fit_tails_smm(R, w, har["f_med"], cfg, max_iter=smm_iter, device=device, verbose=verbose)
         cfg = tl["config"]
@@ -674,6 +778,13 @@ def selftest(device: str = "cpu") -> None:
     _ok(vs_s["phi_se"] > vs["phi_se"] and abs(vs_s["vol_persistence"] - 0.92) <= abs(vs_s["phi_raw"] - 0.92) + 0.02,
         f"short history (500 d): phi se {vs_s['phi_se']:.3f} > {vs['phi_se']:.3f}; shrunk {vs_s['vol_persistence']:.3f} "
         f"(raw {vs_s['phi_raw']:.3f}, {vs_s['phi_weight_on_data']:.0%} weight on data)")
+    vs_gk = fit_vol_state_gk(data, w, har["f_med"])
+    _ok(abs(vs_gk["phi_raw"] - 0.92) < 0.04 and abs(vs_gk["volvol"] - 0.20) < 0.05 and vs_gk["phi_se"] < vs["phi_se"],
+        f"GK range vol state (2500 d): phi {vs_gk['phi_raw']:.3f} +/- {vs_gk['phi_se']:.3f} (< {vs['phi_se']:.3f}), "
+        f"nu {vs_gk['volvol']:.3f} +/- {vs_gk['volvol_se']:.3f}")
+    lev = fit_spot_vol_rho(R, data, w, har["f_med"], phi=vs_gk["vol_persistence"])
+    _ok(abs(lev["spot_vol_rho"]) < 0.05 and lev["n_pairs"] > 100_000,
+        f"Wang-Mykland leverage on zero-rho synthetic OHLC: rho={lev['spot_vol_rho']:+.4f} +/- {lev['se']:.4f}")
 
     ou = fit_ou_vwap(data)
     _ok(ou["t_stat"] > -2.5, f"VWAP reversion absent in OU-off data: kappa {ou['kappa_per_bar']:+.4f}, t={ou['t_stat']:+.1f}")

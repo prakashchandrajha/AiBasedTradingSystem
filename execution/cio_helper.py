@@ -33,8 +33,8 @@ from broker_execution import parse_option_strike, round_nse_tick  # noqa: E402
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 import screener_bridge  # noqa: E402
-from position_math import one_sigma_option_move_pts  # noqa: E402
-from trader_cockpit import TraderCockpit, check_alerts, get_cockpit  # noqa: E402
+from position_math import estimate_spread_margin_inr, one_sigma_option_move_pts  # noqa: E402
+from trader_cockpit import INDEX_UNDERLYINGS, TraderCockpit, check_alerts, get_cockpit  # noqa: E402
 
 
 def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
@@ -437,6 +437,7 @@ def _calibrate_vertical_spread(
     lots: int,
     lot_size: int,
     policy: Any,
+    is_expiry_day: bool = False,
 ) -> Dict[str, Any]:
     long_sym = str(spread_hint["long_contract"])
     short_sym = str(spread_hint["short_contract"])
@@ -492,6 +493,13 @@ def _calibrate_vertical_spread(
     )
     fps = round(fric_4leg / max(1, qty), 3)
     fric_debit_pct = round((fric_4leg / max(1.0, m["ticket_inr"])) * 100.0, 2)
+    margin_est = estimate_spread_margin_inr(
+        spot=spot,
+        quantity=qty,
+        net_debit=net_debit,
+        is_expiry_day=bool(is_expiry_day),
+        is_index=(str(symbol).upper() in INDEX_UNDERLYINGS),
+    )
 
     return {
         "underlying": symbol,
@@ -505,9 +513,12 @@ def _calibrate_vertical_spread(
         "recommended_net_sl": m["recommended_sl"],
         "sl_viable": m["sl_viable"],
         "net_ticket_inr": m["ticket_inr"],
+        "estimated_margin_inr": margin_est["total_required_inr"],
+        "expiry_elm_surcharge_inr": margin_est["expiry_elm_surcharge_inr"],
         "max_risk_inr": m["max_risk_inr"],
         "within_risk_cap": m["max_risk_inr"] <= policy.max_single_trade_risk_inr,
         "within_spread_debit_cap": m["ticket_inr"] <= policy.max_spread_net_debit_inr,
+        "within_demat_budget": margin_est["total_required_inr"] <= policy.demat_budget_inr,
         "friction_4leg_inr": fric_4leg,
         "friction_to_debit_pct": fric_debit_pct,
         "hurdle_3x_pts_4leg": round(fps * 3.0, 2),
@@ -544,7 +555,10 @@ def run_sl_audit(
     if raw_dte is None:
         raw_dte = meta.get("dte_days")
     now_ist = cp._current_ist() if hasattr(cp, "_current_ist") else None
-    dte_days = effective_dte_days(raw_dte, now_ist=now_ist)
+    ref_dt = now_ist or datetime.now(IST)
+    sess_minutes = cp.policy.get_session_minutes(ref_dt.date())
+    is_exp = cp.policy.is_expiry_day(ref_dt.date())
+    dte_days = effective_dte_days(raw_dte, now_ist=now_ist, session_minutes=sess_minutes)
 
     if spot_sl is not None:
         eff_spot_sl = round(float(spot_sl), 2)
@@ -590,6 +604,7 @@ def run_sl_audit(
             lots=lots,
             lot_size=lot_size,
             policy=cp.policy,
+            is_expiry_day=is_exp,
         )
 
     rep = {
@@ -633,12 +648,20 @@ def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
             sp_tag = "INVALID_SPOT_SL_SIDE"
         elif not vs["sl_viable"]:
             sp_tag = "SL_TOO_DEEP_FOR_SPREAD"
+        elif not vs.get("within_demat_budget", True):
+            sp_tag = "EXCEEDS_DEMAT_ELM" if vs.get("expiry_elm_surcharge_inr") else "EXCEEDS_DEMAT_BUDGET"
         elif not (vs["within_risk_cap"] and vs["within_spread_debit_cap"]):
             sp_tag = "EXCEEDS_CAP"
         else:
             sp_tag = "OK"
+        elm_note = (
+            f" EstMargin=₹{vs['estimated_margin_inr']:.0f}"
+            + (f"(+0DTE_ELM₹{vs['expiry_elm_surcharge_inr']:.0f})" if vs.get("expiry_elm_surcharge_inr") else "")
+            if vs.get("estimated_margin_inr") is not None
+            else ""
+        )
         lines.append(
-            f"  Spread {vs['long_contract']} / -{vs['short_contract']}: netDebit=₹{vs['net_debit']} netΔ={vs['net_delta_abs']} Cushion=₹{vs['atr_cushion']} | RecNetSL=₹{vs['recommended_net_sl']} | NetTicket=₹{vs['net_ticket_inr']:.0f} Risk=₹{vs['max_risk_inr']:.0f} [{sp_tag}] 4LegFric=₹{vs['friction_4leg_inr']} ({vs['friction_to_debit_pct']}% debit) 3xHurdle={vs['hurdle_3x_pts_4leg']}pts"
+            f"  Spread {vs['long_contract']} / -{vs['short_contract']}: netDebit=₹{vs['net_debit']} netΔ={vs['net_delta_abs']} Cushion=₹{vs['atr_cushion']} | RecNetSL=₹{vs['recommended_net_sl']} | NetTicket=₹{vs['net_ticket_inr']:.0f}{elm_note} Risk=₹{vs['max_risk_inr']:.0f} [{sp_tag}] 4LegFric=₹{vs['friction_4leg_inr']} ({vs['friction_to_debit_pct']}% debit) 3xHurdle={vs['hurdle_3x_pts_4leg']}pts"
         )
     return "\n".join(lines)
 

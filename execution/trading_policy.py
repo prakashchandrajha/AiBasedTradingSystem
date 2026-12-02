@@ -115,6 +115,19 @@ class TradingPolicy:
             return min(self.eod_square_off, cas_time) if self.eod_square_off < (15, 15) else cas_time
         return self.eod_square_off
 
+    def get_session_bars(self, on_date: Any = None, is_expiry: Any = None) -> int:
+        """Regular 5-min bars per session: 75 pre-CAS or on expiry day (15:30), 78 post-CAS non-expiry (15:45)."""
+        close_hh, close_mm = self.get_market_close(on_date)
+        exp = self.is_expiry_day(on_date) if is_expiry is None else bool(is_expiry)
+        if exp or (close_hh, close_mm) <= (15, 30):
+            return 75
+        total_min = (close_hh * 60 + close_mm) - (9 * 60 + 15)
+        return max(75, total_min // 5)
+
+    def get_session_minutes(self, on_date: Any = None, is_expiry: Any = None) -> float:
+        """Regular session duration in minutes (375.0 pre-CAS / expiry, 390.0 post-CAS non-expiry)."""
+        return float(self.get_session_bars(on_date=on_date, is_expiry=is_expiry) * 5)
+
 
 def get_trading_policy() -> TradingPolicy:
     """Load the repository policy and reject any autonomous-execution configuration."""

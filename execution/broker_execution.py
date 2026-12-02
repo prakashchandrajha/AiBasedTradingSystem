@@ -8,9 +8,11 @@ Toggled seamlessly via strategy.yaml: external_cio_authority.target_venue = "PAP
 from __future__ import annotations
 
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days
 from live_kite_feed import LiveKiteFeed
@@ -738,13 +740,88 @@ class PaperExecutionBroker(BaseExecutionBroker):
         }
 
 
+_LPP_ERR_PAT = re.compile(r"(17070|2231|\bLPP\b|LIMIT PRICE PROTECTION|PRICE\s+BAND|OUTSIDE\s+.*RANGE)", re.I)
+
+
+class ComplianceGuard:
+    """
+    NSE / SEBI retail execution guardrails:
+      1. Rate limiter capped safely below 10 orders/sec (default 8.0 OPS sliding 1s window).
+      2. Dynamic Limit Price Protection (LPP) band clamping around reference price.
+      3. Error 17070 / LPP rejection detection for one-shot emergency exit recovery.
+    """
+
+    def __init__(
+        self,
+        max_ops_per_sec: float = 8.0,
+        lpp_pct: float = 0.20,
+        lpp_min_pts: float = 20.0,
+        clock_fn: Optional[Callable[[], float]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        self.max_ops_per_sec = max(1, int(max_ops_per_sec))
+        self.lpp_pct = max(0.01, float(lpp_pct))
+        self.lpp_min_pts = max(1.0, float(lpp_min_pts))
+        self._clock = clock_fn or time.monotonic
+        self._sleep = sleep_fn or time.sleep
+        self._lock = threading.Lock()
+        self._timestamps: deque = deque()
+        self.total_orders: int = 0
+        self.throttled_count: int = 0
+        self.lpp_clamps: int = 0
+        self.lpp_recoveries: int = 0
+
+    def acquire(self) -> float:
+        """Reserve one order slot in the 1s sliding window; returns seconds waited."""
+        waited = 0.0
+        with self._lock:
+            while True:
+                now = float(self._clock())
+                cutoff = now - 1.0
+                while self._timestamps and self._timestamps[0] <= cutoff:
+                    self._timestamps.popleft()
+                if len(self._timestamps) < self.max_ops_per_sec:
+                    self._timestamps.append(now)
+                    self.total_orders += 1
+                    return waited
+                wait_s = max(0.005, (self._timestamps[0] + 1.001) - now)
+                self.throttled_count += 1
+                self._sleep(wait_s)
+                waited += wait_s
+
+    def nse_lpp_band(self, ref_price: float) -> Tuple[float, float]:
+        """Conservative NSE option LPP protection band around `ref_price`."""
+        ref = float(ref_price or 0.0)
+        if ref <= 0.0:
+            return (0.05, 0.05)
+        width = max(ref * self.lpp_pct, self.lpp_min_pts)
+        low = round_nse_tick(max(0.05, ref - width))
+        high = round_nse_tick(ref + width)
+        return (low, high)
+
+    def clamp_limit_price(self, limit_px: float, ref_price: float, trans_type: str) -> float:
+        """Clamp limit order price inside the NSE LPP band."""
+        px = round_nse_tick(limit_px)
+        if float(ref_price or 0.0) <= 0.0:
+            return px
+        low, high = self.nse_lpp_band(ref_price)
+        clamped = min(high, max(low, px))
+        if abs(clamped - px) > 1e-6:
+            self.lpp_clamps += 1
+        return clamped
+
+    @staticmethod
+    def is_lpp_rejection(message: Any) -> bool:
+        return bool(_LPP_ERR_PAT.search(str(message or "")))
+
+
 class LiveKiteExecutionBroker(BaseExecutionBroker):
     """
     Live Real-Money Execution Broker via Zerodha KiteConnect NFO API.
     - Uses SEBI hedge-first sequencing on 2-leg vertical spreads (BUY long -> SELL short on entry;
       BUY short -> SELL long on exit) so ₹50k capital receives full hedge margin benefit.
     - Places Marketable Limit orders with 2% protection rounded to ₹0.05 tick instead of raw MARKET orders.
-    - Enforces anti-short safety lock and never marks SQLite CLOSED if exchange order submission fails.
+    - Enforces <10 OPS throttling, LPP band clamping, Error 17070 exit recovery, and anti-short safety lock.
     """
 
     def __init__(
@@ -752,10 +829,14 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         ledger: Optional[AIPaperLedger] = None,
         feed: Optional[LiveKiteFeed] = None,
         policy: Optional[TradingPolicy] = None,
+        compliance: Optional[ComplianceGuard] = None,
     ) -> None:
         self.ledger = ledger or AIPaperLedger()
         self.feed = feed or LiveKiteFeed()
         self.policy = policy or get_trading_policy()
+        self.compliance = compliance or ComplianceGuard(
+            max_ops_per_sec=float(getattr(self.policy, "max_ops_per_sec", 8.0))
+        )
 
     def get_mode(self) -> str:
         return "LIVE"
@@ -772,40 +853,12 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
             return getattr(kite, "PRODUCT_NRML", getattr(kite, "PRODUCT_MIS", "NRML"))
         return getattr(kite, "PRODUCT_MIS", "MIS")
 
-    def _place_protected_order(
-        self,
-        kite: Any,
-        tradingsymbol: str,
-        trans_type: str,
-        quantity: int,
-        ref_price: float = 0.0,
-        slippage_pct: float = 0.02,
+    def _submit_and_confirm(
+        self, kite: Any, kwargs: Dict[str, Any], ref_price: float
     ) -> Tuple[str, Optional[float]]:
-        """
-        Places a Marketable Limit order (rounded to ₹0.05 NSE tick) when ref_price is known,
-        falling back to MARKET only when ref_price <= 0. Confirms fill price if order_history is available.
-        """
-        product = self._resolve_product(kite)
-        kwargs: Dict[str, Any] = {
-            "variety": kite.VARIETY_REGULAR,
-            "exchange": kite.EXCHANGE_NFO,
-            "tradingsymbol": tradingsymbol,
-            "transaction_type": trans_type,
-            "quantity": int(quantity),
-            "product": product,
-        }
-        if ref_price > 0 and hasattr(kite, "ORDER_TYPE_LIMIT"):
-            if trans_type == "BUY":
-                limit_px = round_nse_tick(ref_price * (1.0 + slippage_pct))
-            else:
-                limit_px = round_nse_tick(max(0.05, ref_price * (1.0 - slippage_pct)))
-            kwargs["order_type"] = kite.ORDER_TYPE_LIMIT
-            kwargs["price"] = limit_px
-        else:
-            kwargs["order_type"] = kite.ORDER_TYPE_MARKET
-
+        """Rate-limit, submit one exchange order, and poll order_history for confirmation."""
+        self.compliance.acquire()
         order_id = str(kite.place_order(**kwargs))
-
         fill_px: Optional[float] = round(ref_price, 2) if ref_price > 0 else None
         if hasattr(kite, "order_history"):
             for _ in range(3):
@@ -826,6 +879,58 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                     pass
                 time.sleep(0.15)
         return order_id, fill_px
+
+    def _place_protected_order(
+        self,
+        kite: Any,
+        tradingsymbol: str,
+        trans_type: str,
+        quantity: int,
+        ref_price: float = 0.0,
+        slippage_pct: float = 0.02,
+        allow_market_exit_recovery: bool = True,
+    ) -> Tuple[str, Optional[float]]:
+        """
+        Places an LPP-clamped Marketable Limit order (rounded to ₹0.05 NSE tick) when
+        ref_price is known, falling back to MARKET when ref_price <= 0 or when a SELL exit
+        encounters an NSE Error 17070 / LPP band rejection.
+        """
+        product = self._resolve_product(kite)
+        kwargs: Dict[str, Any] = {
+            "variety": kite.VARIETY_REGULAR,
+            "exchange": kite.EXCHANGE_NFO,
+            "tradingsymbol": tradingsymbol,
+            "transaction_type": trans_type,
+            "quantity": int(quantity),
+            "product": product,
+        }
+        has_limit = ref_price > 0 and hasattr(kite, "ORDER_TYPE_LIMIT")
+        if has_limit:
+            if trans_type == "BUY":
+                raw_limit = round_nse_tick(ref_price * (1.0 + slippage_pct))
+            else:
+                raw_limit = round_nse_tick(max(0.05, ref_price * (1.0 - slippage_pct)))
+            kwargs["order_type"] = kite.ORDER_TYPE_LIMIT
+            kwargs["price"] = self.compliance.clamp_limit_price(raw_limit, ref_price, trans_type)
+        else:
+            kwargs["order_type"] = kite.ORDER_TYPE_MARKET
+
+        try:
+            return self._submit_and_confirm(kite, kwargs, ref_price)
+        except Exception as exc:
+            can_recover = (
+                has_limit
+                and str(trans_type).upper() == "SELL"
+                and allow_market_exit_recovery
+                and hasattr(kite, "ORDER_TYPE_MARKET")
+                and self.compliance.is_lpp_rejection(exc)
+            )
+            if not can_recover:
+                raise
+            self.compliance.lpp_recoveries += 1
+            mkt_kwargs = {k: v for k, v in kwargs.items() if k != "price"}
+            mkt_kwargs["order_type"] = kite.ORDER_TYPE_MARKET
+            return self._submit_and_confirm(kite, mkt_kwargs, ref_price)
 
     @staticmethod
     def _clamp_live_exit_qty(kite: Any, contract: str, desired_qty: int, expected_side: str = "LONG") -> int:

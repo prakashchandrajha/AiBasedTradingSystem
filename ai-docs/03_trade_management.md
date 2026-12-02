@@ -23,7 +23,7 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 | **1. Early Risk Cut** | Clean trend (`z_vwap` expanding, aligned flow) below `atr_cushion`, new swing formed. | Trail Option SL up to `trailing_guidance.safe_max_trail_sl` (**below** `entry_avoid_band[0]`); tighten `new_spot_sl` under VWAP / 20-EMA. |
 | **2. Breakeven Unlocked** | `breakeven_unlocked == true` (`mark >= entry + atr_cushion`). | Step up in 1–2 graduated calls (`<= 50%` of `mark - current_SL` per call). Once `max_trail_step` clears `entry_avoid_band[1]`, park `new_sl >= entry_avoid_band[1]` (net-green above spread bounce; **never** inside `[entry - buf, entry + buf)`). |
 | **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl`. *(Note: `exit_lots >= open_lots` auto-exits 100%.)*<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
-| **4. Climax / Exhaustion** | `|z_vwap| > 2.2`, `< 0.4 atr_5m` to wall, opposing orderflow spike. | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
+| **4. Climax / Exhaustion** | Lens overextended (`|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2`), `< 0.4 atr_5m` to wall, opposing orderflow spike. (`2.2` is **not** an exhaustion level — it is `authorize_entry`'s default target fallback: `entry + 2.2 × risk_per_share` when no `target_option` is passed.) | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
 
 - **4 Broker Guards on `TRAIL_SL`:** `ATR_BREAKEVEN_VETO`, `ATR_CHANDELIER_VETO`, `GRADUATED_TRAIL_VETO`, `MICROSTRUCTURE_ENTRY_VETO`.
 - **Overrides:** `new_sl <= current_sl` is **always** rejected (even with `FORCE`). `"FORCE"` in `reason` overrides the 4 trailing guards and spot-widening checks only; `EXIT` / `BOOK_PROFIT` / `PARTIAL_BOOK` have zero trail vetoes.
@@ -37,10 +37,10 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 | Signal | HOLD PATIENCE (Normal Noise) | CUT EARLY (`EXIT` / `PARTIAL_BOOK`) |
 | :--- | :--- | :--- |
 | **Spot vs Structure** | Spot holds above `spot_stop_loss` & VWAP/20-EMA on shrinking pullback volume. | Decisive 5m close across VWAP/20-EMA on expanding volume toward `spot_stop_loss`. |
-| **6 Generals & Breadth** | Aligned (`>= 5/8` CE / `<= 3/8` PE); `ad_ratio` supportive. | Heavyweights break VWAP against you; `ad_ratio` flips neutral/opposing. |
+| **Generals (8) & Breadth** | Aligned (`>= 5/8` above VWAP on CE / `<= 3/8` on PE); `ad_ratio` supportive. | Heavyweights break VWAP against you; `ad_ratio` flips neutral/opposing. |
 | **Orderflow** | Light passive pullback (`|nifty_fut_ofi_z| < 2.0`, or calm `spot_l1_imb` if Desk offline). | Sustained aggressive sweep against trade (`|ofi_z| >= 2.0` or sharp `spot_l1_imb` reversal). |
 | **OI Walls / GEX** | Target wall still `>= 0.8 atr_5m` away; writers supportive. | Heavy opposing `SHORT_BUILDUP` wall forms `< 0.8 atr_5m` away or GEX flips `LONG_GAMMA_PINNING`. |
-| **Stagnation Clock** | `< 30–45 min` in active window. | `>= 45 min` elapsed (`25–30 min` on 0-DTE) without reaching `+atr_cushion` -> theta bleed. |
+| **Stagnation Clock** | `< 45 min` in active window (`< 25 min` on expiry). | `>= 45 min` elapsed (**`>= 25 min`** on `EXPIRY_DAY` — `cio_helper: stag_limit = 25 if is_expiry_day else 45`) without reaching `+atr_cushion` -> theta bleed. |
 
 - **Verdict Rules:**
   - **All/4+ Green:** **HOLD PATIENCE** — let Guardian's initial `stop_loss_option` & `spot_stop_loss` guard silently.
@@ -64,8 +64,16 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 
 ---
 
+## 4A. STOP FILLS ARE AN EXECUTOR PROPERTY, NOT A MARKET PROPERTY
+
+- `guardian.py` polls every `--poll` seconds (**default 4 s**) and sends a **market** order. It does **not** rest an SL-L at the broker. A 5-minute candle therefore contains ~75 decision points, not one.
+- The MC prices the stop fill for that executor: overshoot past the trigger scales with `sqrt(poll/bar)` (`executor_poll_seconds` in `strategy.yaml`), not with the whole bar's range. Setting it to `300` reproduces the old adversarial fill (stop priced halfway to the bar low) and overstates the loss.
+- **Consequence:** `P(stop)` is nearly identical under both conventions (≈38.9% vs 38.7% on 0-DTE) but EV differs by ~₹240 per 2-lot trade. Detection was always right; only the **fill price** was wrong. Never diagnose an EV problem from probability shifts alone — check the exit price.
+- Run `python execution/ev_parity.py --poll 4` after changing anything in the lifecycle. It reconciles the production engine against a fine-grid reference on the same trade: `AGREE` = gap inside one round-trip friction, `DIVERGENT` = the EV is a modelling artefact and must not be sized. `--poll` must equal the guardian `--poll` actually in service (and `strategy.yaml: executor_poll_seconds`); parity proves the *model*, not that the running daemon uses it.
+- **Tape — the part parity cannot prove:** guardian appends every poll to `execution/runtime/tape/tape_<date>.db`. `./run_trader.sh tape-report` scores the setup detector and the lifecycle outcome per session (mean AUC ± spread; under 20 sessions it is advisory only). AUC ≈ 0.5 means the whole pipeline has no *measured* edge yet — every rupee of EV you size in that state is a ranking heuristic, not a validated edge. `./run_trader.sh selftest` is the fast gate (tape harness + EV parity + suite).
+
 ## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
 
-- **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**.
-- **2 consecutive losses OR combined loss >= 50% of daily limit:** `cooldown_active` / `[COOLDOWN_30M_ACTIVE]` surfaces automatically in authority/pulse — honor a **30-min cooldown** before any new entry/trigger.
+- **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**. Guardian continuously records `mfe_pct` / `mae_pct` excursions on open trades.
+- **2 consecutive losses within 30m:** `[COOLDOWN_30M_ACTIVE]` triggers and **`authorize_entry()` hard-rejects (`COOLDOWN_30M_ACTIVE`)** new entries/triggers for 30 minutes (`cooldown_50pct_breached` also warns whenever combined loss reaches `>= 50%` of the daily limit).
 - **Combined loss <= daily loss limit (`-10%` of demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).

@@ -8,12 +8,12 @@ system:
   version: "V3.0-APEX"
   regime_governance: "EXTERNAL_CIO_DISCRETION_WITH_MECHANICAL_SAFETY"
   market: "NSE_FNO_DERIVATIVES"
-  next_live_session: "2026-11-25" # Wednesday (Day 1 of Dec 2026 Series)
+  next_live_session: "2026-12-02" # Wednesday — current live session (next NSE weekly expiry 2026-12-08 Tue)
   market_calendar:
     recent_holiday: "2026-11-24" # Guru Nanak Jayanti (Market Closed)
     expiry_weekly_nifty: "Tuesday"
     expiry_weekly_sensex_bse: "Thursday"
-    expiry_monthly_fno: "Last Thursday of Month (or preceding trading day if holiday)"
+    expiry_monthly_fno: "Last Tuesday of Month (NSE cash-settled F&O; preceding trading day if holiday). BSE Sensex monthly stays last Thursday."
 
 external_cio_authority:
   execution_mode: "EXTERNAL_CIO_ONLY"
@@ -27,19 +27,21 @@ external_cio_authority:
   exchange_product: "NRML" # "NRML" (identical SEBI peak margin for buyers + full hedge margin + avoids 15:20 MIS auto-square-off fee) | "MIS"
   operating_principle: "The system supplies evidence and rejects unsafe requests; the external CIO decides entry, hold, trail, partial book, and exit."
 
-macro_the_6_generals:
-  description: "Composite weighting covering 40.44% of NIFTY 50 index"
-  constituents:
-    HDFCBANK: 0.0995
-    ICICIBANK: 0.0939
-    RELIANCE: 0.0730
-    BHARTIARTL: 0.0563
-    LT: 0.0425
-    INFY: 0.0392
+macro_the_6_generals: # legacy name: the executed set is 8 names == 49.65% of NIFTY 50 weight
+  description: "Mirror of trader_cockpit.generals_weights (the executed source). 8 constituents = 49.65% of NIFTY 50 index."
+  constituents: # percent of NIFTY 50 weight, identical to trader_cockpit.generals_weights
+    HDFCBANK: 11.54
+    RELIANCE: 9.12
+    ICICIBANK: 7.91
+    INFY: 5.82
+    TCS: 3.98
+    BHARTIARTL: 3.85
+    ITC: 3.78
+    LT: 3.65
   thresholds:
-    green_light_score: 0.25 # Confluent bullish accumulation (+25% weighted)
-    red_light_score: -0.25  # Confluent bearish liquidation (-25% weighted)
-    caution_band: [-0.25, 0.25]
+    green_light_score: 0.35 # weighted_avg_chg_pct >= +0.35 AND >= 5 of 8 above VWAP -> STRONG_INSTITUTIONAL_BULLISH
+    red_light_score: -0.35  # weighted_avg_chg_pct <= -0.35 AND <= 3 of 8 above VWAP -> STRONG_INSTITUTIONAL_BEARISH
+    caution_band: [-0.35, 0.35] # in between -> MILD_BULLISH_BIAS / MILD_BEARISH_BIAS / NEUTRAL_CHOP (exactly 0.00)
 
 microstructure_physics:
   z_ofi_lookback_seconds: 300
@@ -64,17 +66,17 @@ regime_and_payoff_router:
     structure: "STAND_ASIDE_100_CASH"
 
 position_sizing_and_risk:
-  demat_budget_inr: 60000.0 # Refilled to ₹100k Paper Demat Budget
+  demat_budget_inr: 60000.0 # Active Paper Demat Budget (₹60,000)
   dynamic_lot_mode: "CONVICTION_BUDGETED_INTEGER_LOTS" # 1, 2, 3, 4 ... N lots strictly within budget
   tier_1_super_setup_budget_inr: 18000.0 # Unlocks tier-1 setups and spreads
   tier_2_high_conviction_budget_inr: 12000.0
   tier_3_standard_budget_inr: 7200.0
-  vertical_spreads_enabled: true # Routes >₹20k stock candidates into ATM/OTM Debit Spreads
+  vertical_spreads_enabled: true # Routes >₹18k stock candidates into ATM/OTM Debit Spreads
   max_spread_net_debit_inr: 12000.0 # Capped debit for spreads
   reserve_dry_powder_inr: 18000.0 # Retain 30% minimum cash buffer
   max_concurrent_positions: 3 # Max 3 concurrent positions
   max_single_trade_risk_inr: 3000.0 # CIO entry request is rejected above this amount
-  daily_drawdown_hard_halt_pct: 0.100 # -10% daily halt (-₹10,000 circuit breaker)
+  daily_drawdown_hard_halt_pct: 0.100 # -10% daily halt (-₹6,000 on ₹60,000 budget)
   weekly_drawdown_throttle_pct: 0.150
   monthly_drawdown_freeze_pct: 0.250
 
@@ -92,6 +94,9 @@ active_trade_management:
     graduated_trail_max_step_pct: 0.50 # Max gap closure per single TRAIL_SL step: current_SL + (mark - current_SL) * 0.50
     microstructure_spread_multiple: 2.0 # Exact-entry dead-zone buffer multiplier of live bid-ask spread
     microstructure_entry_floor_pct: 0.005 # Minimum 0.5% entry-price buffer around breakeven
+    executor_poll_seconds: 4.0         # guardian.py --poll. The MC prices the stop fill a POLLED executor
+                                       # actually gets; at 300 (=bar) it assumes a fill at the 5m low, which
+                                       # overstates stop losses ~2x on 0-DTE (see execution/ev_parity.py)
     trail_to_minus_5_pct_trigger: 0.25 # At +25% gain, trail stop to -5%
     scale_out_40_pct_trigger: 0.35     # At +35% gain, sell 40% lots into cash
     breakeven_lock_trigger: 0.35       # Lock +2% breakeven on remaining 60%

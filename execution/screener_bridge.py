@@ -338,6 +338,20 @@ def _latest_date_screener_file() -> Optional[Path]:
     return best_path
 
 
+def screener_intel_age_hours(intel: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Age of the Screener intel file in hours (from source file mtime); None if unknown."""
+    try:
+        src = (intel or {}).get("source_path")
+        if not src:
+            return None
+        p = Path(src)
+        if not p.exists():
+            return None
+        return round(max(0.0, (time.time() - p.stat().st_mtime) / 3600.0), 2)
+    except Exception:
+        return None
+
+
 def load_latest_screener_intel(
     symbol: Optional[str] = None,
     intel_path: Optional[Path] = None,
@@ -350,6 +364,7 @@ def load_latest_screener_intel(
     payload: Optional[Dict[str, Any]] = _read_json_safe(target_path) if target_path.exists() else None
     source = str(target_path)
 
+    used_legacy = False
     if not payload:
         fallback = _latest_date_screener_file()
         if fallback and fallback.exists():
@@ -358,6 +373,7 @@ def load_latest_screener_intel(
         elif LEGACY_RUNTIME_INTEL.exists():
             payload = _read_json_safe(LEGACY_RUNTIME_INTEL)
             source = str(LEGACY_RUNTIME_INTEL)
+            used_legacy = True
 
     if not payload:
         payload = {
@@ -370,6 +386,10 @@ def load_latest_screener_intel(
 
     result = dict(payload)
     result.setdefault("source_path", source)
+    age_h = screener_intel_age_hours(result)
+    result["age_hours"] = age_h
+    result["is_legacy_fallback"] = used_legacy
+    result["is_stale"] = bool(used_legacy or age_h is None or age_h > 24.0)
 
     if symbol:
         sym = _normalize_symbol(symbol)

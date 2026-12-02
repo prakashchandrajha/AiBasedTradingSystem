@@ -11,9 +11,35 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from datetime import datetime, time as dtime, timezone
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from options_analytics import NuvamaAnalyticsResult, NuvamaOptionsEngine, OptionStrikeData
+
+IST = ZoneInfo("Asia/Kolkata")
+SESSION_OPEN_IST = dtime(9, 15)
+SESSION_CLOSE_IST = dtime(15, 30)
+
+
+def effective_dte_days(
+    t_days: Optional[float],
+    now_ist: Optional[datetime] = None,
+) -> float:
+    """Converts integer trading-days-to-expiry (`0` on 0-DTE!) into remaining-life DTE in day units."""
+    if t_days is None:
+        t_days = 1.0
+    t_days_f = max(0.0, float(t_days))
+    now = now_ist or datetime.now(IST)
+    t = now.time()
+    if t < SESSION_OPEN_IST:
+        frac_today = 1.0
+    elif t >= SESSION_CLOSE_IST:
+        frac_today = 0.0
+    else:
+        mins_open = (t.hour - 9) * 60 + (t.minute - 15)
+        frac_today = max(0.0, 1.0 - (mins_open / 375.0))
+    return round(max(0.02, frac_today + t_days_f), 4)
 
 
 def norm_cdf(x: float) -> float:
@@ -78,7 +104,7 @@ class FrontierAnalyticsEngine:
         if spot <= 0 or strike <= 0 or iv <= 0:
             return OptionGreeks(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-        t = max(0.15 / 365.0, dte / 365.0)
+        t = max(0.02 / 365.0, float(dte) / 365.0)
         sqrt_t = math.sqrt(t)
 
         drift = (0.5 * iv * iv) * t if is_forward else (r + 0.5 * iv * iv) * t
@@ -114,6 +140,60 @@ class FrontierAnalyticsEngine:
             net_gex=round(net_gex, 2),
         )
 
+    @staticmethod
+    def solve_effective_iv(
+        market_price: float,
+        spot: float,
+        strike: float,
+        dte: float,
+        option_type: str = "CE",
+        r: float = 0.053,
+        default_iv: float = 0.14,
+        solver: Optional[object] = None,
+    ) -> float:
+        """Solves implied volatility from option mid/ltp via DeskEngine or pure-Python BSM bisection."""
+        px = float(market_price or 0.0)
+        if px <= 0.0 or spot <= 0.0 or strike <= 0.0:
+            return default_iv
+        t = max(0.02 / 365.0, float(dte) / 365.0)
+        opt = "CE" if "PE" not in str(option_type or "CE").upper() else "PE"
+
+        if solver is not None and hasattr(solver, "solve_iv"):
+            try:
+                v = solver.solve_iv(px, spot, strike, t, option_type=opt)
+                if v and 0.06 <= float(v) <= 2.50:
+                    return round(float(v), 4)
+            except Exception:
+                pass
+
+        disc = math.exp(-r * t)
+        intrinsic = max(0.0, (spot - strike * disc) if opt == "CE" else (strike * disc - spot))
+        if px <= intrinsic + 0.05:
+            return default_iv
+
+        lo, hi = 0.05, 2.50
+        sqrt_t = math.sqrt(t)
+        for _ in range(36):
+            mid = 0.5 * (lo + hi)
+            d1 = (math.log(spot / strike) + (r + 0.5 * mid * mid) * t) / (mid * sqrt_t)
+            d2 = d1 - mid * sqrt_t
+            theo = (
+                spot * norm_cdf(d1) - strike * disc * norm_cdf(d2)
+                if opt == "CE"
+                else strike * disc * norm_cdf(-d2) - spot * norm_cdf(-d1)
+            )
+            if abs(theo - px) < 1e-4:
+                lo = hi = mid
+                break
+            if theo < px:
+                lo = mid
+            else:
+                hi = mid
+        solved = 0.5 * (lo + hi)
+        if not math.isfinite(solved) or solved < 0.06 or solved > 2.49:
+            return default_iv
+        return round(solved, 4)
+
     @classmethod
     def evaluate_frontier_landscape(
         cls,
@@ -134,7 +214,25 @@ class FrontierAnalyticsEngine:
         )
         eff_lot_size = int(lot_size or spec["lot_size"])
         eff_strike_step = float(strike_step or spec["strike_step"])
-        eff_iv = max(0.08, float(iv or 0.14))
+
+        # Resolve live median near-ATM implied volatility rather than always hardcoding 14%
+        eff_iv = float(iv) if (iv is not None and iv > 0) else 0.0
+        if eff_iv <= 0.0 and chain and underlying_price > 0:
+            atm_ivs: List[float] = []
+            for row in sorted(chain, key=lambda x: abs(x.strike - underlying_price))[:3]:
+                for opt_t, bid, ask, ltp in (
+                    ("CE", row.call_bid, row.call_ask, row.call_ltp),
+                    ("PE", row.put_bid, row.put_ask, row.put_ltp),
+                ):
+                    px = ((bid + ask) / 2.0) if (bid > 0 and ask >= bid) else ltp
+                    if px > 0:
+                        est = cls.solve_effective_iv(px, underlying_price, row.strike, dte, option_type=opt_t, default_iv=0.0)
+                        if est > 0:
+                            atm_ivs.append(est)
+            if atm_ivs:
+                atm_ivs.sort()
+                eff_iv = atm_ivs[len(atm_ivs) // 2]
+        eff_iv = max(0.08, eff_iv or 0.14)
 
         # 1. Base Nuvama Analytics (Max Pain, Walls, Velocity)
         nuvama_res = NuvamaOptionsEngine.analyze(
@@ -257,12 +355,11 @@ class FrontierAnalyticsEngine:
                 f"Dealers trapped in {gex_regime}. Short-covering forced futures buying underway."
             )
         elif gex_regime == "LONG_GAMMA_PINNING" and abs(underlying_price - nuvama_res.max_pain_strike) > eff_strike_step:
-            signal = "BUY_CE" if underlying_price < nuvama_res.max_pain_strike else "BUY_PE"
+            signal = "STAND_ASIDE"
             strategy = "MEAN_REVERSION_PIN"
-            conviction = 82
+            conviction = 55
             thesis_parts.append(
-                f"🧲 MAX PAIN GRAVITY PIN: Market in Long Gamma ({total_net_gex:+.1f} Cr). "
-                f"Dealers hedging will pull Spot ({underlying_price:.1f}) toward Max Pain ({nuvama_res.max_pain_strike:.0f})."
+                f"🧲 MAX PAIN PIN RISK: Market in Long Gamma ({total_net_gex:+.1f} Cr) with spot ({underlying_price:.1f}) separated from Max Pain ({nuvama_res.max_pain_strike:.0f}) — pinning/fade risk hurts breakout long premium."
             )
         elif nuvama_res.trade_recommendation in ("BUY_CE", "BUY_PE") and sector_confluence_state == "CONFIRMED_LEADERSHIP":
             signal = nuvama_res.trade_recommendation

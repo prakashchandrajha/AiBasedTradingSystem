@@ -190,6 +190,10 @@ class APEXConfig:
     stagnation_hi: float = 0.10
     time_stop_rolling: bool = True           # check every bar >= stagnation_bars while mprev < +25%
     stop_gap_fill_weight: float = 0.50       # 0: fill at stop trigger, 1: fill at intrabar low
+    executor_poll_seconds: float = 300.0     # Real executor poll interval. 300 = bar length -> fill at the
+                                             # bar's intrabar extreme (adversarial, legacy). Set to
+                                             # guardian.py --poll (4.0) to price a polled executor:
+                                             # stop overshoot then scales with sqrt(poll/bar).
 
     # ---- statutory friction (NSE Options, Rates Effective 1-Apr-2026) -----
     stt_sell_pct: float = 0.0015             # 0.15% on sell-side premium turnover
@@ -220,6 +224,11 @@ class APEXConfig:
             raise ValueError("hmm_p_trend_stay + hmm_p_trend_flip must be < 1.0")
         if self.svi_width <= 0.0:
             raise ValueError("svi_width must be positive")
+        if not (0.5 <= self.executor_poll_seconds <= BAR_MINUTES * 60.0):
+            raise ValueError(
+                f"executor_poll_seconds must be within 0.5..{BAR_MINUTES * 60} (one bar); "
+                f"got {self.executor_poll_seconds}"
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -1031,9 +1040,17 @@ class EnhancedAPEXOptionMonteCarlo:
         is_wick_stop = (f_stop & (g_cl_x > sl_x)).to(f32)
         is_wick_hard_stop = (f_stop & (stage == 0) & (g_cl_x > sl_x)).to(f32)
 
-        # Exit prices with dynamic spread & NSE SL-L / LPP gap-chase drag
+        # Exit prices with dynamic spread & NSE SL-L / LPP gap-chase drag.
+        # A POLLED executor (guardian.py, default --poll 4.0) detects the trigger and sends a
+        # market order within one poll interval, so it cannot fill at the whole bar's low. A
+        # diffusive barrier excursion overshoots by ~sigma*sqrt(tau), while the distance from
+        # the trigger to the bar extreme is ~sigma*sqrt(T): the realised gap therefore scales
+        # with sqrt(poll/bar). Default poll = bar length reproduces the legacy bar-extreme fill
+        # exactly (exposure 1.0), so this is inert unless a real poll interval is configured.
         stop_px = e_fill * (1.0 + sl_x)
-        gap_below = (pm_lo_x - stop_px).clamp_max(0.0)
+        gap_below_bar = (pm_lo_x - stop_px).clamp_max(0.0)
+        poll_exposure = math.sqrt(min(1.0, max(0.0, float(c.executor_poll_seconds) / (BAR_MINUTES * 60.0))))
+        gap_below = gap_below_bar * poll_exposure
         gap_pct = (-gap_below) / stop_px.clamp_min(c.min_premium)
         is_lpp_chase = f_stop & (gap_pct > c.lpp_gap_threshold)
         chase_pen = torch.where(is_lpp_chase, c.lpp_chase_penalty_pct, 0.0)
@@ -1215,14 +1232,14 @@ class EnhancedAPEXOptionMonteCarlo:
             daily_vol = c.rv_iv_ratio * iv_used / math.sqrt(TRADING_DAYS)
         vwap = spot if vwap is None else vwap
 
-        cw = call_wall if call_wall is not None else spot
-        pw = put_wall if put_wall is not None else spot
-        coi = float(call_oi_density) if call_wall is not None else 0.0
-        poi = float(put_oi_density) if put_wall is not None else 0.0
+        cw = call_wall if (call_wall is not None and call_wall > spot) else spot
+        pw = put_wall if (put_wall is not None and put_wall < spot) else spot
+        coi = float(call_oi_density) if (call_wall is not None and call_wall > spot) else 0.0
+        poi = float(put_oi_density) if (put_wall is not None and put_wall < spot) else 0.0
         wexit = (
-            (call_wall if call_wall is not None else 1e12)
+            (call_wall if (call_wall is not None and call_wall > spot) else 1e12)
             if opt == "CE"
-            else (put_wall if put_wall is not None else -1e12)
+            else (put_wall if (put_wall is not None and put_wall < spot) else -1e12)
         )
 
         # Discrete integer-lot sizing: 1 lot -> skip partial (0); >=2 lots -> floor(N/2)

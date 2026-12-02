@@ -71,7 +71,7 @@ class NuvamaOptionsEngine:
             "near_range": 300.0,
             "stop_buffer": 25.0,
             "wall_proximity": 60.0,
-            "expiry_day": "Thursday / Monthly",
+            "expiry_day": "Weekly + Monthly: Tuesday (NSE)",
         },
         "BANKNIFTY": {
             "lot_size": 30,
@@ -79,7 +79,7 @@ class NuvamaOptionsEngine:
             "near_range": 600.0,
             "stop_buffer": 60.0,
             "wall_proximity": 120.0,
-            "expiry_day": "Wednesday/Monthly",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "MIDCPNIFTY": {
             "lot_size": 120,
@@ -87,7 +87,7 @@ class NuvamaOptionsEngine:
             "near_range": 150.0,
             "stop_buffer": 15.0,
             "wall_proximity": 30.0,
-            "expiry_day": "Monday",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "HDFCBANK": {
             "lot_size": 550,
@@ -95,7 +95,7 @@ class NuvamaOptionsEngine:
             "near_range": 50.0,
             "stop_buffer": 6.0,
             "wall_proximity": 10.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "RELIANCE": {
             "lot_size": 250,
@@ -103,7 +103,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 10.0,
             "wall_proximity": 15.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "ICICIBANK": {
             "lot_size": 700,
@@ -111,7 +111,7 @@ class NuvamaOptionsEngine:
             "near_range": 50.0,
             "stop_buffer": 5.0,
             "wall_proximity": 10.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "SBIN": {
             "lot_size": 750,
@@ -119,7 +119,7 @@ class NuvamaOptionsEngine:
             "near_range": 40.0,
             "stop_buffer": 5.0,
             "wall_proximity": 8.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "TATAMOTORS": {
             "lot_size": 700,
@@ -127,7 +127,7 @@ class NuvamaOptionsEngine:
             "near_range": 40.0,
             "stop_buffer": 6.0,
             "wall_proximity": 8.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "INFY": {
             "lot_size": 400,
@@ -135,7 +135,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 10.0,
             "wall_proximity": 15.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "TCS": {
             "lot_size": 175,
@@ -143,7 +143,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 15.0,
             "wall_proximity": 20.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "TATASTEEL": {
             "lot_size": 5500,
@@ -151,7 +151,7 @@ class NuvamaOptionsEngine:
             "near_range": 10.0,
             "stop_buffer": 1.5,
             "wall_proximity": 2.5,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "HINDALCO": {
             "lot_size": 1400,
@@ -159,7 +159,7 @@ class NuvamaOptionsEngine:
             "near_range": 30.0,
             "stop_buffer": 4.0,
             "wall_proximity": 8.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "M&M": {
             "lot_size": 350,
@@ -167,7 +167,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 15.0,
             "wall_proximity": 20.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "MARUTI": {
             "lot_size": 50,
@@ -175,7 +175,7 @@ class NuvamaOptionsEngine:
             "near_range": 400.0,
             "stop_buffer": 80.0,
             "wall_proximity": 100.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "HAL": {
             "lot_size": 150,
@@ -183,7 +183,7 @@ class NuvamaOptionsEngine:
             "near_range": 200.0,
             "stop_buffer": 35.0,
             "wall_proximity": 50.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "BEL": {
             "lot_size": 2850,
@@ -191,7 +191,7 @@ class NuvamaOptionsEngine:
             "near_range": 20.0,
             "stop_buffer": 2.5,
             "wall_proximity": 5.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "LT": {
             "lot_size": 150,
@@ -199,7 +199,7 @@ class NuvamaOptionsEngine:
             "near_range": 100.0,
             "stop_buffer": 20.0,
             "wall_proximity": 25.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "SUNPHARMA": {
             "lot_size": 350,
@@ -207,7 +207,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 12.0,
             "wall_proximity": 15.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "CIPLA": {
             "lot_size": 650,
@@ -215,7 +215,7 @@ class NuvamaOptionsEngine:
             "near_range": 50.0,
             "stop_buffer": 8.0,
             "wall_proximity": 10.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "NTPC": {
             "lot_size": 1500,
@@ -223,7 +223,7 @@ class NuvamaOptionsEngine:
             "near_range": 20.0,
             "stop_buffer": 3.0,
             "wall_proximity": 5.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "ONGC": {
             "lot_size": 3850,
@@ -231,7 +231,7 @@ class NuvamaOptionsEngine:
             "near_range": 12.0,
             "stop_buffer": 2.0,
             "wall_proximity": 3.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "ITC": {
             "lot_size": 1600,
@@ -239,7 +239,7 @@ class NuvamaOptionsEngine:
             "near_range": 25.0,
             "stop_buffer": 3.5,
             "wall_proximity": 5.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
         "BHARTIARTL": {
             "lot_size": 475,
@@ -247,7 +247,7 @@ class NuvamaOptionsEngine:
             "near_range": 80.0,
             "stop_buffer": 12.0,
             "wall_proximity": 15.0,
-            "expiry_day": "Monthly (Last Thursday)",
+            "expiry_day": "Monthly: last Tuesday (NSE)",
         },
     }
 
@@ -350,9 +350,15 @@ class NuvamaOptionsEngine:
         # On Monday (3-DTE), weight is ~13%; on Expiry afternoon (0-DTE), weight is 95%+
         effective_max_pain_weight = round(math.exp(-max(0.0, dte) / 1.5), 2)
 
-        # 3. Call Wall (Resistance) and Put Wall (Support)
-        call_wall = max(chain, key=lambda s: s.call_oi)
-        put_wall = max(chain, key=lambda s: s.put_oi)
+        # 3. Call Wall (Resistance >= spot) and Put Wall (Support <= spot)
+        calls_above = [s for s in chain if s.strike >= underlying_price]
+        puts_below = [s for s in chain if s.strike <= underlying_price]
+        call_wall = max(calls_above, key=lambda s: s.call_oi) if calls_above else None
+        put_wall = max(puts_below, key=lambda s: s.put_oi) if puts_below else None
+        call_wall_strike = call_wall.strike if call_wall is not None else 0.0
+        call_wall_oi = call_wall.call_oi if call_wall is not None else 0
+        put_wall_strike = put_wall.strike if put_wall is not None else 0.0
+        put_wall_oi = put_wall.put_oi if put_wall is not None else 0
 
         # 4. Opstra-Style ATM Straddle & Market Maker Breakeven Cone
         atm_strike_obj = min(chain, key=lambda s: abs(s.strike - underlying_price))
@@ -365,7 +371,7 @@ class NuvamaOptionsEngine:
         stop_buffer = spec["stop_buffer"]
         wall_proximity = spec["wall_proximity"]
 
-        atm_strike = min(chain, key=lambda s: abs(s.strike - underlying_price)).strike
+        atm_strike = atm_strike_obj.strike
         near_strikes = [s for s in chain if abs(s.strike - atm_strike) <= spec["near_range"]]
 
         net_call_change = sum(s.call_change_oi for s in near_strikes)
@@ -381,8 +387,8 @@ class NuvamaOptionsEngine:
                 pcr_divergence = "BEARISH_DIVERGENCE"
 
         # 6. Smart-Money Regime Synthesis & Invalidation Anchors
-        dist_to_put_wall = underlying_price - put_wall.strike
-        dist_to_call_wall = call_wall.strike - underlying_price
+        dist_to_put_wall = (underlying_price - put_wall_strike) if put_wall is not None else 9e9
+        dist_to_call_wall = (call_wall_strike - underlying_price) if call_wall is not None else 9e9
 
         sentiment = "NEUTRAL"
         recommendation = "STAND_ASIDE"
@@ -391,59 +397,85 @@ class NuvamaOptionsEngine:
         structural_target = 0.0
         thesis_lines = []
 
-        # Case A: Oversold Bounce at Put Wall (Confirmed by PCR or Divergence)
-        if (dist_to_put_wall >= 0 and dist_to_put_wall <= wall_proximity and pcr <= 0.75) or pcr_divergence == "BULLISH_DIVERGENCE":
-            sentiment = "BULLISH_OVERSOLD"
-            recommendation = "BUY_CE"
-            confidence = 0.88 if pcr_divergence == "BULLISH_DIVERGENCE" else 0.82
-            structural_stop = put_wall.strike - stop_buffer
-            structural_target = call_wall.strike if effective_max_pain_weight < 0.4 else max_pain
-            thesis_lines.append(
-                f"{symbol.upper()} ({underlying_price:.1f}) defending Put Wall at {put_wall.strike:.0f}. "
-                f"PCR={pcr:.2f} ({pcr_divergence}). Structural Stop: {structural_stop:.0f}, Target: {structural_target:.0f}."
-            )
-        # Case B: Overbought Rejection at Call Wall
-        elif (dist_to_call_wall >= 0 and dist_to_call_wall <= wall_proximity and pcr >= 1.30) or pcr_divergence == "BEARISH_DIVERGENCE":
-            sentiment = "BEARISH_OVERBOUGHT"
-            recommendation = "BUY_PE"
-            confidence = 0.88 if pcr_divergence == "BEARISH_DIVERGENCE" else 0.82
-            structural_stop = call_wall.strike + stop_buffer
-            structural_target = put_wall.strike if effective_max_pain_weight < 0.4 else max_pain
-            thesis_lines.append(
-                f"{symbol.upper()} ({underlying_price:.1f}) hitting Call Wall at {call_wall.strike:.0f}. "
-                f"PCR={pcr:.2f} ({pcr_divergence}). Structural Stop: {structural_stop:.0f}, Target: {structural_target:.0f}."
-            )
-        # Case C: Institutional Call Unwinding Breakout
-        elif net_call_change < 0 and net_put_change > 0:
+        # Gap/thin-chain safety: if no strike exists on one side of spot (limit move, truncated
+        # chain), the directional wall becomes 0.0. A 0.0 structural *target* would read as
+        # "already achieved" downstream, so anchor every level to a real price.
+        target_ce = (
+            call_wall_strike
+            if call_wall_strike > underlying_price
+            else (max_pain if max_pain > underlying_price else round(underlying_price * 1.01, 1))
+        )
+        target_pe = (
+            put_wall_strike
+            if 0 < put_wall_strike < underlying_price
+            else (max_pain if 0 < max_pain < underlying_price else round(underlying_price * 0.99, 1))
+        )
+        stop_ce = (put_wall_strike - stop_buffer) if put_wall_strike > 0 else round(underlying_price - stop_buffer, 1)
+        stop_pe = (call_wall_strike + stop_buffer) if call_wall_strike > 0 else round(underlying_price + stop_buffer, 1)
+
+        put_defending = (net_put_change > 0 and net_call_change <= 0)
+        call_defending = (net_call_change > 0 and net_put_change <= 0)
+
+        # Institutional OI flow takes precedence; wall proximity without confirming flow warns STAND_ASIDE instead of fading trends.
+        if net_call_change < 0 and net_put_change > 0:
             sentiment = "BULLISH_FLOW"
             recommendation = "BUY_CE"
             confidence = 0.80
-            structural_stop = put_wall.strike - stop_buffer
-            structural_target = call_wall.strike
+            structural_stop = stop_ce
+            structural_target = target_ce
             thesis_lines.append(
                 f"[{symbol.upper()}] Call writers covering (-{abs(net_call_change):,} OI) while Put writers add (+{net_put_change:,} OI). "
                 f"OI Velocity: +{near_atm_oi_velocity:,.0f} net put bias."
             )
-        # Case D: Institutional Put Panicking Breakdown
         elif net_put_change < 0 and net_call_change > 0:
             sentiment = "BEARISH_FLOW"
             recommendation = "BUY_PE"
             confidence = 0.80
-            structural_stop = call_wall.strike + stop_buffer
-            structural_target = put_wall.strike
+            structural_stop = stop_pe
+            structural_target = target_pe
             thesis_lines.append(
                 f"[{symbol.upper()}] Put writers panicking (-{abs(net_put_change):,} OI) while Call writers add (+{net_call_change:,} OI). "
                 f"OI Velocity: {near_atm_oi_velocity:,.0f} net call bias."
             )
+        elif (dist_to_put_wall >= 0 and dist_to_put_wall <= wall_proximity) or pcr_divergence == "BULLISH_DIVERGENCE":
+            if put_defending:
+                sentiment = "BULLISH_WALL_DEFENSE"
+                recommendation = "BUY_CE"
+                confidence = 0.72
+                structural_stop = stop_ce
+                structural_target = target_ce if effective_max_pain_weight < 0.4 else (max_pain or target_ce)
+            else:
+                sentiment = "CAUTION_AT_PUT_WALL"
+                recommendation = "STAND_ASIDE"
+                confidence = 0.55
+            thesis_lines.append(
+                f"{symbol.upper()} ({underlying_price:.1f}) near Put Wall {put_wall_strike:.0f} (PCR={pcr:.2f}, {pcr_divergence}); "
+                f"{'OI defense confirmed' if put_defending else 'no confirming put-writing defense'}."
+            )
+        elif (dist_to_call_wall >= 0 and dist_to_call_wall <= wall_proximity) or pcr_divergence == "BEARISH_DIVERGENCE":
+            if call_defending:
+                sentiment = "BEARISH_WALL_REJECTION"
+                recommendation = "BUY_PE"
+                confidence = 0.72
+                structural_stop = stop_pe
+                structural_target = target_pe if effective_max_pain_weight < 0.4 else (max_pain or target_pe)
+            else:
+                sentiment = "CAUTION_AT_CALL_WALL"
+                recommendation = "STAND_ASIDE"
+                confidence = 0.55
+            thesis_lines.append(
+                f"{symbol.upper()} ({underlying_price:.1f}) near Call Wall {call_wall_strike:.0f} (PCR={pcr:.2f}, {pcr_divergence}); "
+                f"{'OI resistance confirmed' if call_defending else 'no confirming call-writing defense'}."
+            )
         else:
             thesis_lines.append(
-                f"[{symbol.upper()}] Market rangebound between Put Wall {put_wall.strike:.0f} and Call Wall {call_wall.strike:.0f}. "
+                f"[{symbol.upper()}] Market rangebound between Put Wall {put_wall_strike:.0f} and Call Wall {call_wall_strike:.0f}. "
                 f"PCR={pcr:.2f}, Max Pain={max_pain:.0f} (Weight: {effective_max_pain_weight*100:.0f}%). Stand aside."
             )
 
         thesis = " | ".join(thesis_lines)
 
-        # Snapshot of key strikes for display with Nuvama buildup
+        # Snapshot of key strikes for display with Nuvama buildup (never fabricate +/-1.0 price delta when prev_close absent)
         key_strikes = [
             {
                 "strike": s.strike,
@@ -453,8 +485,16 @@ class NuvamaOptionsEngine:
                 "put_ltp": s.put_ltp,
                 "call_change_oi": s.call_change_oi,
                 "put_change_oi": s.put_change_oi,
-                "call_buildup": cls.classify_buildup(1.0 if s.call_change_oi > 0 else -1.0, s.call_change_oi),
-                "put_buildup": cls.classify_buildup(1.0 if s.put_change_oi > 0 else -1.0, s.put_change_oi),
+                "call_buildup": (
+                    cls.classify_buildup(s.call_ltp - s.call_prev_close, s.call_change_oi)
+                    if s.call_prev_close > 0
+                    else "Unavailable (No PrevClose)"
+                ),
+                "put_buildup": (
+                    cls.classify_buildup(s.put_ltp - s.put_prev_close, s.put_change_oi)
+                    if s.put_prev_close > 0
+                    else "Unavailable (No PrevClose)"
+                ),
             }
             for s in sorted(chain, key=lambda s: abs(s.strike - underlying_price))[:7]
         ]
@@ -465,10 +505,10 @@ class NuvamaOptionsEngine:
             effective_max_pain_weight=effective_max_pain_weight,
             pcr=pcr,
             pcr_divergence=pcr_divergence,
-            call_wall_strike=call_wall.strike,
-            call_wall_oi=call_wall.call_oi,
-            put_wall_strike=put_wall.strike,
-            put_wall_oi=put_wall.put_oi,
+            call_wall_strike=call_wall_strike,
+            call_wall_oi=call_wall_oi,
+            put_wall_strike=put_wall_strike,
+            put_wall_oi=put_wall_oi,
             total_call_oi=total_call_oi,
             total_put_oi=total_put_oi,
             near_atm_oi_velocity=near_atm_oi_velocity,

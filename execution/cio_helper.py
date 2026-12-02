@@ -30,7 +30,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
 
 import armed_triggers  # noqa: E402
 from broker_execution import parse_option_strike, round_nse_tick  # noqa: E402
-from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
+from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 import screener_bridge  # noqa: E402
 from trader_cockpit import TraderCockpit, check_alerts, get_cockpit  # noqa: E402
@@ -342,8 +342,21 @@ def _calibrate_contract(
     is_ce = direction == "CE"
 
     delta_abs = abs(float(contract.get("delta") or 0.50))
+    eff_dte = max(0.02, float(dte_days if dte_days is not None else 1.0))
     if spot > 0 and strike_val > 0:
-        g = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=strike_val, dte=max(0.15, float(dte_days)), iv=0.18)
+        bid_px = float(contract.get("bid") or 0.0)
+        mid_px = ((bid_px + entry_ask) / 2.0) if (bid_px > 0 and entry_ask >= bid_px) else entry_ask
+        solved_iv = float(contract.get("iv") or 0.0)
+        if solved_iv <= 0.0:
+            solved_iv = FrontierAnalyticsEngine.solve_effective_iv(
+                market_price=mid_px,
+                spot=spot,
+                strike=strike_val,
+                dte=eff_dte,
+                option_type=direction,
+                default_iv=0.14,
+            )
+        g = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=strike_val, dte=eff_dte, iv=solved_iv)
         bs_delta = abs(g.delta_call if is_ce else g.delta_put)
         if 0.01 <= bs_delta <= 0.99:
             delta_abs = round(max(0.15, min(0.95, bs_delta)), 3)
@@ -406,14 +419,27 @@ def _calibrate_vertical_spread(
     short_strike = float(spread_hint.get("short_strike") or parse_option_strike(short_sym))
     is_ce = direction.upper() == "CE"
 
-    dte = max(0.15, float(dte_days or 2.0))
-    gl = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=long_strike, dte=dte, iv=0.18)
-    gs = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=short_strike, dte=dte, iv=0.18)
+    dte = max(0.02, float(dte_days if dte_days is not None else 1.0))
+    net_debit = float(spread_hint["net_debit"])
+    short_entry = float(spread_hint.get("short_bid") or 0.0)
+    long_entry = float(primary.get("premium") or (net_debit + short_entry))
+
+    opt_t = "CE" if is_ce else "PE"
+    iv_long = float(primary.get("iv") or 0.0)
+    if iv_long <= 0.0:
+        iv_long = FrontierAnalyticsEngine.solve_effective_iv(
+            market_price=long_entry, spot=spot, strike=long_strike, dte=dte, option_type=opt_t, default_iv=0.14
+        )
+    iv_short = FrontierAnalyticsEngine.solve_effective_iv(
+        market_price=short_entry, spot=spot, strike=short_strike, dte=dte, option_type=opt_t, default_iv=iv_long
+    )
+
+    gl = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=long_strike, dte=dte, iv=iv_long)
+    gs = FrontierAnalyticsEngine.calculate_greeks(spot=spot, strike=short_strike, dte=dte, iv=iv_short)
     d_long = abs(gl.delta_call if is_ce else gl.delta_put)
     d_short = abs(gs.delta_call if is_ce else gs.delta_put)
     net_delta = round(max(0.05, min(0.95, abs(d_long - d_short))), 3)
 
-    net_debit = float(spread_hint["net_debit"])
     long_spread = float(spread_hint.get("long_spread_pts") if spread_hint.get("long_spread_pts") is not None else (primary.get("spread_pts") or 0.0))
     short_spread = float(spread_hint.get("short_spread_pts") or 0.0)
     spread_w = round(long_spread + short_spread, 2)
@@ -432,8 +458,6 @@ def _calibrate_vertical_spread(
         max_loss_frac=0.70,
     )
     qty = int(lots) * int(lot_size)
-    short_entry = float(spread_hint.get("short_bid") or 0.0)
-    long_entry = float(primary.get("premium") or (net_debit + short_entry))
     fric_4leg = AIPaperLedger.calculate_vertical_spread_friction(
         long_entry=long_entry,
         long_exit=long_entry,
@@ -442,6 +466,7 @@ def _calibrate_vertical_spread(
         quantity=qty,
     )
     fps = round(fric_4leg / max(1, qty), 3)
+    fric_debit_pct = round((fric_4leg / max(1.0, m["ticket_inr"])) * 100.0, 2)
 
     return {
         "underlying": symbol,
@@ -459,6 +484,7 @@ def _calibrate_vertical_spread(
         "within_risk_cap": m["max_risk_inr"] <= policy.max_single_trade_risk_inr,
         "within_spread_debit_cap": m["ticket_inr"] <= policy.max_spread_net_debit_inr,
         "friction_4leg_inr": fric_4leg,
+        "friction_to_debit_pct": fric_debit_pct,
         "hurdle_3x_pts_4leg": round(fps * 3.0, 2),
     }
 
@@ -488,7 +514,12 @@ def run_sl_audit(
     atr_5m = float(setup.get("atr_5m") or 0.0)
     lot_size = int(setup.get("lot_size") or 1)
     meta = cp.feed.get_symbol_meta(sym) or {}
-    dte_days = float(meta.get("dte_days") or setup.get("trading_days_to_expiry") or 2.0)
+    # Explicit None check: 0 trading days to expiry (0-DTE!) must never fall through `or 2.0`.
+    raw_dte = setup.get("trading_days_to_expiry")
+    if raw_dte is None:
+        raw_dte = meta.get("dte_days")
+    now_ist = cp._current_ist() if hasattr(cp, "_current_ist") else None
+    dte_days = effective_dte_days(raw_dte, now_ist=now_ist)
 
     if spot_sl is not None:
         eff_spot_sl = round(float(spot_sl), 2)
@@ -582,7 +613,7 @@ def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
         else:
             sp_tag = "OK"
         lines.append(
-            f"  Spread {vs['long_contract']} / -{vs['short_contract']}: netDebit=₹{vs['net_debit']} netΔ={vs['net_delta_abs']} Cushion=₹{vs['atr_cushion']} | RecNetSL=₹{vs['recommended_net_sl']} | NetTicket=₹{vs['net_ticket_inr']:.0f} Risk=₹{vs['max_risk_inr']:.0f} [{sp_tag}] 4LegFric=₹{vs['friction_4leg_inr']} 3xHurdle={vs['hurdle_3x_pts_4leg']}pts"
+            f"  Spread {vs['long_contract']} / -{vs['short_contract']}: netDebit=₹{vs['net_debit']} netΔ={vs['net_delta_abs']} Cushion=₹{vs['atr_cushion']} | RecNetSL=₹{vs['recommended_net_sl']} | NetTicket=₹{vs['net_ticket_inr']:.0f} Risk=₹{vs['max_risk_inr']:.0f} [{sp_tag}] 4LegFric=₹{vs['friction_4leg_inr']} ({vs['friction_to_debit_pct']}% debit) 3xHurdle={vs['hurdle_3x_pts_4leg']}pts"
         )
     return "\n".join(lines)
 
@@ -609,6 +640,8 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "spot_sl_hint": barriers.get("spot_sl_hint"),
         "ribbon_width_atr": tech.get("ribbon_width_atr"),
         "z_vwap": tech.get("z_vwap"),
+        "efficiency_ratio": tech.get("efficiency_ratio"),
+        "vwap_aligned": tech.get("vwap_aligned"),
         "put_wall": sens.get("put_wall"),
         "put_headroom_atr": sens.get("put_headroom_atr"),
         "call_wall": sens.get("call_wall"),
@@ -616,6 +649,7 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "ce_state": sens.get("ce_state"),
         "pe_state": sens.get("pe_state"),
         "gex_regime": gex.get("gex_regime"),
+        "rv_iv_ratio": gex.get("rv_iv_ratio"),
         "delivery_blocked": st.get("delivery_blocked"),
         "best_contract": rec.get("tradingsymbol"),
         "best_ask": rec.get("premium"),
@@ -679,8 +713,11 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
     ]
     for r in rep.get("candidates") or []:
         ban_tag = " [E4_BAN]" if r.get("delivery_blocked") else ""
+        vw_tag = "v" if r.get("vwap_aligned", True) else "xVW"
+        er_str = f" ER={r['efficiency_ratio']}" if r.get("efficiency_ratio") is not None else ""
+        rviv_str = f" RV/IV={r['rv_iv_ratio']}" if r.get("rv_iv_ratio") is not None else ""
         lines.append(
-            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']} sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} EV=₹{r['mc_ev_inr']}{ban_tag}"
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} EV=₹{r['mc_ev_inr']}{ban_tag}"
         )
     return "\n".join(lines)
 

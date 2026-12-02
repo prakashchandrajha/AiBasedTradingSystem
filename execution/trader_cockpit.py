@@ -15,7 +15,7 @@ import json
 import math
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -49,7 +49,7 @@ from broker_execution import (  # noqa: E402
     resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
-from greeks_gex import FrontierAnalyticsEngine  # noqa: E402
+from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 import screener_bridge  # noqa: E402
@@ -409,8 +409,13 @@ class TraderCockpit:
             self._mc_engine_attempted = True
             try:
                 from mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+                # Price the stop the way THIS executor fills it: guardian.py polls every
+                # `executor_poll_seconds` and sends a market order, so it cannot fill at the
+                # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
+                # and rejects trades whose true EV is positive.
+                poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
                 self._mc_engine = EnhancedAPEXOptionMonteCarlo(
-                    config=APEXConfig(n_paths=10000, use_cuda_graph=True)
+                    config=APEXConfig(n_paths=10000, use_cuda_graph=True, executor_poll_seconds=poll_s)
                 )
             except Exception:
                 self._mc_engine = None
@@ -436,31 +441,44 @@ class TraderCockpit:
         atr_5m: float,
         t_days: float,
         lots: int = 1,
+        realized_vol_annual: Optional[float] = None,
+        target_pct: float = 0.35,
+        stop_loss_pct: float = 0.18,
     ) -> Dict[str, Any]:
         sim = self._get_mc_engine()
         if sim is None:
             return {"status": "UNAVAILABLE", "reason": "MC_ENGINE_NOT_AVAILABLE"}
 
-        strike = float(contract_info.get("strike") or snap.spot_price)
+        spot_px = float(snap.spot_price)
+        strike = float(contract_info.get("strike") or spot_px)
         ask_px = float(contract_info.get("ask") or contract_info.get("premium") or 1.0)
         lot_sz = int(contract_info.get("lot_size") or snap.lot_size or 1)
-        dte = max(0.15, float(t_days))
+        dte = max(0.02, float(t_days))
+
+        valid_cw = float(call_wall) if (call_wall is not None and float(call_wall) > spot_px) else None
+        valid_pw = float(put_wall) if (put_wall is not None and float(put_wall) < spot_px) else None
+        daily_vol = (
+            round(max(0.0025, float(realized_vol_annual) / math.sqrt(252.0)), 6)
+            if (realized_vol_annual is not None and float(realized_vol_annual) > 0.04)
+            else None
+        )
 
         res = sim.simulate(
-            spot=float(snap.spot_price),
+            spot=spot_px,
             strike=strike,
             option_type="CE" if str(direction).upper() == "CE" else "PE",
             days_to_expiry=dte,
             entry_premium=ask_px,
-            vwap=float(vwap or snap.spot_price),
-            call_wall=float(call_wall) if call_wall else None,
-            put_wall=float(put_wall) if put_wall else None,
-            call_oi_density=1.0 if call_wall else 0.0,
-            put_oi_density=1.0 if put_wall else 0.0,
+            vwap=float(vwap or spot_px),
+            daily_vol=daily_vol,
+            call_wall=valid_cw,
+            put_wall=valid_pw,
+            call_oi_density=1.0 if valid_cw is not None else 0.0,
+            put_oi_density=1.0 if valid_pw is not None else 0.0,
             lot_size=lot_sz,
             lots=int(lots),
-            target_pct=0.35,
-            stop_loss_pct=0.18,
+            target_pct=float(target_pct),
+            stop_loss_pct=float(stop_loss_pct),
             entry_bar=self._estimate_current_bar_index(),
         )
         return {
@@ -601,6 +619,41 @@ class TraderCockpit:
         _atomic_write_json(NSE_MOVERS_CACHE_PATH, out)
         return out
 
+    @staticmethod
+    def _desk_macro_from_raw_pulse(raw_pulse: Dict[str, Any]) -> Dict[str, Any]:
+        """Extracts nested Desk macro_tide/frontier fields with legacy flat-key fallback.
+
+        DeskBridge.get_market_pulse() returns NESTED keys (macro_tide.INDIA_VIX.ltp,
+        frontier.regime); reading flat keys silently yields fake defaults (VIX 14.5).
+        """
+        rp = raw_pulse or {}
+        macro_tide = rp.get("macro_tide") if isinstance(rp.get("macro_tide"), dict) else {}
+        nifty_tide = macro_tide.get("NIFTY") if isinstance(macro_tide.get("NIFTY"), dict) else {}
+        bnf_tide = macro_tide.get("BANKNIFTY") if isinstance(macro_tide.get("BANKNIFTY"), dict) else {}
+        vix_tide = macro_tide.get("INDIA_VIX") if isinstance(macro_tide.get("INDIA_VIX"), dict) else {}
+        frontier = rp.get("frontier") if isinstance(rp.get("frontier"), dict) else {}
+        return {
+            "macro_regime": frontier.get("regime") or rp.get("macro_regime") or rp.get("regime"),
+            "india_vix": vix_tide.get("ltp") or rp.get("india_vix") or rp.get("vix"),
+            "nifty_ltp": nifty_tide.get("spot") or rp.get("nifty_ltp") or rp.get("spot"),
+            "banknifty_ltp": bnf_tide.get("spot") or rp.get("banknifty_ltp") or rp.get("bnf_spot"),
+            "nifty_fut_ofi_z": nifty_tide.get("fut_ofi_z"),
+            "nifty_aggressor_imb_z": nifty_tide.get("aggressor_imb_z"),
+            "nifty_basis": nifty_tide.get("basis"),
+            "nifty_vwap_bps": nifty_tide.get("vwap_bps"),
+            "daily_regime": rp.get("daily_regime"),
+            "frontier_age_iso": frontier.get("iso_time") or frontier.get("timestamp"),
+        }
+
+    def _live_kite_vix_fallback(self) -> Optional[float]:
+        """Fetches live INDIA VIX straight from Kite (~80ms batch) when Desk telemetry lacks it."""
+        try:
+            breadth = self.feed.fetch_live_market_breadth([])
+            vix = ((breadth.get("indices") or {}).get("INDIA VIX") or {}).get("ltp")
+            return round(float(vix), 2) if vix and float(vix) > 0 else None
+        except Exception:
+            return None
+
     def build_morning_prep(self, force_refresh_nse: bool = False) -> Dict[str, Any]:
         """Combines Desk morning_intel + daily_regime + Varuma delivery + NSE Open Bell + Screener."""
         clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
@@ -633,18 +686,33 @@ class TraderCockpit:
             pass
 
         cand_list = getattr(varuma_res, "top_candidates", getattr(varuma_res, "candidates", [])) if varuma_res else []
-        top_varuma = [c.to_dict() for c in cand_list[:8]]
+        # Only DIRECTIONAL Varuma hoppers (|score| >= 0.25) may reach Stage 1 weighting;
+        # 194 neutral score-0.0 rows from a stale legacy folder must never contaminate ranking.
+        directional_varuma = [c for c in cand_list if abs(float(getattr(c, "conviction_score", 0.0) or 0.0)) >= 0.25]
+        top_varuma = [c.to_dict() for c in directional_varuma[:8]]
         top_screener = (screener.get("screen_candidates") or [])[:8]
 
+        desk_macro = self._desk_macro_from_raw_pulse(pulse)
+        if not desk_macro.get("india_vix") or float(desk_macro["india_vix"]) <= 0:
+            kite_vix = self._live_kite_vix_fallback()
+            if kite_vix:
+                desk_macro["india_vix"] = kite_vix
+                desk_macro["india_vix_source"] = "LIVE_KITE_FALLBACK"
+        screener_age_h = screener_bridge.screener_intel_age_hours(screener)
         prep = {
             "status": "OK",
             "generated_at_ist": datetime.now(IST).isoformat(),
             "session": clock,
             "desk": {
-                "macro_regime": pulse.get("macro_regime") or pulse.get("regime"),
-                "india_vix": pulse.get("india_vix") or pulse.get("vix"),
-                "nifty_ltp": pulse.get("nifty_ltp") or pulse.get("spot"),
-                "banknifty_ltp": pulse.get("banknifty_ltp") or pulse.get("bnf_spot"),
+                "macro_regime": desk_macro.get("macro_regime"),
+                "india_vix": desk_macro.get("india_vix"),
+                "india_vix_source": desk_macro.get("india_vix_source", "DESK_BRIDGE"),
+                "nifty_ltp": desk_macro.get("nifty_ltp"),
+                "banknifty_ltp": desk_macro.get("banknifty_ltp"),
+                "nifty_fut_ofi_z": desk_macro.get("nifty_fut_ofi_z"),
+                "nifty_aggressor_imb_z": desk_macro.get("nifty_aggressor_imb_z"),
+                "nifty_basis": desk_macro.get("nifty_basis"),
+                "frontier_age_iso": desk_macro.get("frontier_age_iso"),
                 "daily_regime": daily_regime,
                 "morning_intel": morning_intel,
                 "open_desk_symbols": self.desk_engine.get_open_desk_symbols(),
@@ -665,6 +733,8 @@ class TraderCockpit:
             },
             "screener": {
                 "source_path": screener.get("source_path"),
+                "age_hours": screener_age_h,
+                "is_stale": bool(screener_age_h is None or screener_age_h > 24.0),
                 "top_candidates": top_screener,
             },
         }
@@ -809,7 +879,15 @@ class TraderCockpit:
             ref_bid = short_bid if short_bid > 0 else short_ltp
             if tsym and ref_bid > 0:
                 net_debit = round(max(0.05, primary["premium"] - ref_bid), 2)
+                net_ticket = round(net_debit * snap.lot_size, 2)
                 short_spread_pts = round(max(0.0, short_ask - short_bid), 2) if (short_ask >= short_bid > 0) else 0.0
+                fric_4leg = self.ledger.calculate_vertical_spread_friction(
+                    long_entry=float(primary["premium"]),
+                    long_exit=float(primary["premium"]),
+                    short_entry=ref_bid,
+                    short_exit=ref_bid,
+                    quantity=int(snap.lot_size),
+                )
                 return {
                     "long_contract": primary["tradingsymbol"],
                     "short_contract": tsym,
@@ -818,7 +896,9 @@ class TraderCockpit:
                     "long_spread_pts": float(primary.get("spread_pts") or 0.0),
                     "short_spread_pts": short_spread_pts,
                     "net_debit": net_debit,
-                    "net_ticket_1lot_inr": round(net_debit * snap.lot_size, 2),
+                    "net_ticket_1lot_inr": net_ticket,
+                    "friction_4leg_inr": fric_4leg,
+                    "friction_to_debit_pct": round((fric_4leg / max(1.0, net_ticket)) * 100.0, 2),
                 }
         return None
 
@@ -837,10 +917,12 @@ class TraderCockpit:
             return None
 
         meta = self.feed.get_symbol_meta(sym) or {}
-        dte_days = float(meta.get("dte_days") if meta.get("dte_days") is not None else 5.0)
         expiry = snap.expiry or meta.get("expiry")
-        t_days = compute_trading_days_to_expiry(expiry)
-        delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry)
+        now_ist = self._current_ist() or datetime.now(IST)
+        t_days = compute_trading_days_to_expiry(expiry, today=now_ist.date())
+        raw_dte = t_days if t_days is not None else meta.get("dte_days")
+        eff_dte = effective_dte_days(raw_dte, now_ist=now_ist)
+        delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry, today=now_ist.date())
 
         bars = _snapshot_to_bars(snap, hist_bars=hist_bars)
         coiled_eval = self.coiled.evaluate(sym, bars, vwap_live=snap.vwap_live) if len(bars) >= 42 else None
@@ -873,14 +955,14 @@ class TraderCockpit:
             chain=sensi_chain,
             lot_size=snap.lot_size,
             atr_5m=atr_5m,
-            dte=dte_days,
+            dte=eff_dte,
             spot_px_chg=spot_chg,
         )
         frontier = FrontierAnalyticsEngine.evaluate_frontier_landscape(
             symbol=sym,
             underlying_price=snap.spot_price,
             chain=snap.chain,
-            dte=dte_days,
+            dte=eff_dte,
             lot_size=snap.lot_size,
             strike_step=snap.strike_step,
         )
@@ -894,9 +976,16 @@ class TraderCockpit:
                 bull_pts += 2
             if coiled_eval.is_fan_opening_bearish:
                 bear_pts += 2
-        if tech.is_above_vwap and tech.is_golden_ema_cross:
+        if tech.is_above_vwap:
             bull_pts += 1
-        elif (not tech.is_above_vwap) and (not tech.is_golden_ema_cross):
+        elif vwap_val_tmp := (coiled_eval.vwap if coiled_eval else tech.vwap):
+            if snap.spot_price < vwap_val_tmp:
+                bear_pts += 1
+        if tech.is_triple_ribbon_bull or tech.is_golden_ema_cross:
+            bull_pts += 1
+        else:
+            # Reaching here already implies `is_golden_ema_cross` is False, so the old
+            # `is_triple_ribbon_bear or not is_golden_ema_cross` was always True (dead term).
             bear_pts += 1
         if sensi:
             if sensi.is_viable_ce:
@@ -915,38 +1004,67 @@ class TraderCockpit:
         else:
             bias = "CE" if chg_pct >= 0 else "PE"
 
+        vwap_ref = float(coiled_eval.vwap if coiled_eval else tech.vwap)
+        # UNIT TRAP: coiled_eval.z_vwap is |spot - vwap| / max(ATR_5m, 0.1% * spot) in **ATR units**
+        # (and is already capped at MAX_Z_VWAP = 1.20 ATR by its own veto). tech.z_vwap is
+        # (spot - vwap) / max(6 * ATR_5m, 0.9% * spot) in **sigma units**. The 1.8 gate below is a
+        # sigma threshold, so it must read tech.z_vwap; the ATR-unit value made that gate inert
+        # (always true once the coiled overextension veto had passed).
+        z_vwap_val = float(tech.z_vwap)
+        er = float(tech.efficiency_ratio or 0.0)
+        # Unknown VWAP (no live bars) must read as NOT aligned instead of silently favouring CE.
+        vwap_aligned = (
+            ((snap.spot_price >= vwap_ref) if bias == "CE" else (snap.spot_price <= vwap_ref))
+            if vwap_ref > 0
+            else False
+        )
+
         # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs OVEREXTENDED vs WATCH
         is_coiled = bool(coiled_eval and coiled_eval.is_compressed and not coiled_eval.is_overextended)
         is_overextended = bool((coiled_eval and coiled_eval.is_overextended) or abs(chg_pct) >= 3.2)
+        fan_active = bool(coiled_eval and (coiled_eval.is_fan_opening_bullish or coiled_eval.is_fan_opening_bearish))
         if is_overextended:
             setup_type = "OVEREXTENDED"
         elif is_coiled:
             setup_type = "COILED_READY"
-        elif abs(tech.z_vwap) <= 1.8 and ((coiled_eval and (coiled_eval.is_fan_opening_bullish or coiled_eval.is_fan_opening_bearish)) or frontier.gamma_squeeze_score >= 55.0):
+        elif abs(z_vwap_val) <= 1.8 and vwap_aligned and (fan_active or frontier.gamma_squeeze_score >= 55.0) and (len(bars) < 12 or er >= 0.25 or frontier.gamma_squeeze_score >= 60.0):
             setup_type = "FLOW_BREAKOUT"
         else:
             setup_type = "WATCH"
 
-        # Spot barriers & SL hints for trigger/entry
+        # Spot barriers & 1.25x 15m-ATR SL hint synced with sl-audit / strategy.yaml
         if coiled_eval:
             ce_barrier = coiled_eval.spot_ceiling
             pe_barrier = coiled_eval.spot_floor
         else:
             ce_barrier = round(snap.spot_price + (0.20 * atr_5m), 2)
             pe_barrier = round(snap.spot_price - (0.20 * atr_5m), 2)
-        spot_sl_hint = round(snap.spot_price - atr_5m, 2) if bias == "CE" else round(snap.spot_price + atr_5m, 2)
+        sl_dist = max(atr_15m * float(getattr(self.policy, "atr_trail_multiple", 1.25)), atr_5m)
+        spot_sl_hint = round(snap.spot_price - sl_dist, 2) if bias == "CE" else round(snap.spot_price + sl_dist, 2)
 
-        ce_contracts = self._extract_contract_candidates(snap, "CE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
-        pe_contracts = self._extract_contract_candidates(snap, "PE", snap.spot_price, snap.lot_size, atr_5m, dte_days)
+        ce_contracts = self._extract_contract_candidates(snap, "CE", snap.spot_price, snap.lot_size, atr_5m, eff_dte)
+        pe_contracts = self._extract_contract_candidates(snap, "PE", snap.spot_price, snap.lot_size, atr_5m, eff_dte)
         primary_list = ce_contracts if bias == "CE" else pe_contracts
         ce_spread_hint = self._suggest_vertical_spread(snap, ce_contracts[0]) if ce_contracts else None
         pe_spread_hint = self._suggest_vertical_spread(snap, pe_contracts[0]) if pe_contracts else None
         spread_hint = ce_spread_hint if bias == "CE" else pe_spread_hint
 
+        atm_iv = float(primary_list[0].get("iv") or 0.0) if primary_list else 0.0
+        if atm_iv <= 0.0 and primary_list:
+            atm_iv = FrontierAnalyticsEngine.solve_effective_iv(
+                market_price=float(primary_list[0].get("premium") or 0.0),
+                spot=snap.spot_price,
+                strike=float(primary_list[0].get("strike") or snap.spot_price),
+                dte=eff_dte,
+                option_type=bias,
+                default_iv=0.0,
+            )
+        rv_iv_ratio = round(tech.realized_vol_annual / atm_iv, 2) if atm_iv > 0 else None
+
         sc_match = screener_bridge.lookup_symbol_intel(sym, screener_intel)
         score = 50.0
         if setup_type == "COILED_READY":
-            score += 22.0
+            score += 20.0
         elif setup_type == "FLOW_BREAKOUT":
             score += 18.0
         elif setup_type == "OVEREXTENDED":
@@ -956,9 +1074,20 @@ class TraderCockpit:
         if frontier.gex_regime in ("SHORT_GAMMA_VOLATILITY", "SHORT_GAMMA_VOL"):
             score += 8.0
         score += min(10.0, frontier.gamma_squeeze_score * 0.1)
-        if primary_list and primary_list[0]["spread_pct"] <= 1.5:
-            score += 5.0
-        elif not primary_list or primary_list[0]["spread_pct"] > 3.5:
+        if not is_coiled and 0.0 < er < 0.25:
+            score -= 12.0  # Choppy low-efficiency tape penalty
+        if not is_coiled and not vwap_aligned:
+            score -= 10.0  # Counter-VWAP penalty
+        if primary_list:
+            top_p = primary_list[0]
+            if top_p["spread_pct"] <= 1.5:
+                score += 5.0
+            elif top_p["spread_pct"] > 3.5:
+                score -= 10.0
+            opt_move_15m = atr_15m * max(0.15, abs(float(top_p.get("delta") or 0.5)))
+            if opt_move_15m < max(0.1, float(top_p.get("hurdle_3x_pts") or 0.0)):
+                score -= 8.0
+        else:
             score -= 10.0
         if sc_match and sc_match.get("risk_bucket") == "BLOCKED":
             score -= 40.0
@@ -973,11 +1102,12 @@ class TraderCockpit:
                     snap=snap,
                     contract_info=top_c,
                     direction=bias,
-                    vwap=coiled_eval.vwap if coiled_eval else tech.vwap,
+                    vwap=vwap_ref,
                     call_wall=sensi.call_wall_strike if sensi else None,
                     put_wall=sensi.put_wall_strike if sensi else None,
                     atr_5m=atr_5m,
-                    t_days=t_days or 1.0,
+                    t_days=eff_dte,
+                    realized_vol_annual=tech.realized_vol_annual if len(snap.price_history) >= 20 else None,
                 )
             except Exception as e:
                 mc_summary = {"status": "ERROR", "error": str(e)}
@@ -990,11 +1120,12 @@ class TraderCockpit:
             "spot": round(snap.spot_price, 2),
             "prev_close": round(snap.prev_close, 2),
             "chg_pct": chg_pct,
-            "vwap": round(coiled_eval.vwap if coiled_eval else tech.vwap, 2),
+            "vwap": round(vwap_ref, 2),
             "atr_5m": round(atr_5m, 2),
             "atr_15m": round(atr_15m, 2),
             "expiry": expiry,
             "trading_days_to_expiry": t_days,
+            "effective_dte_days": eff_dte,
             "delivery_blocked": delivery_blocked,
             "lot_size": snap.lot_size,
             "spot_barriers": {
@@ -1005,8 +1136,11 @@ class TraderCockpit:
             "coiled_ema": coiled_eval.to_dict() if coiled_eval else None,
             "technicals": {
                 "trend_regime": tech.trend_regime,
-                "z_vwap": coiled_eval.z_vwap if coiled_eval else tech.z_vwap,
+                "z_vwap": z_vwap_val,
                 "ribbon_width_atr": coiled_eval.ribbon_width_atr if coiled_eval else tech.ribbon_spread_atr,
+                "efficiency_ratio": er,
+                "vwap_aligned": vwap_aligned,
+                "realized_vol_annual": tech.realized_vol_annual,
                 "is_above_vwap": tech.is_above_vwap,
                 "is_golden_ema_cross": tech.is_golden_ema_cross,
                 "ema_9": coiled_eval.ema_9 if coiled_eval else tech.ema_9,
@@ -1034,6 +1168,8 @@ class TraderCockpit:
                 "gamma_squeeze_score": frontier.gamma_squeeze_score,
                 "actionable_signal": frontier.actionable_signal,
                 "atm_straddle_premium": frontier.nuvama.atm_straddle_premium,
+                "atm_iv": round(atm_iv, 4) if atm_iv > 0 else None,
+                "rv_iv_ratio": rv_iv_ratio,
             },
             "contracts": {
                 "recommended": primary_list[:2],
@@ -1073,21 +1209,22 @@ class TraderCockpit:
             imb = float(row.get("spot_l1_imb") or 0.0)
             vwap_dist = abs(ltp - vwap) / max(0.05, ltp)
 
-            # Ignore dead illiquid tails or already-exhausted +4% moves
+            # Ignore dead illiquid tails or already-exhausted +3.8% moves
             if ltp <= 0 or turnover < 2.0 or abs(chg) > 3.8:
                 continue
 
-            stage1 = 0.0
-            # Pre-move coiled proxy: very close to VWAP with emerging volume & directional book imbalance
-            if vwap_dist <= 0.008:
-                stage1 += 30.0 * (1.0 - (vwap_dist / 0.008))
-            # Early flow ignition sweet spot (0.35% .. 2.4%)
-            if 0.35 <= abs(chg) <= 2.4:
-                stage1 += 20.0
-            elif abs(chg) < 0.35:
-                stage1 += 10.0  # tightly coiled waiting for bell/ignition
-            stage1 += min(20.0, turnover * 0.25)
-            stage1 += min(15.0, abs(imb) * 25.0)
+            stage1 = min(24.0, turnover * 0.25)
+            # Directional flow vs genuine high-turnover pre-move coil (avoid rewarding dead VWAP-hugger chop)
+            if 0.40 <= abs(chg) <= 2.60:
+                vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
+                stage1 += 24.0 if vwap_side_ok else 6.0
+                if chg * imb > 0:
+                    stage1 += min(10.0, abs(imb) * 18.0)
+            elif abs(chg) < 0.40 and vwap_dist <= 0.005 and turnover >= 5.0:
+                stage1 += 14.0
+                if abs(imb) >= 0.20:
+                    stage1 += min(8.0, abs(imb) * 14.0)
+
             if sym in varuma_set:
                 stage1 += 18.0
             scored.append((stage1, sym, row))
@@ -1140,9 +1277,15 @@ class TraderCockpit:
 
         varuma_symbols: List[str] = []
         try:
-            v_res = self.varuma.scan(top_n=8)
+            v_res = self.varuma.scan(top_n=8, allow_live_call_auction=True)
             cand_list = getattr(v_res, "top_candidates", getattr(v_res, "candidates", []))
-            varuma_symbols = [c.symbol for c in cand_list[:8]]
+            # Only DIRECTIONAL hoppers (|conviction| >= 0.25) earn the Stage-1 bonus;
+            # neutral score-0.0 rows from stale/legacy folders must not distort ranking.
+            varuma_symbols = [
+                c.symbol
+                for c in cand_list[:8]
+                if abs(float(getattr(c, "conviction_score", 0.0) or 0.0)) >= 0.25
+            ][:8]
         except Exception:
             varuma_symbols = []
 
@@ -1294,6 +1437,7 @@ class TraderCockpit:
             },
             "sector_heatmap": sector_summary,
             "nse_sector_snapshot": nse_sectors.get("index_movers"),
+            "nse_live_indices": nse_sectors.get("live_indices"),
             "coiled_ready": coiled_ready,
             "flow_breakouts": flow_breakouts,
             "all_finalists": setups,
@@ -1432,9 +1576,10 @@ class TraderCockpit:
         thesis: str = "",
         allow_after_hours: bool = False,
         allow_desk_overlap: bool = False,
-        max_spread_pct: float = 4.5,
+        max_spread_pct: float = 2.5,
         now_ist: Optional[datetime] = None,
         ref_price_override: Optional[float] = None,
+        allow_cooldown_override: bool = False,
     ) -> Dict[str, Any]:
         """Validates hard safety invariants and executes Master-authorized single or vertical-spread option trade."""
         sym = str(symbol or "").upper().strip()
@@ -1454,7 +1599,7 @@ class TraderCockpit:
         if not allow_after_hours and not clock["entries_allowed"]:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
 
-        # 1. Combined Drawdown hard halt (closed realized PnL + live open unrealized MTM)
+        # 1. Combined Drawdown hard halt & 2-loss 30-min Cooldown guard
         self.policy = get_trading_policy()
         today_realized = self.ledger.get_today_pnl()
         open_trades = self.ledger.get_open_trades()
@@ -1468,6 +1613,16 @@ class TraderCockpit:
                 "reason": (
                     f"DAILY_DRAWDOWN_HARD_HALT:combined_pnl_₹{combined_drawdown:.2f}<={drawdown_limit:.2f} "
                     f"(Realized: ₹{today_realized:.2f}, Unrealized: ₹{total_unrealized:.2f})"
+                ),
+            }
+
+        streak = self.ledger.get_today_loss_streak(now_dt=active_now)
+        if streak.get("cooldown_active") and not allow_cooldown_override:
+            return {
+                "status": "REJECTED",
+                "reason": (
+                    f"COOLDOWN_30M_ACTIVE:{streak['consecutive_losses']}_consecutive_losses_"
+                    f"{streak['minutes_since_last_loss']}m_ago"
                 ),
             }
 
@@ -1525,15 +1680,39 @@ class TraderCockpit:
 
         tgt_px = round_nse_tick(float(target_option)) if (target_option and float(target_option) > exec_px) else round_nse_tick(exec_px + (2.2 * risk_per_share))
 
-        # Validate spot stop loss on the right side of current spot if provided
-        if spot_stop_loss is not None:
-            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
-            live_spot = float(spot_map.get(sym) or 0.0)
-            if live_spot > 0:
-                if d_upper == "CE" and float(spot_stop_loss) >= live_spot:
-                    return {"status": "REJECTED", "reason": f"CE_SPOT_SL_{spot_stop_loss}>=SPOT_{live_spot}"}
-                if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
-                    return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
+        spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+        live_spot = float(spot_map.get(sym) or 0.0)
+        if spot_stop_loss is not None and live_spot > 0:
+            if d_upper == "CE" and float(spot_stop_loss) >= live_spot:
+                return {"status": "REJECTED", "reason": f"CE_SPOT_SL_{spot_stop_loss}>=SPOT_{live_spot}"}
+            if d_upper == "PE" and float(spot_stop_loss) <= live_spot:
+                return {"status": "REJECTED", "reason": f"PE_SPOT_SL_{spot_stop_loss}<=SPOT_{live_spot}"}
+
+        dte = effective_dte_days(t_days, now_ist=active_now)
+        real_spot = live_spot
+        vwap_val = real_spot
+        rv_daily: Optional[float] = None
+        if hasattr(self.feed, "fetch_historical_5m_bars"):
+            try:
+                hist_bars = self.feed.fetch_historical_5m_bars(sym, days=2, use_cache=True) or []
+                if len(hist_bars) >= 12:
+                    closes = [float(b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    highs = [float(b.get("high") or b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    lows = [float(b.get("low") or b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    vols = [int(b.get("volume") or 0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    if len(closes) >= 12:
+                        _, rv_ann = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows)
+                        if rv_ann > 0.04:
+                            rv_daily = round(max(0.0025, rv_ann / math.sqrt(252.0)), 6)
+                    today_iso = ref_date.strftime("%Y-%m-%d")
+                    today_c = [float(b.get("close") or 0.0) for b in hist_bars if str(b.get("date") or "").startswith(today_iso) and float(b.get("close") or 0.0) > 0]
+                    today_v = [int(b.get("volume") or 0) for b in hist_bars if str(b.get("date") or "").startswith(today_iso) and float(b.get("close") or 0.0) > 0]
+                    if today_c and sum(today_v) > 0:
+                        vwap_val = TechnicalLensEngine.calculate_vwap(today_c, today_v)
+                    elif closes and sum(vols) > 0:
+                        vwap_val = TechnicalLensEngine.calculate_vwap(closes[-75:], vols[-75:])
+            except Exception:
+                pass
 
         # 7. GPU Monte Carlo Pre-Flight Sanity Check (single-leg only; net debit spread has bounded payoff)
         mc_eval: Optional[Dict[str, Any]] = None
@@ -1546,26 +1725,21 @@ class TraderCockpit:
         elif sim is not None:
             try:
                 strike_val = parse_option_strike(long_tsym)
-
-                # Fetch real spot price for accurate moneyness simulation
-                spot_map = self.feed.fetch_spot_ltps([sym]) or {}
-                real_spot = float(spot_map.get(sym) or 0.0)
-                if real_spot <= 0.0:
-                    real_spot = strike_val if strike_val > 0.0 else 100.0
+                sim_spot = real_spot if real_spot > 0.0 else (strike_val if strike_val > 0.0 else 100.0)
                 if strike_val <= 0.0:
-                    strike_val = real_spot
-
-                dte = max(0.15, float(t_days or 1.0))
+                    strike_val = sim_spot
+                sim_vwap = vwap_val if vwap_val > 0.0 else sim_spot
                 tgt_pct = round(max(0.30, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
                 sl_pct = round(min(0.90, max(0.05, (exec_px - sl_px) / max(0.1, exec_px))), 3)
 
                 mc_res = sim.simulate(
-                    spot=real_spot,
+                    spot=sim_spot,
                     strike=strike_val,
                     option_type=d_upper,
                     days_to_expiry=dte,
                     entry_premium=exec_px,
-                    vwap=real_spot,
+                    vwap=sim_vwap,
+                    daily_vol=rv_daily,
                     lot_size=lot_size,
                     lots=int(lots),
                     target_pct=tgt_pct,
@@ -1611,6 +1785,26 @@ class TraderCockpit:
         if mc_eval is not None:
             result["monte_carlo"] = mc_eval
         if result.get("status") == "OPENED_TRADE":
+            if result.get("trade_id") and hasattr(self.ledger, "set_entry_context"):
+                try:
+                    dp = self.desk_engine.read_pulse()
+                    self.ledger.set_entry_context(
+                        int(result["trade_id"]),
+                        {
+                            "spot": real_spot or None,
+                            "vwap": vwap_val or None,
+                            "rv_daily": rv_daily,
+                            "effective_dte": dte,
+                            "spread_pct": spread_pct,
+                            "max_risk_inr": max_risk,
+                            "mc_ev_inr": (mc_eval or {}).get("expected_value_inr"),
+                            "india_vix": dp.india_vix if dp else None,
+                            "macro_regime": dp.macro_regime if dp else None,
+                            "phase": clock.get("phase"),
+                        },
+                    )
+                except Exception:
+                    pass
             append_alert("INFO", "TRADE_OPENED", f"Opened #{result.get('trade_id')} {long_tsym} @ ₹{exec_px:.2f} SL ₹{sl_px:.2f}", result)
         return result
 
@@ -1772,16 +1966,32 @@ class TraderCockpit:
         if sec:
             sec_strs = [f"{k}: {v['bias']} ({v['avg_chg_pct']:+}%, ₹{v['turnover_cr']}Cr)" for k, v in sec.items()]
             lines.append("Sectors: " + " | ".join(sec_strs))
+        live_idx = ((b.get("nse_live_indices") or {}).get("data") or [])
+        if live_idx:
+            movers = sorted(
+                [x for x in live_idx if isinstance(x, dict) and x.get("percentChange") is not None],
+                key=lambda x: abs(float(x.get("percentChange") or 0.0)),
+                reverse=True,
+            )[:5]
+            if movers:
+                lines.append(
+                    "NSE Live Sectors: "
+                    + " | ".join(f"{m.get('index', '?')} {float(m.get('percentChange') or 0.0):+.2f}%" for m in movers)
+                )
         for bucket_name, items in (("COILED_READY", b.get("coiled_ready") or []), ("FLOW_BREAKOUT", b.get("flow_breakouts") or [])):
             if items:
                 lines.append(f"-- {bucket_name} --")
                 for st in items[:4]:
                     rec = (st.get("contracts", {}).get("recommended") or [{}])[0]
                     sens = st.get("sensibull") or {}
+                    tech = st.get("technicals") or {}
+                    gex = st.get("gex_nuvama") or {}
+                    er_s = f" ER={tech.get('efficiency_ratio')}" if tech.get("efficiency_ratio") is not None else ""
+                    rviv_s = f" RV/IV={gex.get('rv_iv_ratio')}" if gex.get("rv_iv_ratio") is not None else ""
                     lines.append(
                         f"  {st['symbol']} [{st['bias']}] score={st['score']} spot={st['spot']} ({st['chg_pct']:+}%) "
-                        f"W_atr={st['technicals']['ribbon_width_atr']} Zvw={st['technicals']['z_vwap']} "
-                        f"GEX={st['gex_nuvama']['gex_regime']} Walls={sens.get('put_wall')}/{sens.get('call_wall')} "
+                        f"W_atr={tech.get('ribbon_width_atr')} Zvw={tech.get('z_vwap')}{er_s}{rviv_s} "
+                        f"GEX={gex.get('gex_regime')} Walls={sens.get('put_wall')}/{sens.get('call_wall')} "
                         f"Best={rec.get('tradingsymbol','-')} @₹{rec.get('premium','-')} (3xHurdle={rec.get('hurdle_3x_pts','-')})"
                     )
         return "\n".join(lines)
@@ -1808,15 +2018,21 @@ class TraderCockpit:
         barriers = st.get("spot_barriers", {})
         sens = st.get("sensibull") or {}
         gex = st.get("gex_nuvama") or {}
+        tech = st.get("technicals") or {}
         lines = [
             f"=== INSPECT {st.get('symbol')} ({st.get('setup_type')} | Bias={st.get('bias')} | Score={st.get('score')}) ===",
-            f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | 15m ATR: {st.get('atr_15m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | DeliveryBan: {st.get('delivery_blocked')}",
-            f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={st.get('technicals', {}).get('ribbon_width_atr')} | Z_vwap={st.get('technicals', {}).get('z_vwap')}",
-            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')})",
+            f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | 15m ATR: {st.get('atr_15m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | EffDTE: {st.get('effective_dte_days')} | DeliveryBan: {st.get('delivery_blocked')}",
+            f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={tech.get('ribbon_width_atr')} | Z_vwap={tech.get('z_vwap')} | ER={tech.get('efficiency_ratio')} | VWAP_Aligned={tech.get('vwap_aligned')}",
+            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')})",
         ]
         for c in (st.get("contracts", {}).get("recommended") or [])[:2]:
             lines.append(
                 f"  Opt {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['premium']} spread={c['spread_pct']}% IV={c['iv']} Δ={c['delta']} 1Lot=₹{c['ticket_1lot_inr']} 3xHurdle={c['hurdle_3x_pts']}pts"
+            )
+        sp = (st.get("contracts") or {}).get("vertical_spread_hint")
+        if sp and sp.get("friction_to_debit_pct") is not None:
+            lines.append(
+                f"  SpreadHint {sp['long_contract']} / -{sp['short_contract']}: netDebit=₹{sp['net_debit']} (1Lot=₹{sp['net_ticket_1lot_inr']}) 4LegFric=₹{sp.get('friction_4leg_inr')} ({sp.get('friction_to_debit_pct')}% of debit)"
             )
         return "\n".join(lines)
 

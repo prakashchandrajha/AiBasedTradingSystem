@@ -51,6 +51,7 @@ class TradingPolicy:
     graduated_trail_max_step_pct: float = 0.50
     microstructure_spread_multiple: float = 2.0
     microstructure_entry_floor_pct: float = 0.005
+    executor_poll_seconds: float = 4.0  # guardian.py --poll; drives the MC stop-fill overshoot model
 
     @property
     def external_cio_only(self) -> bool:
@@ -71,20 +72,19 @@ class TradingPolicy:
     @staticmethod
     def is_expiry_day(target_date: Any = None) -> bool:
         """
-        Determines whether the given date is an NSE expiry day.
-        Checks Tuesday (NIFTY weekly options per SEBI 2025 rule)
-        and Last Thursday of Month (Monthly F&O).
-        """
-        import calendar
-        import datetime
+        Determines whether the given date is an NSE F&O expiry day.
 
+        NSE schedule after SEBI's one-weekly-expiry-per-exchange rule:
+          - NIFTY weekly options expire every Tuesday.
+          - NIFTY / BANKNIFTY / MIDCPNIFTY and single-stock monthly F&O expire on the last Tuesday.
+        Because every last Tuesday is already a Tuesday, `weekday() == 1` covers both.
+
+        The previous last-Thursday branch belonged to the pre-2025 NSE schedule (and to BSE/Sensex,
+        which this NSE-only book does not trade). It flagged one normal Thursday each month as
+        0-DTE, forcing needless 14:55 flat + tighter expiry risk rules on real trading days.
+        """
         d = TradingPolicy._coerce_ist_date(target_date)
-        is_tue = d.weekday() == 1
-        last_day = calendar.monthrange(d.year, d.month)[1]
-        last_thu = last_day
-        while datetime.date(d.year, d.month, last_thu).weekday() != 3:
-            last_thu -= 1
-        return is_tue or (d.day == last_thu)
+        return d.weekday() == 1
 
     def get_market_close(self, on_date: Any = None) -> Tuple[int, int]:
         """Returns regular NSE F&O market close time (15:30 pre-CAS, 15:45 post-CAS cutover)."""
@@ -166,8 +166,11 @@ def get_trading_policy() -> TradingPolicy:
     graduated_max_step = float(trail_cfg.get("graduated_trail_max_step_pct", 0.50))
     micro_spread_mult = float(trail_cfg.get("microstructure_spread_multiple", 2.0))
     micro_entry_pct = float(trail_cfg.get("microstructure_entry_floor_pct", 0.005))
+    executor_poll = float(trail_cfg.get("executor_poll_seconds", 4.0))
     if atr_trail_mult <= 0 or not (0.0 < graduated_max_step <= 1.0) or micro_spread_mult < 0 or not (0.0 <= micro_entry_pct <= 0.10):
         raise PolicyError("Trading policy contains invalid trailing stop bounds")
+    if not (0.5 <= executor_poll <= 300.0):
+        raise PolicyError("executor_poll_seconds must be within 0.5..300 (guardian --poll interval)")
 
     target_venue = str(authority.get("target_venue") or "PAPER").strip().upper()
     if target_venue not in ("PAPER", "LIVE"):
@@ -202,4 +205,5 @@ def get_trading_policy() -> TradingPolicy:
         graduated_trail_max_step_pct=graduated_max_step,
         microstructure_spread_multiple=micro_spread_mult,
         microstructure_entry_floor_pct=micro_entry_pct,
+        executor_poll_seconds=executor_poll,
     )

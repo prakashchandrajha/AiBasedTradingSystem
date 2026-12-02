@@ -32,7 +32,7 @@ case "$cmd" in
       echo "Guardian already running (PID $(cat "$PID_FILE"))."
       exit 0
     fi
-    nohup "$PYTHON_BIN" "$ROOT_DIR/execution/guardian.py" ${1+"$@"} > "$LOG_FILE" 2>&1 &
+    nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" ${1+"$@"} > "$LOG_FILE" 2>&1 &
     pid=$!
     echo "$pid" > "$PID_FILE"
     sleep 1
@@ -109,13 +109,30 @@ PY
     exec "$PYTHON_BIN" "$ROOT_DIR/execution/screener_bridge.py"
     ;;
 
+  selftest)
+    # One command that proves the base: invariants, tape harness, EV parity, full suite.
+    rc=0
+    echo "== 1/3 tape (4 s microstructure harness) =="
+    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --selfcheck || rc=1
+    echo "== 2/3 executor EV parity (guardian grid) =="
+    "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
+    echo "== 3/3 test suite =="
+    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests/test_ai_trader_system.py" -q || rc=1
+    if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
+    echo "SELFTEST OK"
+    ;;
+
+  tape-report)
+    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --report "$RUNTIME_DIR/tape/$(ls -1t "$RUNTIME_DIR/tape" 2>/dev/null | grep '^tape_.*\.db$' | head -1)" ${1+"$@"}
+    ;;
+
   clean)
     rm -f "$RUNTIME_DIR/cockpit_briefing.json" "$RUNTIME_DIR/morning_prep.json" "$RUNTIME_DIR/nse_movers_cache.json"
     echo "Cleared cached briefing/prep files in $RUNTIME_DIR (SQLite ledger & armed triggers preserved)."
     ;;
 
   *)
-    echo "Usage: $0 {start|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|screener-server|clean}"
+    echo "Usage: $0 {start|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
     exit 1
     ;;
 esac

@@ -232,6 +232,32 @@ class DeskTelemetryEngine:
                 logger.debug("Bridge open positions fallback note: %s", exc)
         return symbols
 
+    @staticmethod
+    def _extract_macro_fields(raw_data: Dict[str, Any]) -> Tuple[float, float, float, str, float]:
+        """Extracts `(vix, nifty, bnf, regime, conf)` from nested Desk schema with legacy flat fallback."""
+        macro_tide = raw_data.get("macro_tide") if isinstance(raw_data.get("macro_tide"), dict) else {}
+        nifty_tide = macro_tide.get("NIFTY") if isinstance(macro_tide.get("NIFTY"), dict) else {}
+        bnf_tide = macro_tide.get("BANKNIFTY") if isinstance(macro_tide.get("BANKNIFTY"), dict) else {}
+        vix_tide = macro_tide.get("INDIA_VIX") if isinstance(macro_tide.get("INDIA_VIX"), dict) else {}
+        frontier = raw_data.get("frontier") if isinstance(raw_data.get("frontier"), dict) else {}
+
+        # NEVER default VIX to a hardcoded 14.5: a silent fake number is worse than an offline flag.
+        vix = float(vix_tide.get("ltp") or raw_data.get("india_vix") or raw_data.get("vix") or 0.0)
+        nifty = float(
+            nifty_tide.get("spot") or raw_data.get("nifty_ltp") or raw_data.get("nifty") or raw_data.get("spot") or 0.0
+        )
+        bnf = float(
+            bnf_tide.get("spot") or raw_data.get("banknifty_ltp") or raw_data.get("banknifty") or raw_data.get("bnf_spot") or 0.0
+        )
+        regime = str(
+            frontier.get("regime")
+            or raw_data.get("macro_regime")
+            or raw_data.get("regime")
+            or ("UNKNOWN_OFFLINE" if vix <= 0.0 else "NEUTRAL")
+        ).upper()
+        conf = float(raw_data.get("macro_confidence", raw_data.get("confidence", 0.0)) or 0.0)
+        return vix, nifty, bnf, regime, conf
+
     def _pulse_from_bridge(self, now: float) -> Optional[DeskPulse]:
         """Reads live/cached Desk telemetry via common.connector.DeskBridge when pulse file is absent."""
         if self.bridge is None or not hasattr(self.bridge, "get_market_pulse"):
@@ -263,11 +289,11 @@ class DeskTelemetryEngine:
             age = age_ts
             is_fresh = age <= self.max_pulse_age_seconds
 
-        vix = float(raw_data.get("india_vix", raw_data.get("vix", 14.5)) or 14.5)
-        nifty = float(raw_data.get("nifty_ltp", raw_data.get("spot", 0.0)) or 0.0)
-        bnf = float(raw_data.get("banknifty_ltp", raw_data.get("bnf_spot", 0.0)) or 0.0)
-        regime = str(raw_data.get("macro_regime", raw_data.get("regime", "NEUTRAL")) or "NEUTRAL").upper()
-        conf = float(raw_data.get("macro_confidence", raw_data.get("confidence", 0.0)) or 0.0)
+        vix, nifty, bnf, regime, conf = self._extract_macro_fields(raw_data)
+        # A zero/absent VIX from a "fresh" bridge means the schema was unreadable -> fail closed.
+        if vix <= 0.0:
+            is_fresh = False
+            age = float("inf")
         vix_regime, is_vix_viable = self._classify_vix(vix)
         return DeskPulse(
             timestamp=ts,
@@ -332,11 +358,11 @@ class DeskTelemetryEngine:
             age = max(0.0, round(now - ts, 3))
             is_fresh = age <= self.max_pulse_age_seconds
 
-            vix = float(raw_data.get("india_vix", raw_data.get("vix", 14.5)))
-            nifty = float(raw_data.get("nifty_ltp", raw_data.get("nifty", 0.0)))
-            bnf = float(raw_data.get("banknifty_ltp", raw_data.get("banknifty", 0.0)))
-            regime = str(raw_data.get("macro_regime", raw_data.get("regime", "NEUTRAL"))).upper()
-            conf = float(raw_data.get("macro_confidence", raw_data.get("confidence", 0.0)))
+            vix, nifty, bnf, regime, conf = self._extract_macro_fields(raw_data)
+            # A missing VIX must never masquerade as a live 14.5 reading.
+            if vix <= 0.0:
+                is_fresh = False
+                age = float("inf")
 
             vix_regime, is_vix_viable = self._classify_vix(vix)
 

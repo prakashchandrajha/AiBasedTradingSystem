@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
-from greeks_gex import FrontierAnalyticsEngine
+from greeks_gex import FrontierAnalyticsEngine, effective_dte_days
 from live_kite_feed import LiveKiteFeed
 from paper_ledger import AIPaperLedger
 from technical_lens import TechnicalLensEngine
@@ -207,35 +207,61 @@ class BaseExecutionBroker(ABC):
         self,
         trade: Dict[str, Any],
         spot_px: float,
+        quotes: Optional[Dict[str, Any]] = None,
     ) -> float:
-        """Estimates absolute option delta (or net vertical spread delta) via Black-Scholes."""
+        """Estimates absolute option delta (or net vertical spread delta) via live-IV Black-Scholes."""
         long_sym = str(trade.get("symbol") or "").upper()
         short_sym = str(trade.get("short_contract") or "").upper() or None
         is_ce = "PE" not in str(trade.get("direction") or "CE").upper()
+        opt_type = "CE" if is_ce else "PE"
         strike_long = parse_option_strike(long_sym)
 
         if spot_px <= 0 or strike_long <= 0:
             return 0.20 if short_sym else 0.50
 
-        dte_days = 2.0
+        dte_days = effective_dte_days(2.0)
         if hasattr(self.feed, "get_symbol_meta"):
             try:
                 meta = self.feed.get_symbol_meta(str(trade.get("underlying") or "")) or {}
                 if meta.get("dte_days") is not None:
-                    dte_days = max(0.15, float(meta["dte_days"]))
+                    dte_days = effective_dte_days(float(meta["dte_days"]))
             except Exception:
                 pass
 
+        q_map = quotes or {}
+        lq = q_map.get(long_sym) or {}
+        long_px = float(lq.get("mark") or lq.get("ltp") or lq.get("bid") or 0.0)
+        if long_px <= 0.0 and not short_sym:
+            long_px = float(trade.get("entry_price") or 0.0)
+        iv_long = FrontierAnalyticsEngine.solve_effective_iv(
+            market_price=long_px,
+            spot=spot_px,
+            strike=strike_long,
+            dte=dte_days,
+            option_type=opt_type,
+            default_iv=0.14,
+        )
+
         greeks_long = FrontierAnalyticsEngine.calculate_greeks(
-            spot=spot_px, strike=strike_long, dte=dte_days, iv=0.18
+            spot=spot_px, strike=strike_long, dte=dte_days, iv=iv_long
         )
         delta_long = abs(greeks_long.delta_call if is_ce else greeks_long.delta_put)
 
         if short_sym:
             strike_short = parse_option_strike(short_sym)
             if strike_short > 0:
+                sq = q_map.get(short_sym) or {}
+                short_px = float(sq.get("mark") or sq.get("ltp") or sq.get("ask") or trade.get("short_entry_price") or 0.0)
+                iv_short = FrontierAnalyticsEngine.solve_effective_iv(
+                    market_price=short_px,
+                    spot=spot_px,
+                    strike=strike_short,
+                    dte=dte_days,
+                    option_type=opt_type,
+                    default_iv=iv_long,
+                )
                 greeks_short = FrontierAnalyticsEngine.calculate_greeks(
-                    spot=spot_px, strike=strike_short, dte=dte_days, iv=0.18
+                    spot=spot_px, strike=strike_short, dte=dte_days, iv=iv_short
                 )
                 delta_short = abs(greeks_short.delta_call if is_ce else greeks_short.delta_put)
                 return round(max(0.05, min(0.95, abs(delta_long - delta_short))), 3)
@@ -276,7 +302,7 @@ class BaseExecutionBroker(ABC):
         underlying = str(trade.get("underlying") or "")
 
         spot_px, atr_15m = self._resolve_spot_and_atr_15m(underlying)
-        delta_eff = self._estimate_effective_delta(trade, spot_px)
+        delta_eff = self._estimate_effective_delta(trade, spot_px, quotes=q_map)
 
         if atr_15m > 0:
             option_atr_15m = round(max(spread_width, atr_15m * delta_eff), 2)

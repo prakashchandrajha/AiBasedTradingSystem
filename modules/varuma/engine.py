@@ -322,7 +322,7 @@ class VarumaEngine:
         Path("/home/vvd/prakash/Trading-System/common/data/by_date"),
     ]
 
-    DEFAULT_AI_RUNTIME = Path("/home/vvd/prakash/AI-Trading/ai/runtime")
+    DEFAULT_AI_RUNTIME = Path(__file__).resolve().parents[2] / "execution" / "runtime"
 
     def __init__(
         self,
@@ -347,11 +347,24 @@ class VarumaEngine:
         self.today_event_blacklist: Set[str] = {s.upper() for s in today_event_blacklist} if today_event_blacklist else set()
 
     def find_latest_trading_date(self) -> str:
-        """Finds the most recent available trading date across registered data roots."""
+        """Finds the most recent date with REAL premarket data (nse/premarket.json).
+
+        A by_date/<date>/ directory that merely exists (tape/inputs only, no nse/) is NOT
+        a valid trading-date signal: selecting it silently freezes Varuma on a stale
+        pre-open snapshot from days ago. """
         for root in self.data_roots:
             if not root.exists():
                 continue
-            date_dirs = sorted([d.name for d in root.iterdir() if d.is_dir() and len(d.name) == 10], reverse=True)
+            date_dirs = sorted(
+                (
+                    d.name
+                    for d in root.iterdir()
+                    if d.is_dir()
+                    and len(d.name) == 10
+                    and ((d / "nse" / "premarket.json").exists() or (d / "premarket.json").exists())
+                ),
+                reverse=True,
+            )
             if date_dirs:
                 return date_dirs[0]
         return datetime.now(IST).strftime("%Y-%m-%d")
@@ -565,6 +578,12 @@ class VarumaEngine:
         Returns top coiled candidates partitioned into bullish and bearish hopper pools.
         """
         dt = target_date or self.find_latest_trading_date()
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        # Stale snapshot: the newest premarket.json on disk predates today (e.g. 2026-12-01/nse/ never
+        # materialized). Gap/ATO fields from an old pre-open snapshot are meaningless for today,
+        # so the live NSE MCP Call Auction fallback must be permitted even if stale-file
+        # candidates exist.
+        stale_snapshot = str(dt) != today_str
         premarket_data, analysis_data, intel_data = self.load_premarket_files(dt)
 
         macro_bias_info = analysis_data.get("bias", {})
@@ -702,8 +721,10 @@ class VarumaEngine:
                     )
                 )
 
-        # Fallback if candidates empty: query live Official NSE MCP Call Auction stocks when permitted
-        if not candidates and kwargs.get("allow_live_call_auction", False) and self.mcp_client is not None:
+        # Fallback if candidates empty (or snapshot is stale): query live Official NSE MCP Call
+        # Auction stocks. Stale dates ALWAYS qualify so today's real pre-open flow is used.
+        live_auction_allowed = bool(kwargs.get("allow_live_call_auction", False)) or stale_snapshot
+        if self.mcp_client is not None and live_auction_allowed and (not candidates or stale_snapshot):
             try:
                 auc_res = self.mcp_client.get_call_auction(limit=30)
                 stocks = auc_res.get("stocks") if isinstance(auc_res, dict) else []

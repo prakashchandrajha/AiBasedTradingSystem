@@ -26,7 +26,7 @@ class TechnicalIndicators:
     trend_regime: str            # "BULLISH_TREND_ALIGNMENT", "BEARISH_TREND_ALIGNMENT", "CHOP_OR_DIVERGENT"
     is_above_vwap: bool
     is_golden_ema_cross: bool    # 9 EMA > 40 EMA
-    is_overextended: bool        # |vwap_distance_pct| > 2.5% or |z_vwap| > 3.0
+    is_overextended: bool        # |vwap_distance_pct| > 2.5% or |z_vwap| > 3.2
     technical_conviction: float  # 0.0 to 1.0
     ema_20: float = 0.0
     is_triple_ribbon_bull: bool = False  # 9 EMA > 20 EMA > 40 EMA
@@ -37,6 +37,7 @@ class TechnicalIndicators:
     z_vwap: float = 0.0
     ribbon_spread_atr: float = 0.0
     ema_20_slope_atr: float = 0.0
+    efficiency_ratio: float = 0.0
     ema_20_series: List[float] = field(default_factory=list)
 
 
@@ -302,6 +303,14 @@ class TechnicalLensEngine:
         ribbon_spread_atr = round((ema_9 - ema_40) / atr_safe, 2) if atr_safe > 0 else 0.0
         ema20_slope = ((ema20_series[-1] - ema20_series[-6]) / atr_safe) if len(ema20_series) >= 6 else 0.0
 
+        # 12-bar (~60 min) Kaufman Efficiency Ratio: net move / total path length in [0, 1]
+        eff_ratio = 0.0
+        if len(price_history) >= 6:
+            win = price_history[-min(len(price_history), 13) :]
+            net_move = abs(float(win[-1]) - float(win[0]))
+            path_len = sum(abs(float(win[i]) - float(win[i - 1])) for i in range(1, len(win)))
+            eff_ratio = round(min(1.0, net_move / path_len), 3) if path_len > 1e-6 else 0.0
+
         is_above_vwap = current_price > vwap
         is_golden_cross = ema_9 > ema_40
         is_triple_bull = ema_9 > ema_20 > ema_40
@@ -340,6 +349,7 @@ class TechnicalLensEngine:
             z_vwap=z_vwap,
             ribbon_spread_atr=ribbon_spread_atr,
             ema_20_slope_atr=round(ema20_slope, 2),
+            efficiency_ratio=eff_ratio,
             ema_20_series=ema20_series,
         )
 

@@ -212,17 +212,30 @@ class SensibullEngine:
         # Resolve ATM Strike
         atm_strike_obj = min(chain, key=lambda s: abs(s.strike - spot_price))
 
-        # Walls Detection
-        call_wall_obj = max(chain, key=lambda s: s.call_oi)
-        put_wall_obj = max(chain, key=lambda s: s.put_oi)
-
-        # Headroom normalized by ATR
+        # Directional Wall Detection: Call Wall sits AT/ABOVE spot; Put Wall sits AT/BELOW spot.
+        # Taking max(chain) across all strikes causes a breached ITM wall behind spot to read negative headroom.
         effective_atr = max(atr_5m, 0.001 * spot_price)
-        call_headroom_pts = call_wall_obj.strike - spot_price
-        put_headroom_pts = spot_price - put_wall_obj.strike
+        calls_above = [s for s in chain if s.strike >= spot_price]
+        puts_below = [s for s in chain if s.strike <= spot_price]
 
-        call_headroom_atr = round(call_headroom_pts / effective_atr, 2)
-        put_headroom_atr = round(put_headroom_pts / effective_atr, 2)
+        call_wall_obj = max(calls_above, key=lambda s: s.call_oi) if calls_above else None
+        put_wall_obj = max(puts_below, key=lambda s: s.put_oi) if puts_below else None
+
+        call_wall_strike = call_wall_obj.strike if call_wall_obj is not None else 0.0
+        put_wall_strike = put_wall_obj.strike if put_wall_obj is not None else 0.0
+        call_wall_oi = call_wall_obj.call_oi if call_wall_obj is not None else 0
+        put_wall_oi = put_wall_obj.put_oi if put_wall_obj is not None else 0
+
+        call_headroom_atr = (
+            round((call_wall_strike - spot_price) / effective_atr, 2)
+            if call_wall_obj is not None
+            else 9.99
+        )
+        put_headroom_atr = (
+            round((spot_price - put_wall_strike) / effective_atr, 2)
+            if put_wall_obj is not None
+            else 9.99
+        )
 
         # Max Pain & Weighting
         max_pain_strike, mp_weight = self.calculate_max_pain(chain, dte=dte)
@@ -307,10 +320,10 @@ class SensibullEngine:
             symbol=symbol.upper(),
             underlying_price=round(spot_price, 2),
             atm_strike=atm_strike_obj.strike,
-            call_wall_strike=call_wall_obj.strike,
-            put_wall_strike=put_wall_obj.strike,
-            call_wall_oi=call_wall_obj.call_oi,
-            put_wall_oi=put_wall_obj.put_oi,
+            call_wall_strike=call_wall_strike,
+            put_wall_strike=put_wall_strike,
+            call_wall_oi=call_wall_oi,
+            put_wall_oi=put_wall_oi,
             call_wall_headroom_atr=call_headroom_atr,
             put_wall_headroom_atr=put_headroom_atr,
             max_pain_strike=max_pain_strike,
@@ -330,5 +343,7 @@ class SensibullEngine:
                 "put_spread_pct": round(pe_spread_pct, 2),
                 "call_oi_lots": atm_strike_obj.call_oi // lot_size,
                 "put_oi_lots": atm_strike_obj.put_oi // lot_size,
+                "call_wall_present": call_wall_obj is not None,
+                "put_wall_present": put_wall_obj is not None,
             },
         )

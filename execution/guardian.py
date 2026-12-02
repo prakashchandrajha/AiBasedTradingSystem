@@ -103,12 +103,49 @@ def _collect_contracts_for_trades_and_triggers(
     return list(dict.fromkeys(opt_syms)), list(dict.fromkeys(spot_syms))
 
 
+def _record_tape(
+    tape: Any,
+    trades: List[Dict[str, Any]],
+    quotes: Dict[str, Any],
+    spot_ltps: Dict[str, Any],
+    ts: float,
+) -> None:
+    """Appends the 4 s microstructure sample. Must never disturb the safety loop.
+
+    The tape is the only high-frequency record this system keeps; it costs one SQLite insert
+    per underlying per poll and needs no extra API call (the quotes are already in hand).
+    """
+    if tape is None:
+        return
+    try:
+        by_underlying: Dict[str, Dict[str, Any]] = {}
+        for t in trades:
+            u = str(t.get("underlying") or "").upper()
+            if not u or u in by_underlying:
+                continue
+            by_underlying[u] = quotes.get(str(t.get("symbol") or "").upper()) or {}
+        for sym, spot_px in (spot_ltps or {}).items():
+            q = by_underlying.get(str(sym).upper()) or {}
+            tape.tick(
+                str(sym),
+                ts,
+                spot=float(spot_px) if spot_px else None,
+                bid=q.get("bid"),
+                ask=q.get("ask"),
+                ltp=q.get("ltp"),
+                oi=q.get("oi"),
+            )
+    except Exception:
+        pass
+
+
 def run_guardian_cycle(
     cockpit: TraderCockpit,
     now_ist: Optional[datetime] = None,
     now_ts: Optional[float] = None,
     trigger_path: Optional[Path] = None,
     refresh_briefing: bool = False,
+    tape: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Executes one non-discretionary Guardian cycle."""
     now_dt = now_ist or datetime.now(timezone.utc).astimezone(IST)
@@ -121,6 +158,7 @@ def run_guardian_cycle(
     opt_syms, spot_syms = _collect_contracts_for_trades_and_triggers(open_trades, active_triggers)
     quotes = cockpit.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
     spot_ltps = cockpit.feed.fetch_spot_ltps(spot_syms) if spot_syms else {}
+    _record_tape(tape, open_trades, quotes, spot_ltps, ts)   # 4 s tape, fail-safe, no API cost
 
     exits: List[Dict[str, Any]] = []
 
@@ -150,6 +188,17 @@ def run_guardian_cycle(
         direction = str(trade["direction"]).upper()
 
         mark, short_mark = resolve_trade_mark_from_quotes(trade, quotes)
+        if mark > 0 and hasattr(cockpit.ledger, "update_trade_excursion"):
+            try:
+                cockpit.ledger.update_trade_excursion(
+                    trade_id=tid,
+                    mark=mark,
+                    entry_price=float(trade.get("entry_price") or 0.0),
+                    prev_max=trade.get("max_mark_seen"),
+                    prev_min=trade.get("min_mark_seen"),
+                )
+            except Exception:
+                pass
 
         live_spot = float(spot_ltps.get(sym) or 0.0)
         exit_code: Optional[str] = None
@@ -254,18 +303,32 @@ def run_guardian_loop(
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
+    # 4 s microstructure tape. Optional and fail-safe: a storage problem must never stop a stop-loss.
+    tape = None
+    try:
+        from tape import TapeRecorder
+
+        tape = TapeRecorder(RUNTIME_DIR / "tape", flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
+    except Exception:
+        tape = None
+
     last_briefing_ts = 0.0
     try:
         while not stop_requested:
             now_ts = time.time()
             should_refresh = (now_ts - last_briefing_ts) >= max(5.0, briefing_interval_seconds)
-            run_guardian_cycle(cockpit, refresh_briefing=should_refresh)
+            run_guardian_cycle(cockpit, refresh_briefing=should_refresh, tape=tape)
             if should_refresh:
                 last_briefing_ts = now_ts
             if once:
                 break
             time.sleep(max(1.0, poll_seconds))
     finally:
+        if tape is not None:
+            try:
+                tape.close()
+            except Exception:
+                pass
         if screener_srv is not None:
             screener_srv.stop()
 

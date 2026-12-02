@@ -1,14 +1,23 @@
 # 01 — PRE-MARKET PROTOCOL (08:30 – 09:25 IST)
 
 **Authority:** `EXTERNAL_CIO_ONLY` — AI decides entries, holds, trails, and exits; Cockpit/Broker/Guardian validate, route, and enforce 4s hard safety floors.  
-**SSOT Rule:** Numeric caps (`demat_budget_inr`, `max_single_trade_risk_inr`, `max_concurrent_positions`, `daily_loss_limit_inr`, `eod_square_off`) live in `execution/strategy.yaml` — always read live via `get_trading_authority()`. Use `python3 execution/reset_budget.py --capital <INR> [--reset-ledger]` if refilling/resetting session ledger (`ARCHIVED`).
+**SSOT Rule:** Numeric caps live in `execution/strategy.yaml` — always read live via `get_trading_authority()`: `demat_budget_inr`, `max_single_trade_risk_inr`, `max_concurrent_positions`, `executor_poll_seconds`, `hard_eod_square_off`. The ₹ daily halt (`daily_loss_limit_inr`) is **derived** (`daily_drawdown_hard_halt_pct × demat_budget_inr`), never a hand-edited number. Use `python3 execution/reset_budget.py --capital <INR> [--reset-ledger]` if refilling/resetting session ledger (`ARCHIVED`).
+
+---
+
+## 0. BASE INTEGRITY — WHAT YOUR EVIDENCE RESTS ON (once per session)
+
+- **One-command gate:** `./run_trader.sh selftest` = 3 stages: 4 s tape harness (`execution/tape.py --selfcheck`), executor EV parity (`execution/ev_parity.py --poll 4` -> `AGREE` twice), and `tests/test_ai_trader_system.py`. A failed stage means the base is broken: do not size on its numbers until it passes.
+- **Executor grid, not a market property:** `guardian.py --poll` (default `4.0` s) polls and sends **market** orders; it never rests an SL-L. `strategy.yaml: executor_poll_seconds` must equal that `--poll`, because `mcuda` prices the stop fill for a *polled* executor (`sqrt(poll/bar)` overshoot). If `--poll 4` runs while the yaml says `300`, the MC assumes a fill at the 5 m low and overstates losses ~2–3×.
+- **MC input honesty:** `TradeCockpit` derives `daily_vol` from today's intraday realized variance (15 m RV scaled by `√252`), falling back to 15/75-bar closes when today has no bars. `calib.json` is produced by `python3 claude_files/desk_calibrate.py --csv <5-min CSV> --save calib.json`, but **no production module reads it yet** — so `expected_value_inr` / `p_win_target` are trustworthy for *ranking candidates*, not as absolute rupee forecasts.
+- **Tape:** guardian appends every poll to `execution/runtime/tape/tape_<date>.db`. `./run_trader.sh tape-report` scores the detector per session (mean AUC ± spread, advisory under 20 sessions). AUC ≈ 0.5 = no measured edge yet.
 
 ---
 
 ## 1. PRE-FLIGHT SYSTEM CHECKS (08:30 – 09:00 IST)
 
 - **One-shot health check:** Run `./run_trader.sh preflight` (`execution/cio_helper.py preflight`) -> verifies `.kite_session` (`valid=True`, `is_today=True`), Guardian & `:8776` Screener bridge, CUDA GPU, active `ARMED` triggers, `EXTERNAL_CIO_ONLY` authority, venue, and budget limits in one shot.
-- If Guardian is `STOPPED`: start with `./run_trader.sh start` (hosts `guardian.py` + `:8776` Screener bridge + ~15s briefing refresh; preserves morning `oi_baseline_<date>.json` when booted before `09:20`).
+- If Guardian is `STOPPED`: start with `./run_trader.sh start [--poll 4.0]` (hosts `guardian.py` + `:8776` Screener bridge + ~15 s `cockpit_briefing.json` refresh + the 4 s tape recorder). `oi_baseline_<date>.json` is persisted by `execution/live_kite_feed.py`, not by boot order — if it is missing, every `change_oi` degrades to session-relative noise.
 - If stale triggers remain from an earlier session: clear them via MCP `cancel_trigger()`.
 
 ---

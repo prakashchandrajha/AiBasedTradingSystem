@@ -360,7 +360,12 @@ class LiveKiteFeed:
         return ohlcv["closes"], ohlcv["volumes"]
 
     def fetch_historical_5m_bars(self, symbol: str, days: int = 25, use_cache: bool = True) -> List[Dict[str, Any]]:
-        """Fetches multi-day 5m OHLCV bars for non-curve-fit out-of-sample Logic Testing."""
+        """Fetches multi-day 5m OHLCV bars for non-curve-fit out-of-sample Logic Testing.
+
+        Intraday-staleness fix: a cache file is only valid for CACHE_TTL_S (60s) once it
+        contains today's partial session bars. Previously the first call of the day froze
+        a 09:20 snapshot that inspect_symbol / sl-audit reused for the entire session.
+        """
         meta = self.get_symbol_meta(symbol)
         if not meta or not meta.get("spot_token"):
             return []
@@ -368,15 +373,24 @@ class LiveKiteFeed:
         cache_dir = AI_DIR / "runtime" / "history_cache"
         today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
         cache_file = cache_dir / f"{meta['symbol']}_{days}d_{today_str}.json"
+        CACHE_TTL_S = 60.0
+        cached_bars: Optional[List[Dict[str, Any]]] = None
         if use_cache and cache_file.exists():
             try:
-                return json.loads(cache_file.read_text(encoding="utf-8"))
+                cached_bars = json.loads(cache_file.read_text(encoding="utf-8"))
             except Exception:
-                pass
+                cached_bars = None
+        if use_cache and cached_bars is not None:
+            try:
+                cache_age_s = time.time() - cache_file.stat().st_mtime
+            except OSError:
+                cache_age_s = float("inf")
+            if cache_age_s <= CACHE_TTL_S:
+                return cached_bars
 
         kite = self._ensure_kite()
         if kite is None:
-            return []
+            return cached_bars or []
 
         try:
             now_ist = datetime.datetime.now(IST)
@@ -397,9 +411,11 @@ class LiveKiteFeed:
             if out and use_cache:
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 cache_file.write_text(json.dumps(out), encoding="utf-8")
-            return out
+                return out
+            # Empty intraday refetch: serve previous cache rather than blanking callers.
+            return out if out else (cached_bars or [])
         except Exception:
-            return []
+            return cached_bars or []
 
     def fetch_live_market_breadth(self, universe: List[str]) -> Dict[str, Any]:
         """
@@ -520,7 +536,8 @@ class LiveKiteFeed:
                 return None
 
             spot_price = float(sq["last_price"])
-            vwap_live = float(sq.get("average_price") or spot_price)
+            raw_avg_px = float(sq.get("average_price") or 0.0)
+            vwap_live = raw_avg_px if raw_avg_px > 0 else spot_price
             prev_close = float((sq.get("ohlc") or {}).get("close") or spot_price)
             spot_vol_today = int(sq.get("volume", 0) or 0)
             spot_buy_q = int(sq.get("buy_quantity", 0) or 0)
@@ -619,6 +636,25 @@ class LiveKiteFeed:
             self._save_baseline_oi()
 
         ohlcv = self._fetch_spot_5m_ohlcv(spot_sym, meta.get("spot_token"), days=5)
+        if raw_avg_px <= 0 and ohlcv["closes"] and ohlcv["timestamps"]:
+            # Kite's average_price is missing (pre-open / illiquid spot token): rebuild session VWAP
+            # as a true volume-weighted sum of today's 5m typical prices. A plain mean of bars is NOT
+            # VWAP: it over-weights quiet 5m buckets and shifts z_vwap / VWAP-alignment decisions.
+            today_pfx = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+            n_bars = min(len(ohlcv["closes"]), len(ohlcv["timestamps"]), len(ohlcv["volumes"]))
+            tp_vol = [
+                (
+                    (ohlcv["highs"][i] + ohlcv["lows"][i] + ohlcv["closes"][i]) / 3.0,
+                    max(0, int(ohlcv["volumes"][i])),
+                )
+                for i in range(n_bars)
+                if str(ohlcv["timestamps"][i]).startswith(today_pfx) and ohlcv["closes"][i] > 0
+            ]
+            tot_vol = sum(v for _, v in tp_vol)
+            if tp_vol and tot_vol > 0:
+                vwap_live = round(sum(tp * v for tp, v in tp_vol) / tot_vol, 2)
+            elif tp_vol:
+                vwap_live = round(sum(tp for tp, _ in tp_vol) / len(tp_vol), 2)
         return LiveMarketSnapshot(
             symbol=sym,
             spot_symbol=spot_sym,

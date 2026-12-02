@@ -1117,3 +1117,285 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     pre = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
     assert "[COOLDOWN_30M_ACTIVE]" in pre["formatted_text"]
 
+
+# ==============================================================================
+# 7. Priority 1 & 2 Regression Suite (Dec 2026 Audit Fixes)
+# ==============================================================================
+
+def test_desk_nested_schema_no_fake_vix_and_varuma_premarket_check(tmp_path: Path) -> None:
+    from modules.desk.engine import DeskTelemetryEngine
+    from modules.varuma.engine import VarumaEngine
+
+    # 1. Nested macro_tide / frontier parsing without fake 14.5 VIX
+    nested_pulse = {
+        "status": "OK",
+        "timestamp": time.time(),
+        "macro_tide": {
+            "INDIA_VIX": {"ltp": 16.35},
+            "NIFTY": {"spot": 25812.5},
+            "BANKNIFTY": {"spot": 63510.0},
+        },
+        "frontier": {"regime": "BEARISH_MOMENTUM"},
+        "macro_confidence": 0.81,
+    }
+    pfile = tmp_path / "pulse.json"
+    pfile.write_text(json.dumps(nested_pulse), encoding="utf-8")
+    eng_file = DeskTelemetryEngine(pulse_path=pfile, master_db_path=tmp_path / "no.db")
+    res_f = eng_file.read_pulse(now_timestamp=nested_pulse["timestamp"] + 1.0)
+    assert res_f.is_fresh is True
+    assert res_f.india_vix == 16.35
+    assert res_f.nifty_ltp == 25812.5
+    assert res_f.banknifty_ltp == 63510.0
+    assert res_f.macro_regime == "BEARISH_MOMENTUM"
+
+    # Missing VIX in file must fail closed (is_fresh=False, india_vix=0.0), NEVER fake 14.5
+    pfile_bad = tmp_path / "pulse_bad.json"
+    pfile_bad.write_text(json.dumps({"timestamp": time.time(), "nifty_ltp": 25000.0}), encoding="utf-8")
+    eng_bad = DeskTelemetryEngine(pulse_path=pfile_bad, master_db_path=tmp_path / "no.db")
+    res_bad = eng_bad.read_pulse()
+    assert res_bad.is_fresh is False
+    assert res_bad.india_vix == 0.0
+
+    # 2. Varuma find_latest_trading_date must skip tape-only dirs without nse/premarket.json
+    root = tmp_path / "by_date"
+    (root / "2026-12-01" / "tape").mkdir(parents=True)
+    (root / "2026-11-28" / "nse").mkdir(parents=True)
+    (root / "2026-11-28" / "nse" / "premarket.json").write_text("{}", encoding="utf-8")
+    v = VarumaEngine(data_roots=[root], ai_runtime_dir=tmp_path / "rt")
+    assert v.find_latest_trading_date() == "2026-11-28"
+
+
+def test_sensibull_nuvama_directional_walls_live_iv_and_0dte(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cio_helper
+    from greeks_gex import FrontierAnalyticsEngine, effective_dte_days
+    from modules.sensibull.engine import OptionStrikeData as SOpt, SensibullEngine
+    from execution.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
+
+    # 1. Sensibull + Nuvama: huge call_oi ITM below spot (25700) must NOT invert Call Wall below spot (25800)
+    s_chain = [
+        SOpt(strike=25700.0, call_oi=9_000_000, put_oi=300_000, call_ltp=150.0, put_ltp=25.0, call_bid=149.0, call_ask=151.0, put_bid=24.5, put_ask=25.5),
+        SOpt(strike=25800.0, call_oi=500_000, put_oi=2_500_000, call_ltp=80.0, put_ltp=75.0, call_bid=79.5, call_ask=80.5, put_bid=74.5, put_ask=75.5, call_change_oi=-100000, put_change_oi=200000),
+        SOpt(strike=25950.0, call_oi=3_200_000, put_oi=400_000, call_ltp=24.0, put_ltp=175.0, call_bid=23.5, call_ask=24.5, put_bid=174.0, put_ask=176.0),
+    ]
+    sens = SensibullEngine().analyze("NIFTY", spot_price=25800.0, chain=s_chain, lot_size=65, atr_5m=30.0, dte=0.5, spot_px_chg=10.0)
+    assert sens is not None
+    assert sens.call_wall_strike == 25950.0
+    assert sens.put_wall_strike == 25800.0
+    assert sens.call_wall_headroom_atr > 0.0
+
+    n_chain = [
+        NOpt(strike=25700.0, call_oi=9_000_000, put_oi=300_000, call_ltp=150.0, put_ltp=25.0),
+        NOpt(strike=25800.0, call_oi=500_000, put_oi=2_500_000, call_ltp=80.0, put_ltp=75.0),
+        NOpt(strike=25950.0, call_oi=3_200_000, put_oi=400_000, call_ltp=24.0, put_ltp=175.0),
+    ]
+    nuv = NuvamaOptionsEngine.analyze(underlying_price=25800.0, chain=n_chain, symbol="NIFTY", dte=0.5)
+    assert nuv.call_wall_strike == 25950.0
+    assert nuv.put_wall_strike == 25800.0
+    assert nuv.trade_recommendation == "STAND_ASIDE"
+    assert all(k["call_buildup"] == "Unavailable (No PrevClose)" for k in nuv.key_strikes)
+
+    # 2. effective_dte_days preserves 0-DTE decay instead of converting 0 -> 1.0 or 2.0
+    dt_open = datetime(2026, 12, 1, 9, 45, tzinfo=IST)
+    dt_late = datetime(2026, 12, 1, 15, 0, tzinfo=IST)
+    assert 0.85 <= effective_dte_days(0, now_ist=dt_open) <= 0.95
+    assert 0.05 <= effective_dte_days(0, now_ist=dt_late) <= 0.12
+
+    # 3. Live IV solver recovers elevated option IV instead of assuming 0.18
+    iv_solved = FrontierAnalyticsEngine.solve_effective_iv(
+        market_price=120.0, spot=25800.0, strike=25800.0, dte=1.0, option_type="CE"
+    )
+    assert iv_solved >= 0.20
+
+    # 4. run_sl_audit handles 0-DTE cleanly via mocked cockpit
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=dt_late)
+    cockpit.feed.expiry = "2026-12-01"
+    cockpit.feed.spot_ltps["NIFTY"] = 24500.0
+    res_0dte = cio_helper.run_sl_audit("NIFTY", "CE", spot_sl=24450.0, lots=1, cockpit=cockpit)
+    assert res_0dte["status"] == "OK"
+
+
+def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from live_kite_feed import LiveKiteFeed
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 2, 10, 30, tzinfo=IST)
+
+    # 1. fetch_historical_5m_bars must invalidate same-day cache older than 60s
+    feed = LiveKiteFeed.__new__(LiveKiteFeed)
+    monkeypatch.setattr(feed, "get_symbol_meta", lambda s: {"symbol": "NIFTY", "spot_token": 256265})
+    calls = {"n": 0}
+
+    class _MockKite:
+        def historical_data(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            calls["n"] += 1
+            return [{"date": "2026-12-02 09:20:00", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000}]
+
+    monkeypatch.setattr(feed, "_ensure_kite", lambda: _MockKite())
+    import live_kite_feed as lkf
+
+    fake_ai = tmp_path / "exec_dir"
+    cache_dir = fake_ai / "runtime" / "history_cache"
+    cache_dir.mkdir(parents=True)
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    cfile = cache_dir / f"NIFTY_15d_{today_str}.json"
+    cfile.write_text('[{"date":"old"}]', encoding="utf-8")
+    stale_t = time.time() - 120.0
+    import os
+    os.utime(cfile, (stale_t, stale_t))
+    monkeypatch.setattr(lkf, "AI_DIR", fake_ai)
+    fresh_bars = feed.fetch_historical_5m_bars("NIFTY", days=15, use_cache=True)
+    assert calls["n"] == 1
+    assert fresh_bars and fresh_bars[0]["date"] == "2026-12-02 09:20:00"
+    # Second call within 60s uses cache without hitting Kite
+    _ = feed.fetch_historical_5m_bars("NIFTY", days=15, use_cache=True)
+    assert calls["n"] == 1
+
+    # 2. authorize_entry enforces 2.5% default spread cap + MFE/MAE tracking + COOLDOWN_30M_ACTIVE
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 40.0, "ask": 42.2, "ltp": 41.0, "mark": 40.0})
+    rej_sp = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert rej_sp["status"] == "REJECTED" and "WIDE_BID_ASK_SPREAD" in rej_sp["reason"]
+
+    # Normalize spread, open trade, run guardian tick above & below entry, verify MFE/MAE saved
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 41.8, "ask": 42.2, "ltp": 42.0, "mark": 42.0})
+    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert ent["status"] == "OPENED_TRADE"
+    tid = ent["trade_id"]
+
+    tpath = tmp_path / "armed_triggers.json"
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 48.0, "mark": 48.0, "ltp": 48.0})
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath)
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 39.0, "mark": 39.0, "ltp": 39.0})
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath)
+    row = next(r for r in cockpit.ledger.get_open_trades() if r["trade_id"] == tid)
+    assert row["max_mark_seen"] == 48.0
+    assert row["min_mark_seen"] == 39.0
+    assert row["mfe_pct"] > 10.0
+    assert row["mae_pct"] < 0.0
+
+    # Two recent losses on same IST date -> authorize_entry rejects COOLDOWN_30M_ACTIVE
+    cockpit.manage_position(tid, "EXIT", reason="Close test 1")
+    t2 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
+    cockpit.ledger.close_trade(t2, 33.0, "Loss 2")
+    rej_cd = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert rej_cd["status"] == "REJECTED" and "COOLDOWN_30M_ACTIVE" in rej_cd["reason"]
+
+    # 3. Live wall-clock mode (now_dt=None -> _current_ist() is None) must inspect cleanly without AttributeError
+    live_cockpit = _make_test_cockpit(tmp_path, now_dt=None)
+    live_cockpit._mc_engine = None
+    live_setup = live_cockpit.analyze_symbol_setup("RELIANCE")
+    assert live_setup is not None and live_setup["effective_dte_days"] >= 0.02
+
+
+
+
+def test_nse_expiry_weekday_and_structural_target_never_zero(tmp_path: Path) -> None:
+    """NSE-only book: only Tuesday is an expiry day; and a one-sided thin chain must
+    never emit a 0.0 structural target that reads as 'already achieved' downstream."""
+    from datetime import date
+
+    from execution.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
+    from trading_policy import TradingPolicy
+
+    # 1. NSE schedule: NIFTY weekly + all NSE monthly F&O expiry sit on Tuesday.
+    assert TradingPolicy.is_expiry_day(date(2026, 12, 8)) is True   # Tuesday (weekly)
+    assert TradingPolicy.is_expiry_day(date(2026, 12, 29)) is True  # last Tuesday (monthly)
+    assert TradingPolicy.is_expiry_day(date(2026, 12, 31)) is False  # last Thursday: BSE, not NSE
+    assert TradingPolicy.is_expiry_day(date(2026, 12, 3)) is False   # ordinary Thursday
+
+    # 2. Spot has gapped above the entire chain -> no Call Wall above spot exists.
+    #    BULLISH_FLOW still fires, so the structural target/stop must stay real prices.
+    spot = 26000.0
+    chain = [
+        NOpt(strike=25400.0, call_oi=800_000, put_oi=200_000, call_ltp=610.0, put_ltp=10.0,
+             call_change_oi=-50000, put_change_oi=0),
+        NOpt(strike=25500.0, call_oi=900_000, put_oi=300_000, call_ltp=505.0, put_ltp=5.0,
+             call_change_oi=-80000, put_change_oi=60000),
+    ]
+    res = NuvamaOptionsEngine.analyze(underlying_price=spot, chain=chain, symbol="NIFTY", dte=1.0)
+    assert res.call_wall_strike == 0.0  # no strike at/above spot
+    assert res.trade_recommendation == "BUY_CE"
+    assert res.structural_target_index > spot
+    assert res.structural_stop_index > 0.0
+
+
+def test_executor_poll_grid_is_wired_into_the_mc_gate() -> None:
+    """The MC stop-fill model must inherit the guardian's real poll interval.
+
+    A polled 4 s executor cannot fill at the 5-minute bar's low. If this wiring is lost the
+    gate silently reverts to an adversarial fill and overstates stop losses ~2x on 0-DTE.
+    """
+    from mcuda import APEXConfig
+    from trading_policy import get_trading_policy
+
+    pol = get_trading_policy()
+    assert pol.executor_poll_seconds == pytest.approx(4.0)
+    assert 0.5 <= pol.executor_poll_seconds <= 300.0
+
+    # 300 s == one bar reproduces the legacy bar-extreme fill; out-of-range must be refused.
+    assert APEXConfig(executor_poll_seconds=300.0).executor_poll_seconds == 300.0
+    for bad in (0.0, -1.0, 301.0):
+        with pytest.raises(ValueError):
+            APEXConfig(executor_poll_seconds=bad)
+
+    # The live cockpit engine must carry the policy value, not the class default.
+    import trader_cockpit
+
+    cp = trader_cockpit.TraderCockpit.__new__(trader_cockpit.TraderCockpit)
+    cp.policy = pol
+    cp._mc_engine = None
+    cp._mc_engine_attempted = False
+    eng = cp._get_mc_engine()
+    if eng is not None:
+        assert eng.cfg.executor_poll_seconds == pytest.approx(pol.executor_poll_seconds)
+
+
+def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 4-second tape is the only high-frequency record this system keeps.
+
+    Locks in: (a) the offline harness verifies itself, (b) guardian actually appends to it
+    without any extra API call, (c) a broken recorder never breaks the safety loop.
+    """
+    import tape as tape_mod
+
+    assert tape_mod.selfcheck(tmp_path / "selfcheck") == 0
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 2, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update(
+        {"bid": 41.8, "ask": 42.2, "ltp": 42.0, "mark": 42.0, "oi": 1_234_000}
+    )
+    cockpit.feed.spot_ltps["RELIANCE"] = 1_310.5
+    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert ent["status"] == "OPENED_TRADE"
+
+    rec = tape_mod.TapeRecorder(tmp_path / "tape", flush_every=1)
+    for i in range(2):
+        guardian.run_guardian_cycle(
+            cockpit, now_ist=market_dt + timedelta(seconds=4 * i),
+            trigger_path=tmp_path / "armed_triggers.json", tape=rec,
+        )
+    rec.close()
+
+    dbs = sorted((tmp_path / "tape").glob("tape_*.db"))
+    assert dbs, "guardian created no tape partition"
+    back = tape_mod.load_ticks(dbs[0], "RELIANCE")
+    assert back["ts"].size == 2, f"expected 2 polls recorded, got {back['ts'].size}"
+    assert abs(float(back["spot"][-1]) - 1_310.5) < 1e-9
+    assert float(back["ltp"][-1]) == pytest.approx(42.0)
+    assert float(back["oi"][-1]) == pytest.approx(1_234_000.0)
+
+    # A recorder whose storage is unwritable must degrade silently, not raise.
+    class _BrokenTape:
+        def tick(self, *a: Any, **k: Any) -> bool:
+            raise RuntimeError("disk gone")
+
+    guardian.run_guardian_cycle(
+        cockpit, now_ist=market_dt, trigger_path=tmp_path / "armed_triggers.json", tape=_BrokenTape()
+    )

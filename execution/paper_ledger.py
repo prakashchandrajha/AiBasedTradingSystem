@@ -81,6 +81,16 @@ class AIPaperLedger:
                 conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN short_exit_price REAL")
             if "entry_friction" not in cols:
                 conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN entry_friction REAL")
+            if "mfe_pct" not in cols:
+                conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN mfe_pct REAL")
+            if "mae_pct" not in cols:
+                conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN mae_pct REAL")
+            if "max_mark_seen" not in cols:
+                conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN max_mark_seen REAL")
+            if "min_mark_seen" not in cols:
+                conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN min_mark_seen REAL")
+            if "entry_context_json" not in cols:
+                conn.execute("ALTER TABLE ai_paper_trades ADD COLUMN entry_context_json TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ai_cio_decisions (
@@ -297,6 +307,53 @@ class AIPaperLedger:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(sql, tuple(params))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def update_trade_excursion(
+        self,
+        trade_id: int,
+        mark: float,
+        entry_price: float,
+        prev_max: Optional[float] = None,
+        prev_min: Optional[float] = None,
+    ) -> bool:
+        """Records running max/min mark and MFE/MAE% on an open trade when a new extreme is observed."""
+        if mark <= 0 or entry_price <= 0:
+            return False
+        cur_max = float(prev_max) if prev_max is not None else float(entry_price)
+        cur_min = float(prev_min) if prev_min is not None else float(entry_price)
+        new_max = max(cur_max, float(mark))
+        new_min = min(cur_min, float(mark))
+        if prev_max is not None and prev_min is not None and new_max <= cur_max and new_min >= cur_min:
+            return False
+        mfe_pct = round(((new_max - entry_price) / max(0.05, entry_price)) * 100.0, 2)
+        mae_pct = round(((new_min - entry_price) / max(0.05, entry_price)) * 100.0, 2)
+        with self._get_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE ai_paper_trades
+                SET max_mark_seen = ?, min_mark_seen = ?, mfe_pct = ?, mae_pct = ?
+                WHERE trade_id = ? AND status = 'OPEN'
+                """,
+                (round(new_max, 2), round(new_min, 2), mfe_pct, mae_pct, trade_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def set_entry_context(self, trade_id: int, context: Dict[str, Any]) -> bool:
+        """Persists compact quantitative entry-state vector for out-of-sample post-trade analysis."""
+        try:
+            payload = json.dumps(context or {}, ensure_ascii=False, default=str)
+        except Exception:
+            return False
+        with self._get_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE ai_paper_trades SET entry_context_json = ? WHERE trade_id = ?",
+                (payload, trade_id),
+            )
             conn.commit()
             return cursor.rowcount > 0
 

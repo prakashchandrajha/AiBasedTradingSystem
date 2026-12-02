@@ -620,9 +620,15 @@ def report(db_path: Path | str, symbol: str = "NIFTY", horizon_minutes: float = 
         print("NOT ENOUGH DATA: need weeks of tape before any conclusion. Keep recording.")
         return
     names = ["l1_imb", "aggressor", "vwap_dist"]
+    raw_cols = ["l1_imb", "aggressor", "vwap"]
     n_days = len(np.unique(np.array([_day_ist(float(t)) for t in ts]))) if ts.size else 0
     print(f"independent sessions: {n_days}  (this is the real sample size, not the row count)\n")
     for i, nm in enumerate(names[: X.shape[1]]):
+        raw_arr = np.asarray(tape.get(raw_cols[i], np.full(tape["ts"].size, np.nan)), dtype=np.float64)
+        valid_ticks = int(np.sum(np.isfinite(raw_arr) & ((raw_arr != 0.0) if raw_cols[i] == "vwap" else True)))
+        if valid_ticks < 20:
+            print(f"  {nm:<12} NOT RECORDED ({valid_ticks} valid ticks — Guardian records spot/option quotes only)")
+            continue
         per_day = daily_auc(X, y, ts, i)
         if not per_day:
             print(f"  {nm:<12} not enough rows per session to score")
@@ -631,8 +637,10 @@ def report(db_path: Path | str, symbol: str = "NIFTY", horizon_minutes: float = 
         sd = float(np.std(per_day, ddof=1)) if len(per_day) > 1 else 0.0
         se = sd / math.sqrt(len(per_day)) if len(per_day) > 1 else float("nan")
         print(f"  {nm:<12} AUC {mean:.3f} +/- {sd:.3f} over {len(per_day)} days (se {se:.3f})")
-    pooled_hr = directional_hit_rate(X[:, 0], y)
-    print(f"\n  median-split hit rate (l1_imb): {pooled_hr['hit_rate']:.3f} over {int(pooled_hr['signals']):,} rows")
+    l1_valid = int(np.sum(np.isfinite(np.asarray(tape.get("l1_imb", np.array([])), dtype=np.float64))))
+    if l1_valid >= 20:
+        pooled_hr = directional_hit_rate(X[:, 0], y)
+        print(f"\n  median-split hit rate (l1_imb): {pooled_hr['hit_rate']:.3f} over {int(pooled_hr['signals']):,} rows")
     print("  required_edge() on a 1-lot NIFTY ATM trade is ~0.515.")
     if n_days < 20:
         print(f"\n  ADVISORY ONLY: {n_days} session(s). Under ~20 sessions these AUCs are not evidence.")

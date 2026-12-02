@@ -203,13 +203,18 @@ class BaseExecutionBroker(ABC):
             atr_15m = round(spot_px * 0.0025, 2)
         return round(spot_px, 2), round(atr_15m, 2)
 
-    def _estimate_effective_delta(
+    def _estimate_effective_greeks(
         self,
         trade: Dict[str, Any],
         spot_px: float,
         quotes: Optional[Dict[str, Any]] = None,
-    ) -> float:
-        """Estimates absolute option delta (or net vertical spread delta) via live-IV Black-Scholes."""
+    ) -> Dict[str, Any]:
+        """Live-IV Black-Scholes greeks for the position: |delta| of the net structure plus net gamma.
+
+        Gamma matters for stop sizing, not just delta: 0.5 * Gamma * dS^2 is the same order as
+        Delta * dS for an ATM or short-dated strike, so a delta-only "option ATR" understates the
+        premium swing the stop has to survive.
+        """
         long_sym = str(trade.get("symbol") or "").upper()
         short_sym = str(trade.get("short_contract") or "").upper() or None
         is_ce = "PE" not in str(trade.get("direction") or "CE").upper()
@@ -217,7 +222,7 @@ class BaseExecutionBroker(ABC):
         strike_long = parse_option_strike(long_sym)
 
         if spot_px <= 0 or strike_long <= 0:
-            return 0.20 if short_sym else 0.50
+            return {"delta_abs": 0.20 if short_sym else 0.50, "gamma": 0.0, "iv_long": 0.0}
 
         dte_days = effective_dte_days(2.0)
         if hasattr(self.feed, "get_symbol_meta"):
@@ -264,10 +269,27 @@ class BaseExecutionBroker(ABC):
                     spot=spot_px, strike=strike_short, dte=dte_days, iv=iv_short
                 )
                 delta_short = abs(greeks_short.delta_call if is_ce else greeks_short.delta_put)
-                return round(max(0.05, min(0.95, abs(delta_long - delta_short))), 3)
-            return 0.20
+                return {
+                    "delta_abs": round(max(0.05, min(0.95, abs(delta_long - delta_short))), 3),
+                    "gamma": float(greeks_long.gamma - greeks_short.gamma),
+                    "iv_long": float(iv_long),
+                }
+            return {"delta_abs": 0.20, "gamma": 0.0, "iv_long": float(iv_long)}
 
-        return round(max(0.15, min(0.95, delta_long)), 3)
+        return {
+            "delta_abs": round(max(0.15, min(0.95, delta_long)), 3),
+            "gamma": float(greeks_long.gamma),
+            "iv_long": float(iv_long),
+        }
+
+    def _estimate_effective_delta(
+        self,
+        trade: Dict[str, Any],
+        spot_px: float,
+        quotes: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """Scalar |delta| kept for callers that only need the first-order exposure."""
+        return float(self._estimate_effective_greeks(trade, spot_px, quotes=quotes).get("delta_abs", 0.5))
 
     def compute_trail_context(
         self,
@@ -302,10 +324,17 @@ class BaseExecutionBroker(ABC):
         underlying = str(trade.get("underlying") or "")
 
         spot_px, atr_15m = self._resolve_spot_and_atr_15m(underlying)
-        delta_eff = self._estimate_effective_delta(trade, spot_px, quotes=q_map)
+        greeks_ctx = self._estimate_effective_greeks(trade, spot_px, quotes=q_map)
+        delta_eff = float(greeks_ctx.get("delta_abs", 0.5))
+        gamma_eff = float(greeks_ctx.get("gamma") or 0.0)
+        gamma_term = 0.0
 
         if atr_15m > 0:
-            option_atr_15m = round(max(spread_width, atr_15m * delta_eff), 2)
+            # Second-order term. Only for a single leg: a vertical's net gamma is small and of
+            # either sign, and its debit is already the bound on loss.
+            if short_sym is None:
+                gamma_term = 0.5 * abs(gamma_eff) * atr_15m * atr_15m
+            option_atr_15m = round(max(spread_width, atr_15m * delta_eff + gamma_term), 2)
         else:
             option_atr_15m = round(max(spread_width, entry_px * 0.05), 2)
 
@@ -342,6 +371,8 @@ class BaseExecutionBroker(ABC):
             "atr_trail_multiple": atr_mult,
             "graduated_step_pct": step_frac,
             "delta_eff": delta_eff,
+            "gamma_eff": round(gamma_eff, 6),
+            "gamma_contribution_pts": round(gamma_term, 3),
             "spread_width": spread_width,
             "option_atr_15m": option_atr_15m,
             "atr_cushion": atr_cushion,

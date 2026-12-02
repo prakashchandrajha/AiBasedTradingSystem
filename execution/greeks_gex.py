@@ -161,7 +161,7 @@ class FrontierAnalyticsEngine:
         if solver is not None and hasattr(solver, "solve_iv"):
             try:
                 v = solver.solve_iv(px, spot, strike, t, option_type=opt)
-                if v and 0.06 <= float(v) <= 2.50:
+                if v and 0.02 <= float(v) <= 2.50:
                     return round(float(v), 4)
             except Exception:
                 pass
@@ -171,7 +171,7 @@ class FrontierAnalyticsEngine:
         if px <= intrinsic + 0.05:
             return default_iv
 
-        lo, hi = 0.05, 2.50
+        lo, hi = 0.015, 2.50
         sqrt_t = math.sqrt(t)
         for _ in range(36):
             mid = 0.5 * (lo + hi)
@@ -190,7 +190,7 @@ class FrontierAnalyticsEngine:
             else:
                 hi = mid
         solved = 0.5 * (lo + hi)
-        if not math.isfinite(solved) or solved < 0.06 or solved > 2.49:
+        if not math.isfinite(solved) or solved < 0.02 or solved > 2.49:
             return default_iv
         return round(solved, 4)
 
@@ -303,15 +303,57 @@ class FrontierAnalyticsEngine:
             total_abs_gex += abs(greeks.net_gex)
             strike_gex.append((item.strike, greeks.net_gex))
 
-        # 3. Detect GEX Flip Point (The line where market maker hedging turns explosive)
+        # 3. Detect the GEX Flip (Zero Gamma) level. The standard definition (SpotGamma /
+        # SqueezeMetrics) is the SPOT level S* where aggregate dealer gamma changes sign:
+        #     sum_k NetGEX(K_k; S*) = 0
+        # This is NOT a cumulative sum across strikes at the current spot (that answers a
+        # different question and is not invariant to iteration order). Scan ~40 candidate
+        # spots around the current price and interpolate the zero crossing; fall back to a
+        # per-strike sign change only if no crossing exists.
         strike_gex.sort(key=lambda x: x[0])
         gex_flip = nuvama_res.call_wall_strike
-        for i in range(len(strike_gex) - 1):
-            s1, g1 = strike_gex[i]
-            s2, g2 = strike_gex[i + 1]
-            if (g1 < 0 and g2 > 0) or (g1 > 0 and g2 < 0):
-                gex_flip = round((s1 + s2) / 2.0, 1)
-                break
+        strikes = [float(item.strike) for item in chain if float(item.strike) > 0]
+        min_k = min(strikes) - eff_strike_step if strikes else underlying_price * 0.96
+        max_k = max(strikes) + eff_strike_step if strikes else underlying_price * 1.04
+        lo_spot = max(underlying_price * 0.90, min(min_k, underlying_price * 0.96))
+        hi_spot = min(underlying_price * 1.10, max(max_k, underlying_price * 1.04))
+        if hi_spot <= lo_spot:
+            lo_spot, hi_spot = underlying_price * 0.95, underlying_price * 1.05
+        n_scan = 41
+        scan_spots = [lo_spot + (hi_spot - lo_spot) * i / (n_scan - 1) for i in range(n_scan)]
+        scan_gex: List[Tuple[float, float]] = []
+        for s_cand in scan_spots:
+            tot = 0.0
+            for item in chain:
+                g = cls.calculate_greeks(
+                    spot=s_cand,
+                    strike=item.strike,
+                    dte=dte,
+                    iv=eff_iv,
+                    call_oi=item.call_oi,
+                    put_oi=item.put_oi,
+                    lot_size=eff_lot_size,
+                    is_forward=False,
+                )
+                tot += g.net_gex
+            scan_gex.append((s_cand, tot))
+        crossings: List[float] = []
+        for i in range(len(scan_gex) - 1):
+            s1, g1 = scan_gex[i]
+            s2, g2 = scan_gex[i + 1]
+            if (g1 <= 0 < g2) or (g1 >= 0 > g2):
+                if abs(g2 - g1) > 1e-12:
+                    crossings.append(round(s1 + (s2 - s1) * (-g1) / (g2 - g1), 1))
+        if crossings:
+            gex_flip = min(crossings, key=lambda x: abs(x - underlying_price))
+        else:
+            # Per-strike sign change fallback (noisier, but better than nothing).
+            for i in range(len(strike_gex) - 1):
+                s1, g1 = strike_gex[i]
+                s2, g2 = strike_gex[i + 1]
+                if (g1 < 0 and g2 > 0) or (g1 > 0 and g2 < 0):
+                    gex_flip = round((s1 + s2) / 2.0, 1)
+                    break
 
         # 4. Scale-Free Normalized GEX Regime (invariant across NIFTY and mid-cap stock OI notions)
         net_gex_ratio = (total_net_gex / total_abs_gex) if total_abs_gex > 0 else 0.0

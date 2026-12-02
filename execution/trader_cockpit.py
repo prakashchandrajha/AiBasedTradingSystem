@@ -52,6 +52,13 @@ from broker_execution import (  # noqa: E402
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
+from position_math import (  # noqa: E402
+    analyze_position,
+    leg_exposure,
+    one_sigma_option_move_pts,
+    open_risk_inr,
+    SESSION_MINUTES,
+)
 import screener_bridge  # noqa: E402
 from technical_lens import TechnicalLensEngine  # noqa: E402
 from trading_policy import TradingPolicy, get_trading_policy  # noqa: E402
@@ -569,6 +576,14 @@ class TraderCockpit:
                 "today_consecutive_losses": streak["consecutive_losses"],
                 "minutes_since_last_loss": streak["minutes_since_last_loss"],
                 "cooldown_active": bool(streak["cooldown_active"] or combined_pnl <= round(drawdown_limit * 0.5, 2)),
+                # Sum of every open trade's remaining loss at its CURRENT stop. This is what the
+                # book can still lose, which is not the same as the premium it has deployed.
+                "open_risk_inr": round(sum(open_risk_inr(t) for t in open_trades), 2),
+                "remaining_risk_inr": round(
+                    max(0.0, float(self.policy.daily_loss_limit_inr)
+                        - max(0.0, -float(today_pnl))
+                        - sum(open_risk_inr(t) for t in open_trades)), 2
+                ),
             },
             "state": {
                 "open_positions_count": len(open_trades),
@@ -1678,6 +1693,27 @@ class TraderCockpit:
         if max_risk > (self.policy.max_single_trade_risk_inr * 1.05):
             return {"status": "REJECTED", "reason": f"EXCEEDS_MAX_TRADE_RISK:{max_risk:.2f}>{self.policy.max_single_trade_risk_inr:.2f}"}
 
+        # 6b. Total book risk. A per-trade cap plus a position-count cap does not bound the book:
+        # 3 positions x Rs 3,000 open risk is Rs 9,000 of possible loss against a Rs 6,000 daily
+        # limit. Sum live risk at each position's CURRENT stop (a trailed stop has already reduced
+        # it) and require the new trade to fit inside the daily limit.
+        book_risk = round(sum(open_risk_inr(t) for t in open_trades), 2)
+        # Already-realised losses today also consume the daily limit; otherwise a flat book
+        # could re-open full risk after a -Rs4,000 morning (-Rs7,000 worst case vs Rs6,000 cap).
+        try:
+            realized_today = float(self.ledger.get_today_pnl() or 0.0)
+        except Exception:
+            realized_today = 0.0
+        realized_loss = max(0.0, -realized_today)
+        if (book_risk + realized_loss + max_risk) > (float(self.policy.daily_loss_limit_inr) + 1e-9):
+            return {
+                "status": "REJECTED",
+                "reason": (
+                    f"BOOK_RISK_CAP_EXCEEDED:open_₹{book_risk:.2f}+realized_loss_₹{realized_loss:.2f}+new_₹{max_risk:.2f}"
+                    f">daily_loss_limit_₹{self.policy.daily_loss_limit_inr:.2f}"
+                ),
+            }
+
         tgt_px = round_nse_tick(float(target_option)) if (target_option and float(target_option) > exec_px) else round_nse_tick(exec_px + (2.2 * risk_per_share))
 
         spot_map = self.feed.fetch_spot_ltps([sym]) or {}
@@ -1692,6 +1728,8 @@ class TraderCockpit:
         real_spot = live_spot
         vwap_val = real_spot
         rv_daily: Optional[float] = None
+        strike_val_for_noise = parse_option_strike(long_tsym)
+        atr_15m_hist = 0.0
         if hasattr(self.feed, "fetch_historical_5m_bars"):
             try:
                 hist_bars = self.feed.fetch_historical_5m_bars(sym, days=2, use_cache=True) or []
@@ -1701,7 +1739,8 @@ class TraderCockpit:
                     lows = [float(b.get("low") or b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
                     vols = [int(b.get("volume") or 0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
                     if len(closes) >= 12:
-                        _, rv_ann = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows)
+                        atr_5m_hist, rv_ann = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows)
+                        atr_15m_hist = round(atr_5m_hist * math.sqrt(3.0), 2) if atr_5m_hist > 0 else 0.0
                         if rv_ann > 0.04:
                             rv_daily = round(max(0.0025, rv_ann / math.sqrt(252.0)), 6)
                     today_iso = ref_date.strftime("%Y-%m-%d")
@@ -1713,6 +1752,37 @@ class TraderCockpit:
                         vwap_val = TechnicalLensEngine.calculate_vwap(closes[-75:], vols[-75:])
             except Exception:
                 pass
+
+        # 6c. A stop that sits inside the option's own one-sigma 15-minute swing is a guaranteed
+        # noise stop regardless of thesis quality. Delta+Gamma converts a one-sigma spot move into
+        # the premium swing the stop must survive. Enforced only when real 5m history exists (ATR
+        # known); with no history the gate is skipped rather than guessed.
+        if not short_tsym and live_spot > 0 and atr_15m_hist > 0 and strike_val_for_noise > 0:
+            iv_now = FrontierAnalyticsEngine.solve_effective_iv(
+                market_price=exec_px,
+                spot=live_spot,
+                strike=strike_val_for_noise,
+                dte=max(0.02, float(dte)),
+                option_type=d_upper,
+                default_iv=0.0,
+            )
+            if iv_now > 0:
+                noise_pts = one_sigma_option_move_pts(
+                    spot=live_spot,
+                    strike=strike_val_for_noise,
+                    t_years=max(0.02, float(dte)) / 365.0,
+                    iv=iv_now,
+                    spot_sigma_pts=atr_15m_hist * 1.2533,
+                    option_type=d_upper,
+                )["one_sigma_pts"]
+                if noise_pts > 0 and (exec_px - sl_px) < 0.5 * noise_pts:
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"STOP_INSIDE_OPTION_NOISE:risk_₹{exec_px - sl_px:.2f}<0.5×1σ_₹{noise_pts:.2f} "
+                            f"(15mATR={atr_15m_hist}, IV={iv_now:.2f}, single leg)"
+                        ),
+                    }
 
         # 7. GPU Monte Carlo Pre-Flight Sanity Check (single-leg only; net debit spread has bounded payoff)
         mc_eval: Optional[Dict[str, Any]] = None
@@ -1811,6 +1881,139 @@ class TraderCockpit:
     # ------------------------------------------------------------------
     # 7. Active Position Management & Stand-Aside Journal
     # ------------------------------------------------------------------
+    def _position_math(
+        self,
+        trade: Dict[str, Any],
+        mark: float,
+        trail_ctx: Optional[Dict[str, Any]],
+        spot: Optional[float],
+        quotes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Hold-vs-exit arithmetic for one open trade (never raises; UNAVAILABLE on bad input)."""
+        try:
+            direction = "PE" if "PE" in str(trade.get("direction") or "").upper() else "CE"
+            strike = parse_option_strike(str(trade.get("symbol") or ""))
+            short_sym = trade.get("short_contract")
+            short_strike = parse_option_strike(str(short_sym)) if short_sym else None
+            meta = self.feed.get_symbol_meta(str(trade.get("underlying") or "")) or {}
+            dte_days = effective_dte_days(meta.get("dte_days"), now_ist=self._current_ist())
+            ctx = trail_ctx or {}
+            live_spot = float(spot or ctx.get("spot_price") or 0.0)
+            atr_15m = float(ctx.get("atr_15m") or 0.0)
+            if live_spot <= 0 or atr_15m <= 0 or strike <= 0:
+                return {"status": "UNAVAILABLE", "reason": "NO_LIVE_SPOT_OR_ATR"}
+            # Decision horizon is time left before the hard flat, not the option's expiry.
+            now_ist = self._current_ist() or datetime.now(IST)
+            horizon_minutes = SESSION_MINUTES
+            if now_ist is not None:
+                eod_hh, eod_mm = self.policy.get_eod_square_off(now_ist.date())
+                eod_dt = now_ist.replace(hour=eod_hh, minute=eod_mm, second=0, microsecond=0)
+                horizon_minutes = max(1.0, min(SESSION_MINUTES, (eod_dt - now_ist).total_seconds() / 60.0))
+            short_mark = None
+            if short_sym:
+                q_map = quotes
+                if q_map is None:
+                    q_map = self.feed.fetch_contract_quotes([str(short_sym)]) or {}
+                sq = (q_map or {}).get(str(short_sym)) or {}
+                # Matches resolve_trade_mark_from_quotes which values spread mark using short ask.
+                short_mark = float(sq.get("ask") or sq.get("mark") or sq.get("ltp") or 0.0) or None
+            return analyze_position(
+                direction=direction,
+                entry_price=float(trade.get("entry_price") or 0.0),
+                mark=float(mark or 0.0),
+                stop_loss=float(trade.get("stop_loss") or 0.0),
+                target=float(trade.get("target") or 0.0),
+                quantity=int(trade.get("quantity") or 0),
+                spot=live_spot,
+                strike=strike,
+                dte_days=dte_days,
+                atr_15m=atr_15m,
+                horizon_minutes=horizon_minutes,
+                short_strike=short_strike,
+                short_mark=short_mark,
+                spot_stop=trade.get("spot_stop_loss"),
+                max_mark_seen=trade.get("max_mark_seen"),
+            )
+        except Exception as exc:  # pragma: no cover - defensive: never break the portfolio view
+            return {"status": "ERROR", "reason": str(exc)}
+
+    def _book_greeks(
+        self,
+        open_trades: List[Dict[str, Any]],
+        quotes: Dict[str, Any],
+        spots: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Net rupee greeks across the open book: the single bet possibly hiding inside 3 positions."""
+        net = {
+            "delta": 0.0,
+            "gamma": 0.0,
+            "theta_inr_per_day": 0.0,
+            "vega_inr_per_vol_pt": 0.0,
+            "delta_inr_per_1pct": 0.0,
+        }
+        priced = 0
+        for t in open_trades:
+            under = str(t.get("underlying") or "").upper()
+            spot = float(spots.get(under) or 0.0)
+            if spot <= 0:
+                continue
+            meta = self.feed.get_symbol_meta(under) or {}
+            dte = effective_dte_days(meta.get("dte_days"), now_ist=self._current_ist())
+            t_yr = max(0.02, float(dte)) / 365.0
+            direction = "PE" if "PE" in str(t.get("direction") or "").upper() else "CE"
+            qty = int(t.get("quantity") or 0)
+            if qty <= 0:
+                continue
+            leg_priced = False
+            long_sym = str(t.get("symbol") or "").upper()
+            strike = parse_option_strike(long_sym)
+            lq = quotes.get(long_sym) or {}
+            px = float(lq.get("mark") or lq.get("ltp") or lq.get("bid") or 0.0)
+            if strike > 0 and px > 0:
+                iv = FrontierAnalyticsEngine.solve_effective_iv(
+                    px, spot, strike, max(0.02, float(dte)), direction, default_iv=0.0
+                ) or 0.14
+                add = leg_exposure(
+                    spot=spot, strike=strike, t_years=t_yr, iv=iv,
+                    option_type=direction, quantity=qty, side=1,
+                )
+                for k in net:
+                    net[k] += add[k]
+                leg_priced = True
+            short_sym = t.get("short_contract")
+            if leg_priced and short_sym:
+                s_strike = parse_option_strike(str(short_sym))
+                sq = quotes.get(str(short_sym).upper()) or {}
+                s_px = float(sq.get("ask") or sq.get("mark") or sq.get("ltp") or 0.0)
+                if s_strike > 0 and s_px > 0:
+                    iv_s = FrontierAnalyticsEngine.solve_effective_iv(
+                        s_px, spot, s_strike, max(0.02, float(dte)), direction, default_iv=0.0
+                    ) or 0.14
+                    sub = leg_exposure(
+                        spot=spot, strike=s_strike, t_years=t_yr, iv=iv_s,
+                        option_type=direction, quantity=qty, side=-1,
+                    )
+                    for k in net:
+                        net[k] += sub[k]
+            if leg_priced:
+                priced += 1
+        out: Dict[str, Any] = {
+            "status": "OK" if priced else "UNAVAILABLE",
+            "positions_priced": priced,
+            "net_delta": round(net["delta"], 2),
+            "net_gamma": round(net["gamma"], 6),
+            "net_theta_inr_per_day": round(net["theta_inr_per_day"], 2),
+            "net_vega_inr_per_vol_pt": round(net["vega_inr_per_vol_pt"], 2),
+            "net_delta_inr_per_1pct": round(net["delta_inr_per_1pct"], 2),
+        }
+        if net["delta_inr_per_1pct"] > 0:
+            out["bias"] = "LONG_DELTA"
+        elif net["delta_inr_per_1pct"] < 0:
+            out["bias"] = "SHORT_DELTA"
+        else:
+            out["bias"] = "FLAT"
+        return out
+
     def _live_mark_for_trade(self, trade: Dict[str, Any]) -> Tuple[float, Optional[float]]:
         long_sym = trade["symbol"]
         short_sym = trade.get("short_contract")
@@ -1900,10 +2103,15 @@ class TraderCockpit:
             }
             if trail_ctx is not None:
                 item["trailing_guidance"] = trail_ctx
+            item["position_math"] = self._position_math(
+                t, mark, trail_ctx, spots.get(t["underlying"]), quotes=quotes
+            )
             enriched.append(item)
 
         from armed_triggers import list_triggers
         active_triggers = list_triggers(active_only=True)
+        book_risk_inr = round(sum(open_risk_inr(t) for t in open_trades), 2)
+        book_greeks = self._book_greeks(open_trades, quotes, spots)
         summary = self.ledger.get_summary()
         today_realized = self.ledger.get_today_pnl()
         total_unr = mtm["total_unrealized_pnl_inr"]
@@ -1924,6 +2132,17 @@ class TraderCockpit:
             "cooldown_active": bool(streak["cooldown_active"] or combined_pnl <= round(drawdown_limit * 0.5, 2)),
             "capital_deployed_inr": capital_used,
             "remaining_budget_inr": round(max(0.0, self.policy.demat_budget_inr - capital_used), 2),
+            "book_risk": {
+                "open_risk_inr": book_risk_inr,
+                "daily_loss_limit_inr": round(float(self.policy.daily_loss_limit_inr), 2),
+                "remaining_risk_inr": round(max(0.0, float(self.policy.daily_loss_limit_inr)
+                    - max(0.0, -float(self.ledger.get_today_pnl() or 0.0))
+                    - book_risk_inr), 2),
+                "open_risk_pct_of_limit": round(
+                    book_risk_inr / max(1.0, float(self.policy.daily_loss_limit_inr)) * 100.0, 2
+                ),
+            },
+            "portfolio_greeks": book_greeks,
             "active_armed_triggers": len(active_triggers),
             "armed_triggers": active_triggers,
             "recent_decisions": self.ledger.get_recent_cio_decisions(limit=8),

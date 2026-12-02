@@ -118,22 +118,32 @@ def _record_tape(
     if tape is None:
         return
     try:
-        by_underlying: Dict[str, Dict[str, Any]] = {}
+        # Map each underlying to its traded option quote (if any) so the tape carries the
+        # option's bid/ask/ltp/oi alongside the spot LTP. Underlyings without an open trade
+        # (or without an armed trigger) still get a row: the spot LTP alone is enough for the
+        # later feature build, and skipping them left whole sessions with zero tape rows.
+        by_underlying: Dict[str, tuple[str, Dict[str, Any]]] = {}
         for t in trades:
             u = str(t.get("underlying") or "").upper()
             if not u or u in by_underlying:
                 continue
-            by_underlying[u] = quotes.get(str(t.get("symbol") or "").upper()) or {}
+            opt_sym = str(t.get("symbol") or "").upper()
+            q_opt = quotes.get(opt_sym) or {}
+            if opt_sym and q_opt:
+                by_underlying[u] = (opt_sym, q_opt)
         for sym, spot_px in (spot_ltps or {}).items():
-            q = by_underlying.get(str(sym).upper()) or {}
+            sym_u = str(sym).upper()
+            opt_sym, q = by_underlying.get(sym_u) or ("", quotes.get(sym_u) or {})
+            extra = json.dumps({"opt": opt_sym}) if opt_sym else None
             tape.tick(
-                str(sym),
+                sym_u,
                 ts,
                 spot=float(spot_px) if spot_px else None,
                 bid=q.get("bid"),
                 ask=q.get("ask"),
                 ltp=q.get("ltp"),
                 oi=q.get("oi"),
+                extra_json=extra,
             )
     except Exception:
         pass
@@ -156,6 +166,12 @@ def run_guardian_cycle(
     active_triggers = armed_triggers.list_triggers(active_only=True, trigger_path=trigger_path, now_ts=ts)
 
     opt_syms, spot_syms = _collect_contracts_for_trades_and_triggers(open_trades, active_triggers)
+    # Whenever the tape is attached, always include the core indices (even when flat OR while
+    # holding a single-stock trade/trigger) so multi-day index sessions have no blind gaps.
+    if tape is not None:
+        for _idx in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+            if _idx not in spot_syms:
+                spot_syms.append(_idx)
     quotes = cockpit.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
     spot_ltps = cockpit.feed.fetch_spot_ltps(spot_syms) if spot_syms else {}
     _record_tape(tape, open_trades, quotes, spot_ltps, ts)   # 4 s tape, fail-safe, no API cost

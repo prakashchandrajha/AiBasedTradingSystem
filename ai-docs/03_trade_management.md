@@ -7,7 +7,7 @@
 
 ## 1. MONITORING LOOP (EVERY 2–4 MIN, FASTER ON 0-DTE)
 
-- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `desk_pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, armed triggers, and latest alerts in ~15 compact lines.
+- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `desk_pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, a **`Hold:`** line per position (see §2B: driftless hold EV, `p_first_required` vs `p_first_target`, theta ₹/h with a minutes-of-patience budget, 1σ premium swing, SL distance in σ, target distance in ATR, open R), armed triggers, and latest alerts in ~15 compact lines.
 
 Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT**.
 
@@ -25,8 +25,41 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 | **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl`. *(Note: `exit_lots >= open_lots` auto-exits 100%.)*<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
 | **4. Climax / Exhaustion** | Lens overextended (`|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2`), `< 0.4 atr_5m` to wall, opposing orderflow spike. (`2.2` is **not** an exhaustion level — it is `authorize_entry`'s default target fallback: `entry + 2.2 × risk_per_share` when no `target_option` is passed.) | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
 
+- **Trail cushion includes gamma:** `trailing_guidance.option_atr_15m` is `delta·ATR15 + 0.5·|gamma|·ATR15²` on a single leg (`gamma_contribution_pts` shows the split), so an ATM/0-DTE position must travel further before `breakeven_unlocked` flips. That is intended: the delta-only cushion unlocked breakeven inside the option's real swing.
 - **4 Broker Guards on `TRAIL_SL`:** `ATR_BREAKEVEN_VETO`, `ATR_CHANDELIER_VETO`, `GRADUATED_TRAIL_VETO`, `MICROSTRUCTURE_ENTRY_VETO`.
 - **Overrides:** `new_sl <= current_sl` is **always** rejected (even with `FORCE`). `"FORCE"` in `reason` overrides the 4 trailing guards and spot-widening checks only; `EXIT` / `BOOK_PROFIT` / `PARTIAL_BOOK` have zero trail vetoes.
+
+---
+
+## 2B. HOLD / BOOK / EXIT IS ARITHMETIC (`position_math`)
+
+Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_math` block from `execution/position_math.py`. Read it **before** deciding. It is advisory telemetry, not an autonomous exit — the machine still never books profit or cuts a trade on its own.
+
+| Field | Meaning | How to use it |
+| :--- | :--- | :--- |
+| `ev_hold_inr` | EV of holding to the two order levels, minus theta paid until the hard flat. **Driftless** (no trend assumed). Expressed from the current mark, so "exit now" is exactly 0. | `> 0` means the geometry alone pays you to stay. `< 0` means you are holding because you believe in a trend — say which evidence. |
+| `p_first_target` | P(target touched before stop) under the same driftless null. | Compare against `p_first_required`. |
+| `p_first_required` | The break-even probability of touching target that justifies holding (solves the EV for p, including theta). | `p_first_target > p_first_required` = hold is free. A gap below means **your directional conviction is the only thing paying** — if you cannot name it, exit. |
+| `theta_burn_inr_per_hour` | ₹ of premium decay per trading hour at the current mark. | The cost of "waiting one more candle". |
+| `theta_budget_minutes` | Minutes of patience the current open profit buys before theta eats it all. | If it is shorter than the time your thesis needs, book — do not donate the gain to decay. |
+| `one_sigma_option_move_pts` | One-sigma premium swing (delta + gamma) for a one-sigma spot move. | A stop closer than ~0.5× this is noise. Same number the entry gate uses. |
+| `stop_distance_in_noise_units` | Distance from mark to stop, in those sigma units. | `< 1.0` means the stop sits inside one normal swing — expect a stop-out that says nothing about the thesis. |
+| `target_spot_barrier` / `stop_spot_barrier` | The premium target/stop converted to **underlying levels** (inverse Black-Scholes; `spot_stop_loss` wins when supplied). | These are the levels to watch on the index, not the premium arithmetic. |
+| `distance_to_target_atr` | Spot distance to target in 15m ATRs. | `< 0.8` = wall-fight zone (see §2 phase 3); `> 3` = the target is a hope, not a plan. |
+| `r_multiple_open` | Open P&L in units of the trade's own initial risk. | `+1R` is where scaling decisions start; `-0.5R` with a broken thesis is where exits start. |
+| `giveback_from_peak_pct` | How far the mark has fallen from its best print (`max_mark_seen`). | A large giveback while spot stalls is the cleanest "the move is over" tell. |
+
+**Horizon rule:** `theta_cost_to_flat_inr`, `p_touch_*` and `ev_hold_inr` use **time remaining before the mandatory flat**, not the option's expiry — this book force-closes every day, so a barrier that "might be touched next week" is worthless today. `dte_days` still sets the greeks (decay/gamma/vega).
+
+**What is deliberately NOT modelled:** drift. There is no measured intraday edge yet (tape AUC ≈ 0.5 until ~20 sessions exist), so the module refuses to invent one. `p_first_target` is what the market gives you for free; the gap to `p_first_required` is exactly the conviction you must supply.
+
+### Book-level risk and greeks (the hidden single bet)
+
+`get_portfolio()` also returns:
+
+- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the ₹6,000 daily limit. This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
+- **`portfolio_greeks`** — `net_delta`, `net_delta_inr_per_1pct`, `net_vega_inr_per_vol_pt`, `net_theta_inr_per_day`, and a `bias` (`LONG_DELTA` / `SHORT_DELTA` / `FLAT`), short hedge legs netted off.
+  - Three "different" positions in the same direction are **one bet**. Check `net_delta_inr_per_1pct` before adding a fourth idea that is really the same idea; check `net_vega` before holding several long-premium positions into an IV-crush window; check `net_theta` to see the hourly rent the book pays for existing.
 
 ---
 

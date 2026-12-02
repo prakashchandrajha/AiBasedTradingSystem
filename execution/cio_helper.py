@@ -33,6 +33,7 @@ from broker_execution import parse_option_strike, round_nse_tick  # noqa: E402
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 import screener_bridge  # noqa: E402
+from position_math import one_sigma_option_move_pts  # noqa: E402
 from trader_cockpit import TraderCockpit, check_alerts, get_cockpit  # noqa: E402
 
 
@@ -274,6 +275,16 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
         lines.append(
             f"  Structure: VWAP={ss.get('vwap')} E9/20/40={ss.get('ema_9')}/{ss.get('ema_20')}/{ss.get('ema_40')} Zvw={ss.get('z_vwap')} L1Imb={ss.get('spot_l1_imb')} | PutW={ss.get('put_wall')}({ss.get('put_headroom_atr')}ATR) CallW={ss.get('call_wall')}({ss.get('call_headroom_atr')}ATR) | CE={ss.get('ce_state')} PE={ss.get('pe_state')} | GEX={ss.get('gex_regime')}"
         )
+        pmn = t.get("position_math") or {}
+        if pmn.get("status") == "OK":
+            budget = pmn.get("theta_budget_minutes")
+            lines.append(
+                f"  Hold: EV@0drift=₹{pmn['ev_hold_inr']:+.0f} (need vs have {pmn['p_first_required']:.2f}/{pmn['p_first_target']:.2f}, gap {pmn['conviction_gap_pct']:+.1f}pts)"
+                f" | Theta=₹{pmn['theta_burn_inr_per_hour']:.0f}/h budget={budget if budget is not None else 'n/a'}m"
+                f" | 1σ=₹{pmn['one_sigma_option_move_pts']} SL/σ={pmn['stop_distance_in_noise_units']}"
+                f" Tgt={pmn['distance_to_target_atr']}ATR R={pmn['r_multiple_open']:+.2f}"
+                + (f" Giveback={pmn['giveback_from_peak_pct']}%" if pmn.get("giveback_from_peak_pct") is not None else "")
+            )
 
     trgs = rep["armed_triggers"]
     lines.append(f"ArmedTriggers ({len(trgs)}): " + (", ".join(f"{x['trigger_id']} {x['contract']} ({x['spot_condition']} {x['spot_trigger']}, maxAsk=₹{x.get('max_ask_price')})" for x in trgs) if trgs else "NONE"))
@@ -343,10 +354,10 @@ def _calibrate_contract(
 
     delta_abs = abs(float(contract.get("delta") or 0.50))
     eff_dte = max(0.02, float(dte_days if dte_days is not None else 1.0))
+    solved_iv = float(contract.get("iv") or 0.0)
     if spot > 0 and strike_val > 0:
         bid_px = float(contract.get("bid") or 0.0)
         mid_px = ((bid_px + entry_ask) / 2.0) if (bid_px > 0 and entry_ask >= bid_px) else entry_ask
-        solved_iv = float(contract.get("iv") or 0.0)
         if solved_iv <= 0.0:
             solved_iv = FrontierAnalyticsEngine.solve_effective_iv(
                 market_price=mid_px,
@@ -374,6 +385,18 @@ def _calibrate_contract(
         policy=policy,
         max_loss_frac=0.65,
     )
+    # One-sigma premium swing (delta + gamma). A stop closer than half of this is inside noise:
+    # `authorize_entry` rejects it (STOP_INSIDE_OPTION_NOISE), so size the stop from this number.
+    noise_pts = 0.0
+    if spot > 0 and strike_val > 0 and atr_15m > 0 and solved_iv > 0:
+        noise_pts = one_sigma_option_move_pts(
+            spot=spot,
+            strike=strike_val,
+            t_years=eff_dte / 365.0,
+            iv=solved_iv,
+            spot_sigma_pts=atr_15m * 1.2533,
+            option_type=direction,
+        )["one_sigma_pts"]
     return {
         "tradingsymbol": contract.get("tradingsymbol"),
         "strike": contract.get("strike"),
@@ -386,6 +409,8 @@ def _calibrate_contract(
         "option_atr_15m": m["option_atr_15m"],
         "atr_cushion": m["atr_cushion"],
         "spot_sl_delta_pts": m["spot_sl_delta_pts"],
+        "one_sigma_move_pts": round(noise_pts, 2),
+        "min_noise_stop_pts": round(0.5 * noise_pts, 2),
         "spot_sl_valid": m["spot_sl_valid"],
         "recommended_option_sl": m["recommended_sl"],
         "sl_viable": m["sl_viable"],
@@ -600,7 +625,7 @@ def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
         else:
             cap_tag = "OK"
         lines.append(
-            f"  Naked {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['ask']} spread={c['spread_pct']}% Δ={c['delta_abs']} | OptATR15m=₹{c['option_atr_15m']} Cushion=₹{c['atr_cushion']} SpotΔ=₹{c['spot_sl_delta_pts']} | RecSL=₹{c['recommended_option_sl']} Tgt=₹{c['recommended_target']} | Ticket=₹{c['ticket_inr']:.0f} Risk=₹{c['max_risk_inr']:.0f} [{cap_tag}] 3xHurdle={c['hurdle_3x_pts']}pts"
+            f"  Naked {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['ask']} spread={c['spread_pct']}% Δ={c['delta_abs']} | OptATR15m=₹{c['option_atr_15m']} Cushion=₹{c['atr_cushion']} SpotΔ=₹{c['spot_sl_delta_pts']} 1σ=₹{c['one_sigma_move_pts']} | RecSL=₹{c['recommended_option_sl']} Tgt=₹{c['recommended_target']} | Ticket=₹{c['ticket_inr']:.0f} Risk=₹{c['max_risk_inr']:.0f} [{cap_tag}] 3xHurdle={c['hurdle_3x_pts']}pts"
         )
     vs = rep.get("vertical_spread")
     if vs:

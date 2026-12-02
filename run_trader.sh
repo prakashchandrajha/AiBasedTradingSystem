@@ -117,13 +117,13 @@ PY
     echo "== 2/3 executor EV parity (guardian grid) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
     echo "== 3/3 test suite =="
-    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests/test_ai_trader_system.py" -q || rc=1
+    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests/test_ai_trader_system.py" "$ROOT_DIR/tests/test_position_math.py" -q || rc=1
     if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
     echo "SELFTEST OK"
     ;;
 
   tape-report)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --report "$RUNTIME_DIR/tape/$(ls -1t "$RUNTIME_DIR/tape" 2>/dev/null | grep '^tape_.*\.db$' | head -1)" ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --report "$RUNTIME_DIR/tape" ${1+"$@"}
     ;;
 
   clean)

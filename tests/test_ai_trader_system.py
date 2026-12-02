@@ -641,6 +641,14 @@ def test_cockpit_briefing_coiled_ready_and_trade_lifecycle(monkeypatch: pytest.M
     port = cockpit.get_portfolio_status()
     assert len(port["open_trades"]) == 1
     assert port["today_realized_pnl_inr"] != 0.0
+    # Hold-vs-exit maths and book-level risk/greeks ride along with every portfolio read.
+    assert port["book_risk"]["open_risk_inr"] > 0
+    assert port["book_risk"]["daily_loss_limit_inr"] > 0
+    assert "net_delta_inr_per_1pct" in port["portfolio_greeks"]
+    pm_row = port["open_trades"][0]["position_math"]
+    assert pm_row["status"] == "OK", pm_row
+    assert pm_row["target_spot_barrier"] > pm_row["stop_spot_barrier"]
+    assert "theta_burn_inr_per_hour" in pm_row
 
     bk_res = cockpit.manage_position(tid, "BOOK_PROFIT", reason="Target reached")
     assert bk_res["status"] == "CLOSED"
@@ -1039,6 +1047,8 @@ def test_cio_helper_preflight_pulse_and_sl_audit(
     assert pulse["pnl"]["combined_daily_pnl_inr"] == pulse["pnl"]["today_realized_pnl_inr"] + pulse["pnl"]["total_unrealized_pnl_inr"]
     assert "Trade #" in pulse["formatted_text"]
     assert "DeskFresh=" in pulse["formatted_text"]
+    assert "Hold:" in pulse["formatted_text"]
+    assert pulse["open_trades"][0]["position_math"]["status"] == "OK"
 
 
 def test_combined_drawdown_zero_quote_and_spread_reconciliation(
@@ -1095,7 +1105,7 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     t_loss1 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
     cockpit.ledger.close_trade(t_loss1, 30.0, "Loss 1")  # ~ -1560 realized -> ~ -3760 total realized (still above -6000)
 
-    ent_open = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0)
+    ent_open = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=90.0)
     assert ent_open["status"] == "OPENED_TRADE"
     cockpit.feed.contract_quotes["NIFTY26DEC24500CE"].update({"bid": 75.0, "mark": 75.0, "ltp": 75.0})  # (75-110.5)*75 = -2662.5 unr -> combined <= -6000
 
@@ -1376,7 +1386,15 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
     assert ent["status"] == "OPENED_TRADE"
 
     rec = tape_mod.TapeRecorder(tmp_path / "tape", flush_every=1)
-    for i in range(2):
+    # 1. Flat book must still record benchmark index spots (no missing sessions).
+    cockpit.manage_position(ent["trade_id"], "EXIT", reason="Close before flat tape test")
+    guardian.run_guardian_cycle(
+        cockpit, now_ist=market_dt, trigger_path=tmp_path / "armed_triggers.json", tape=rec,
+    )
+    # 2. Re-open a single-stock trade; both RELIANCE and index spots (NIFTY) must record on every poll.
+    ent2 = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert ent2["status"] == "OPENED_TRADE"
+    for i in range(1, 3):
         guardian.run_guardian_cycle(
             cockpit, now_ist=market_dt + timedelta(seconds=4 * i),
             trigger_path=tmp_path / "armed_triggers.json", tape=rec,
@@ -1390,6 +1408,8 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
     assert abs(float(back["spot"][-1]) - 1_310.5) < 1e-9
     assert float(back["ltp"][-1]) == pytest.approx(42.0)
     assert float(back["oi"][-1]) == pytest.approx(1_234_000.0)
+    back_nifty = tape_mod.load_ticks(dbs[0], "NIFTY")
+    assert back_nifty["ts"].size == 3, f"expected 3 NIFTY polls (1 flat + 2 during RELIANCE trade), got {back_nifty['ts'].size}"
 
     # A recorder whose storage is unwritable must degrade silently, not raise.
     class _BrokenTape:
@@ -1399,3 +1419,45 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
     guardian.run_guardian_cycle(
         cockpit, now_ist=market_dt, trigger_path=tmp_path / "armed_triggers.json", tape=_BrokenTape()
     )
+
+
+# ==============================================================================
+# 7. Book-Level Risk Cap (sum of open risk vs the daily loss limit)
+# ==============================================================================
+
+def test_book_risk_cap_rejects_when_open_risk_consumes_daily_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    # Rs 4,000 of live risk at the current stop on an unrelated underlying.
+    cockpit.ledger.open_trade("TCS", "TCS26DEC3500CE", "CE", 100.0, 80.0, 140.0, lots=1, lot_size=200)
+
+    res = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert res["status"] == "REJECTED"
+    assert "BOOK_RISK_CAP_EXCEEDED" in res["reason"]
+
+    auth = cockpit.get_trading_authority()
+    assert auth["budget"]["open_risk_inr"] == 4000.0
+    assert auth["budget"]["remaining_risk_inr"] == 2000.0
+
+
+def test_gex_flip_finds_spot_zero_gamma_crossing() -> None:
+    from greeks_gex import FrontierAnalyticsEngine
+    from options_analytics import OptionStrikeData as GOpt
+
+    # Realistic Put-below-spot / Call-above-spot OI layout: zero-gamma sits near 25020, NOT call wall 25200.
+    chain = [
+        GOpt(strike=24800.0, call_oi=100_000, put_oi=3_000_000, call_ltp=250.0, put_ltp=15.0),
+        GOpt(strike=24900.0, call_oi=200_000, put_oi=2_500_000, call_ltp=170.0, put_ltp=35.0),
+        GOpt(strike=25000.0, call_oi=1_500_000, put_oi=1_500_000, call_ltp=100.0, put_ltp=80.0),
+        GOpt(strike=25100.0, call_oi=2_000_000, put_oi=400_000, call_ltp=45.0, put_ltp=140.0),
+        GOpt(strike=25200.0, call_oi=3_000_000, put_oi=100_000, call_ltp=18.0, put_ltp=220.0),
+    ]
+    res = FrontierAnalyticsEngine.evaluate_frontier_landscape(
+        "NIFTY", 25000.0, chain, dte=2.0, iv=0.14, lot_size=65, strike_step=100.0
+    )
+    assert 24980.0 <= res.gex_flip_strike <= 25060.0, res.gex_flip_strike

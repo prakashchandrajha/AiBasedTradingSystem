@@ -41,9 +41,11 @@ from live_kite_feed import LiveMarketSnapshot
 import mcp_server
 from options_analytics import OptionStrikeData
 from paper_ledger import AIPaperLedger
+import doc_drift
 import reconciler
 import safe_mode_control
 import screener_bridge
+import session_context
 import trader_cockpit
 from trader_cockpit import TraderCockpit
 import trading_policy
@@ -2231,3 +2233,90 @@ def test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff(
     cockpit.now_fn = lambda: datetime(2026, 12, 1, 14, 25, tzinfo=IST)
     ent = _authorize(cockpit, "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0)
     assert ent["status"] == "OPENED_TRADE"
+
+
+# ==============================================================================
+# 9. Phase router — four cold starts, and the doc-drift gate
+# ==============================================================================
+
+def _cold_start(now_dt: datetime, **kwargs: Any) -> Dict[str, Any]:
+    policy = get_trading_policy()
+    clock = trader_cockpit.evaluate_session_clock(policy, now_ist=now_dt)
+    return session_context.build_session_context(clock, policy, **kwargs)
+
+
+def test_cold_start_1_pre_market_flat_healthy() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 2, 8, 50, tzinfo=IST), heartbeat_age_s=3.0, watchdog_alive=True
+    )
+    assert ctx["doc"] == session_context.DOC_PRE_MARKET
+    assert ctx["mode"] == session_context.MODE_NO_ENTRIES
+    assert "get_morning_prep" in ctx["allowed_actions"]
+    assert "authorize_entry" in ctx["forbidden_actions"]
+
+
+def test_cold_start_2_in_trade_manages_an_open_position() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 2, 11, 20, tzinfo=IST),
+        heartbeat_age_s=4.0,
+        watchdog_alive=True,
+        open_positions=1,
+    )
+    assert ctx["doc"] == session_context.DOC_MANAGEMENT
+    assert ctx["mode"] == session_context.MODE_MANAGE_ONLY
+    assert "manage_position" in ctx["allowed_actions"]
+    assert "get_trade_pulse" in ctx["allowed_actions"]
+
+
+def test_cold_start_3_stale_heartbeat_goes_reduce_only() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 2, 11, 20, tzinfo=IST),
+        heartbeat_age_s=40.0,
+        watchdog_alive=False,
+        open_positions=1,
+    )
+    assert ctx["doc"] == session_context.DOC_SAFE_MODE
+    assert ctx["mode"] == session_context.MODE_REDUCE_ONLY
+    assert "GUARDIAN_HEARTBEAT_STALE" in ctx["reason"]
+    assert "authorize_entry" in ctx["forbidden_actions"]
+    assert "arm_trigger" in ctx["forbidden_actions"]
+    assert "manage_position" in ctx["allowed_actions"]
+
+
+def test_cold_start_4_expiry_afternoon_exits_before_the_flat() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 1, 14, 50, tzinfo=IST),  # Tuesday expiry, past 14:40
+        heartbeat_age_s=3.0,
+        watchdog_alive=True,
+        open_positions=1,
+    )
+    assert ctx["doc"] == session_context.DOC_MANAGEMENT
+    assert ctx["mode"] == session_context.MODE_EXIT_ONLY
+    assert "EXPIRY_DAY_FLAT_1455" in ctx["reason"]
+    assert ctx["minutes_to_1455_flat"] == 5
+    assert "authorize_entry" in ctx["forbidden_actions"]
+    assert "arm_trigger" in ctx["forbidden_actions"]
+    assert ctx["minutes_to_zero_dte_cutoff"] == -20
+
+
+def test_router_never_returns_a_doc_that_does_not_exist() -> None:
+    for doc in (
+        session_context.DOC_PRE_MARKET,
+        session_context.DOC_SELECTION,
+        session_context.DOC_MANAGEMENT,
+        session_context.DOC_FAILURES,
+        session_context.DOC_PORTFOLIO_RISK,
+        session_context.DOC_HANDOVER,
+        session_context.DOC_REVIEW,
+        session_context.DOC_SAFE_MODE,
+        session_context.DOC_LIVE,
+        session_context.DOC_SCHEMA,
+        session_context.DOC_TOOLS,
+        session_context.DOC_GLOSSARY,
+    ):
+        assert (PROJECT_ROOT / "ai-docs" / doc).is_file(), doc
+    assert (PROJECT_ROOT / "AGENTS.md").is_file()
+
+
+def test_every_emitted_reason_code_is_documented() -> None:
+    assert doc_drift.check() == 0

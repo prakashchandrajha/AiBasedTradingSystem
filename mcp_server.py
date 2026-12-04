@@ -30,6 +30,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
 import armed_triggers  # noqa: E402
 import cio_helper  # noqa: E402
 import screener_bridge  # noqa: E402
+import session_context  # noqa: E402
 from trader_cockpit import TraderCockpit, check_alerts as _check_alerts_impl, get_cockpit  # noqa: E402
 
 _TRADER_INSTRUCTIONS = (
@@ -65,6 +66,18 @@ def _run_silent(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
     with contextlib.redirect_stdout(sys.stderr):
         res = fn(*args, **kwargs)
     return json.dumps(res, indent=2, ensure_ascii=False, default=str)
+
+
+@mcp.tool
+def get_session_context() -> str:
+    """
+    Phase router. Call this FIRST, and again after any phase change.
+    Returns the one `ai-docs` phase doc to read, the mode, the allowed/forbidden actions,
+    and the live safety state (safe mode, reconciliation, Guardian/watchdog heartbeats,
+    spread & autonomous flags, IVR status, entry cooldown, minutes to the 14:55 flat and
+    the 0-DTE cutoff). Honouring `forbidden_actions` is a hard requirement.
+    """
+    return _run_silent(session_context.collect_session_context)
 
 
 @mcp.tool

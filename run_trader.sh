@@ -170,13 +170,15 @@ PY
     ;;
 
   selftest)
-    # One command that proves the base: invariants, tape harness, EV parity, full suite.
+    # One command that proves the base: tape harness, EV parity, doc drift, full suite.
     rc=0
-    echo "== 1/3 tape (4 s microstructure harness) =="
+    echo "== 1/4 tape (4 s microstructure harness) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --selfcheck || rc=1
-    echo "== 2/3 executor EV parity (guardian grid) =="
+    echo "== 2/4 executor EV parity (guardian grid) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
-    echo "== 3/3 test suite (every test file: tests/ + stock_scanner/tests) =="
+    echo "== 3/4 doc drift (every emitted reason code is in ai-docs/04_execution_failures.md) =="
+    "$PYTHON_BIN" "$ROOT_DIR/execution/doc_drift.py" --check || rc=1
+    echo "== 4/4 test suite (every test file: tests/ + stock_scanner/tests) =="
     "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests" "$ROOT_DIR/stock_scanner/tests" -q || rc=1
     if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
     echo "SELFTEST OK"

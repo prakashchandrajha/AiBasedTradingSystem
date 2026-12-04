@@ -1,0 +1,63 @@
+# 08 — Safe mode and component failure
+
+## Read first
+`AGENTS.md`, `ai-docs/04_execution_failures.md`, `execution/guardian.py`,
+`execution/reconciler.py`, `execution/safe_mode_control.py`.
+
+## Objective
+When a component dies, reduce risk and say so — never add new risk, never clear a latch
+by yourself.
+
+## Inputs & tools
+Allowed: `get_session_context`, `check_alerts`, `get_portfolio`, `manage_position`
+(EXIT / PARTIAL_BOOK only).
+Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside a session.
+
+## Rules
+- **HARD** SAFE MODE is latched after 3 consecutive Guardian cycle failures
+  (`SAFE_MODE_FAILURE_THRESHOLD`), on a startup reconciliation mismatch, and by any future
+  gate that writes `execution/runtime/safe_mode.json`.
+- **HARD** a latched SAFE MODE blocks **every** new entry and trigger with
+  `SAFE_MODE_ACTIVE:<reason>`; exits and risk reduction always pass.
+- **HARD** only `./run_trader.sh clear-safe-mode "<why>"` clears it: reconciler first,
+  operator and reason recorded, then a 30-minute entry cooldown.
+- **NEVER** clear it automatically, on a timer, or "because the desk looks fine now".
+- **NEVER** widen a stop, or add a position, while a component is unhealthy.
+
+## Failure table
+| Failure | Detection | Automatic system action | Agent must do | How to exit |
+|---|---|---|---|---|
+| Desk daemon down | `desk_pulse_fresh == false` | Evidence pillar neutralised; no veto on its own | Lean on Kite + NSE MCP; smaller size or stand aside | Desk restarts → fresh pulse |
+| Screener extension down | `:8776` health probe fails | Uses cached intel; marks it stale | Do not treat cached intel as live; note the age | Extension reconnects |
+| NSE MCP down | `nse_query` errors | Kite facts still served; pre-open facts cached | Do not invent auction/OI facts; skip auction-dependent setups | NSE answers again |
+| Kite down | quote/position calls fail | Entries and exits fail closed, alerts appended | Stop new entries; report; do not guess prices | Kite answers and reconcile passes |
+| Guardian dead | heartbeat missing or > 15 s | Watchdog restarts it | Assume stops were unenforced in the gap; reconcile | Heartbeat fresh + reconcile passes |
+| Watchdog dead | watchdog PID missing, heartbeat stale | Nothing restarts Guardian | Start both (`./run_trader.sh start`) and say so | Both PIDs live |
+| Heartbeat stale | age > 15 s | Watchdog restart path | Reduce-only until fresh | Fresh heartbeat |
+| Price disagreement | Kite vs NSE/Desk skew > `price_source_max_skew_pct` | `PRICE_SOURCE_DISAGREEMENT` rejects entries | Re-check both feeds; no order at a disputed price | Feeds agree |
+| Reconciliation mismatch | ledger vs broker book differ | `RECONCILIATION_REQUIRED` blocks entries | Reconcile with the broker; do not clear it to trade | Books match |
+| Agent disconnect | no session update in the journal | Guardian keeps enforcing stops; nothing else | On return: `06_agent_handover.md` in order | Handover done |
+| Rejection burst | 3 rejections in 10 min (queued) | Latch SAFE MODE (`ORDER_REJECTION_STREAK`) | Stop retrying; fix the order policy | Human clear + cooldown |
+
+## Output
+Every latch, clear and reconcile is in `execution/runtime/alerts.jsonl` and the decision
+journal, with operator, reason and reconcile status.
+
+## Failure modes
+| Code | Next step |
+|---|---|
+| `SAFE_MODE_ACTIVE` | Follow the table above; reduce risk; ask the owner before clearing. |
+| `SAFE_MODE_EXIT_COOLDOWN` | Wait out the cooldown; exits still allowed. |
+| `RECONCILE_MISMATCH` | Fix the book, or clear with `--force` and a written reason. |
+| `CORRUPT_SAFE_MODE_FILE` | Treated as latched; a human inspects and clears. |
+
+## Exit criteria
+Every component healthy, the book reconciled, the latch cleared by a human with a written
+reason, and the 30-minute cooldown elapsed.
+
+## Handover
+`06_agent_handover.md` for the full re-entry sequence, then the router's doc.
+
+## Related
+`execution/guardian.py`, `execution/reconciler.py`, `execution/safe_mode_control.py`,
+`run_trader.sh` (`start`, `stop`, `status`, `clear-safe-mode`).

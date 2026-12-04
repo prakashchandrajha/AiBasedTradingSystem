@@ -5,6 +5,36 @@
 
 ---
 
+## 1. Header
+Phase 02 · TRADE SELECTION · 09:25 – 14:40 IST (entries only).
+
+## 2. Read first
+`AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
+`ai-docs/05_portfolio_risk.md`, `ai-docs/10_decision_schema.md`.
+
+## 3. Objective
+Find one candidate whose evidence survives the audit, price a stop outside the noise, and
+write the thesis — or stand aside.
+
+## 4. Inputs & tools
+Allowed: `get_session_context`, `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`,
+`get_portfolio`, `arm_trigger`, `authorize_entry`, `log_stand_aside`.
+Forbidden: nothing — but every entry call still needs a written thesis and a valid stop.
+
+## 5. Rules
+- **HARD** §1–§5 below are the rules; the hard vetoes there outrank every other pillar.
+- **HARD** read `ai-docs/10_decision_schema.md` and write the thesis before the call.
+- **NEVER** relax a pillar, widen a stop or raise a target to make the EV “work”.
+
+## 6. Decision table
+The flow, veto and candidate tables in §1–§2 below are the decision table.
+
+## 7. Output
+Either an accepted entry (thesis journaled with the trade) or `log_stand_aside` naming the
+pillar that failed.
+
+---
+
 ## 1. IDENTIFY LIVE MONEY FLOW (`get_compact_radar()` or `./run_trader.sh radar`)
 
 Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (130 KB JSON). Verify freshness, then check flow:
@@ -99,3 +129,27 @@ An `ARMED` trigger is a **hypothesis with an expiry**, not a standing order. Its
 - **Entry frequency cap:** Do not exceed **3 discretionary entries before 13:00 IST** unless every entry met the full §2 audit at arm/fire time. A pattern of entries that fail the audit *moments later* (instant `OVEREXTENDED`, wall too close, spread blowout) means the radar filter is degraded — stop, re-verify data freshness, and re-run `get_morning_prep` / Screener before the next attempt.
 - **Every stand-aside is journalable evidence:** `log_stand_aside` entries should name the *pillar that failed* so the EOD review (`eod-review`) can score filter quality, not just PnL.
 - **Never negotiate with a veto:** If a hard veto (liquidity, wall headroom, overextension) blocks a trade you "feel" is good, the answer is a **different strike/spread or no trade** — never a wider SL, a bigger target "to make the EV work", or a FORCE.
+
+## 8. Failure modes → reason codes
+| Code | Mandatory next step |
+|---|---|
+| `THESIS_REQUIRED` / `THESIS_TOO_SHORT` / `THESIS_NO_INVALIDATION` | Rewrite the thesis per `10_decision_schema.md`, or `log_stand_aside`. |
+| `STOP_INSIDE_OPTION_NOISE` | Wider structural stop, cheaper strike, or a vertical — never a fake tight stop. |
+| `BOOK_RISK_CAP_EXCEEDED` | Reduce book risk first; see `05_portfolio_risk.md`. |
+| `EXCEEDS_MAX_TRADE_RISK` / `EXCEEDS_DEMAT_BUDGET` | Smaller size or a debit spread; never raise the budget. |
+| `WIDE_BID_ASK_SPREAD` | Choose a liquid strike or wait; never chase a wide book. |
+| `SPREAD_ENTRIES_DISABLED` | Spreads stay off until the owner enables them (`04_execution_failures.md`). |
+| `ZERO_DTE_ENTRY_CUTOFF` | Past 14:30 on expiry day: no new 0-DTE entries; manage or stand aside. |
+| `DUPLICATE_OPEN_UNDERLYING` / `MAX_CONCURRENT_POSITIONS` / `DESK_COLLISION` | Another underlying, or manage the open book. |
+| `T_MINUS_<n>_PHYSICAL_DELIVERY_BAN` | Stock option too close to delivery: no entry. |
+
+## 9. Exit criteria
+An entry is accepted with its thesis, or `log_stand_aside` names the pillar that failed.
+
+## 10. Handover
+`03_trade_management.md` when filled; `02` again for the next candidate; `08_safe_mode.md`
+on any fault.
+
+## 11. Related
+`execution/trader_cockpit.py` (`authorize_entry`, `inspect_symbol`),
+`execution/armed_triggers.py`, `execution/cio_helper.py` (`run_sl_audit`).

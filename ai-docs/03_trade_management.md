@@ -5,6 +5,35 @@
 
 ---
 
+## 1. Header
+Phase 03 · TRADE MANAGEMENT · 09:25 – 15:15 IST, 14:55 on expiry day.
+
+## 2. Read first
+`AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
+`ai-docs/05_portfolio_risk.md`, `ai-docs/10_decision_schema.md`.
+
+## 3. Objective
+Keep the risk the entry accepted, and let the position run only while the thesis holds.
+
+## 4. Inputs & tools
+Allowed: `get_session_context`, `get_trade_pulse`, `manage_position`, `get_portfolio`,
+`check_alerts`, `cancel_trigger`, `get_eod_review`.
+Forbidden: `arm_trigger`; `authorize_entry` once the clock says no new entries.
+
+## 5. Rules
+- **HARD** §2–§4 below are the rules; the stop is never widened, the thesis is re-validated.
+- **HARD** at 14:40 cancel every armed trigger; at 14:55 every 0-DTE position is flat.
+- **NEVER** hold an invalidated thesis waiting for the hard stop.
+
+## 6. Decision table
+The Scenario 1/2/3 and position-math tables in §2–§4 below are the decision table.
+
+## 7. Output
+One verdict per cycle (`HOLD` / `TRAIL_SL` / `PARTIAL_BOOK` / `BOOK_PROFIT` / `EXIT`),
+journaled with the position math it was based on.
+
+---
+
 ## 1. MONITORING LOOP (EVERY 2–4 MIN, FASTER ON 0-DTE)
 
 - **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `desk_pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, a **`Hold:`** line per position (see §2B: driftless hold EV, `p_first_required` vs `p_first_target`, theta ₹/h with a minutes-of-patience budget, 1σ premium swing, SL distance in σ, target distance in ATR, open R), armed triggers, and latest alerts in ~15 compact lines.
@@ -121,3 +150,27 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 - **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**. Guardian continuously records `mfe_pct` / `mae_pct` excursions on open trades.
 - **2 consecutive losses within 30m:** `[COOLDOWN_30M_ACTIVE]` triggers and **`authorize_entry()` hard-rejects (`COOLDOWN_30M_ACTIVE`)** new entries/triggers for 30 minutes (`cooldown_50pct_breached` also warns whenever combined loss reaches `>= 50%` of the daily limit).
 - **Combined loss <= daily loss limit (`-10%` of demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).
+
+## 8. Failure modes → reason codes
+| Code | Mandatory next step |
+|---|---|
+| `SAFE_MODE_EXIT_COOLDOWN` | Wait out the cooldown; exits stay allowed. |
+| `SAFE_MODE_ACTIVE` | `08_safe_mode.md`; reduce risk only. |
+| `RECONCILIATION_REQUIRED` | No new entries; reconcile the book. |
+| `ZERO_DTE_ENTRY_CUTOFF` | No new 0-DTE entry after 14:30 on expiry day. |
+| `OUTSIDE_ENTRY_WINDOW` | Management only; the clock forbids entries. |
+| `INVALID_TRAIL_SL` / `ATR_BREAKEVEN_VETO` / `MICROSTRUCTURE_ENTRY_VETO` | Use the guidance's `safe_max_trail_sl`; never widen a stop. |
+| `HARD_OPTION_SL` / `HARD_SPOT_SL` | The stop fired: accept it, journal it, then wait 10–15 min for a fresh structure. |
+| `HARD_EOD_SQUARE_OFF` / `HARD_DELIVERY_EXIT` | The clock closed it; write the missed management clock into `LESSONS.md`. |
+
+## 9. Exit criteria
+Every position is closed or carries a valid, tightened stop, and the cycle verdict is
+journaled.
+
+## 10. Handover
+`07_post_trade_review.md` when flat after 15:15; `02_trade_selection.md` when flat with
+entries still allowed.
+
+## 11. Related
+`execution/position_math.py`, `execution/broker_execution.py` (`manage_position`),
+`execution/guardian.py`, `execution/cio_helper.py` (`run_pulse`).

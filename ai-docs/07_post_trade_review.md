@@ -1,0 +1,51 @@
+# 07 — Post-trade review (after the flat)
+
+## Read first
+`AGENTS.md`, `ai-docs/04_execution_failures.md`, `ai-docs/LESSONS.md`, today's journal.
+
+## Objective
+Score the session on filter quality and friction, not only on P&L, and turn it into one
+lesson.
+
+## Inputs & tools
+Allowed: `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context`.
+Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open).
+
+## Rules
+- **HARD** run this after 15:15 IST (after `eod_square_off`), never mid-session.
+- **HARD** include friction and hold time, not just gross P&L.
+- **NEVER** rewrite history: archived trades and decisions stay queryable. A red day is
+  reported, not hidden.
+- **NEVER** start a new trade from this doc. Not even a "good" one.
+
+## Decision table
+| Question | Read | If bad |
+|---|---|---|
+| Did the filters work? | `ai_cio_decisions` (STAND_ASIDE reasons vs outcomes) | Name the failing pillar; tighten the filter, not the sizing |
+| Did friction eat the edge? | `eod_review` friction vs gross | Raise the target bar, or trade spreads only |
+| Did holds run too long? | minutes open vs `theta_budget_minutes` | Shorter stagnation clock, earlier invalidation exit |
+| Were stops noise stops? | exit reason + `stop_distance_in_noise_units` | Widen structurally, not arbitrarily |
+| Did two decisions contradict? | decisions timeline | One rule, written into `LESSONS.md` |
+
+## Output
+1. `ai-docs/journal/YYYY-MM-DD.md`: trades, decisions, friction, hold times, what the
+   filters saw.
+2. One row in `ai-docs/LESSONS.md` if anything went wrong today.
+3. An `OPEN_QUESTIONS.md` row if a rule is still unclear.
+
+## Failure modes
+| Code | Next step |
+|---|---|
+| `HARD_EOD_SQUARE_OFF` fired on a live position | The management clock was missed; write it as a lesson, fix the timing rule. |
+| `RECONCILIATION_REQUIRED` still latched | Reconcile before tomorrow; do not clear it to trade today. |
+| Closed trades missing from the review | Report it as a data bug; do not reconstruct numbers by hand. |
+
+## Exit criteria
+Journal written, friction and hold times recorded, and at most one new lesson row.
+
+## Handover
+Nothing runs until the next pre-market. Then `01_pre_market.md`.
+
+## Related
+`execution/cio_helper.py` (`run_eod_review`), `execution/paper_ledger.py`
+(`ai_cio_decisions`, `ai_order_fees`), `ai-docs/LESSONS.md`.

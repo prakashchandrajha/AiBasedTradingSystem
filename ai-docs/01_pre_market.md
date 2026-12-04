@@ -5,6 +5,36 @@
 
 ---
 
+## 1. Header
+Phase 01 · PRE-MARKET · 08:30 – 09:25 IST.
+
+## 2. Read first
+`AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
+`ai-docs/12_glossary.md`. Code: `execution/strategy.yaml`, `execution/guardian.py`.
+
+## 3. Objective
+Start the desk clean and read the pre-market facts once, so the first decision rests on
+fresh data and enforced stops.
+
+## 4. Inputs & tools
+Allowed: `get_session_context`, `get_trading_authority`, `get_morning_prep`,
+`get_compact_radar`, `preflight`, `cancel_trigger`.
+Forbidden: `authorize_entry`, `arm_trigger`, `manage_position`.
+
+## 5. Rules
+- **HARD** §0 comes first: a failed `selftest` means the numbers below are not evidence.
+- **NEVER** place, arm or manage anything in this phase, however good the pre-open looks.
+- The detailed protocol is §0–§4 below; it is this section.
+
+## 6. Decision table
+The session-clock table in §3 below is the decision table for this phase.
+
+## 7. Output
+Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, Desk regime/VIX, Varuma
+leaders, the clock, the watchlist, and anything that failed.
+
+---
+
 ## 0. BASE INTEGRITY — WHAT YOUR EVIDENCE RESTS ON (once per session)
 
 - **One-command gate:** `./run_trader.sh selftest` = 3 stages: 4 s tape harness (`execution/tape.py --selfcheck`), executor EV parity (`execution/ev_parity.py --poll 4` -> `AGREE` twice), and `tests/test_ai_trader_system.py`. A failed stage means the base is broken: do not size on its numbers until it passes.
@@ -57,3 +87,23 @@
 - **Rates:** STT `0.15%` SELL turnover (rounded ₹1/sell leg) | NSE `0.03553%` both legs | Stamp `0.003%` BUY | Brokerage `₹20/order` | GST `18%` on brokerage + NSE + SEBI.
 - **Single-leg (`2` orders):** `₹40` brokerage (~`₹60–₹70` total / ~`1` option pt on 1 NIFTY lot).
 - **Vertical debit spread (`4` orders):** `₹80` brokerage + `0.15%` STT charged on **both** the short-entry sell leg and long-exit sell leg -> require larger net debit targets (`>= 3×` friction) on spreads.
+
+## 8. Failure modes → reason codes
+| Code | Mandatory next step |
+|---|---|
+| `SAFE_MODE_ACTIVE` | `08_safe_mode.md`; reduce risk only; never clear the latch yourself. |
+| `RECONCILIATION_REQUIRED` | Reconcile the book; no entries until it passes. |
+| `PRICE_SOURCE_DISAGREEMENT` | Re-check Kite against the cross-check feed; no order at a disputed price. |
+| `OUTSIDE_ENTRY_WINDOW` | Wait for 09:25; this phase allows no entry. |
+| `GUARDIAN_HEARTBEAT_MISSING` / `GUARDIAN_HEARTBEAT_STALE` | `./run_trader.sh start`, then re-read `get_session_context`. |
+
+## 9. Exit criteria
+09:25 IST reached (or an explicit open), preflight green, prep read, watchlist journaled.
+
+## 10. Handover
+`02_trade_selection.md` when flat with entries allowed; `03_trade_management.md` if a
+position is already open; `08_safe_mode.md` on any fault.
+
+## 11. Related
+`execution/trader_cockpit.py` (`build_morning_prep`, `evaluate_session_clock`),
+`execution/guardian.py`, `execution/session_clock.py`, `execution/reconciler.py`.

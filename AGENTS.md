@@ -1,0 +1,93 @@
+# AGENTS.md — AiBasedTradingSystem master instructions
+
+Single source of truth for any AI agent working in this repo (Codex, Claude, Gemini,
+Antigravity, or anything else). `CLAUDE.md` and `GEMINI.md` are pointers to this file.
+`AGENTS.md` wins on any conflict with any other instruction file.
+
+## 1. What this system is
+
+- **An external CIO decides.** The Python side (`Cockpit`, `Guardian`, `Desk`, `Varuma`,
+  `Coiled EMA`, `Sensibull`, `Nuvama/GEX`, `NSE MCP`, Screener `:8776`) supplies evidence,
+  validates, routes and journals. It never chooses an entry or books a profit on its own
+  (`autonomous_entry_enabled: false`, `autonomous_management_enabled: false`).
+- **PAPER is the venue.** `execution/strategy.yaml: target_venue` stays `PAPER` unless the
+  owner changes it.
+- **Money numbers are not yours.** They live in `execution/strategy.yaml` and are read via
+  MCP `get_trading_authority()`. Never hard-code them, never change capital, per-trade
+  risk or daily loss limits without asking the owner.
+
+## 2. Two modes
+
+| Mode | How it is chosen | May do | Must not do |
+|---|---|---|---|
+| **TRADING** | Default. Use whenever the session asks for market action. | Read intelligence, run the entry audit, `authorize_entry`, `arm_trigger`, `manage_position`, `log_stand_aside`, `check_alerts`. | Edit code, edit `ai-docs/`, restart daemons. |
+| **DEVELOPER** | Only when the owner says so explicitly ("developer mode", "change the code", "fix the tests"). | Edit code and `ai-docs/` per this file, run `pytest`, run `./run_trader.sh selftest`, commit one concern at a time. | Place orders, arm triggers. |
+
+Never switch modes on your own. A code request is not permission to trade; a trading
+session is not permission to edit code.
+
+## 3. Read in this order
+
+1. `ai-docs/00_START_HERE.md` — phase router and the doc index.
+2. The one phase doc it names (the router picks it; do not guess).
+3. `ai-docs/04_execution_failures.md` — always, before any order or trigger call.
+4. `ai-docs/12_glossary.md` — when any term is unclear.
+5. `ai-docs/LESSONS.md` — before repeating a past mistake.
+
+## 4. The phase router is the only way to choose a doc
+
+Call MCP **`get_session_context()`** first, and again after any phase change. It returns
+`doc`, `mode`, `allowed_actions`, `forbidden_actions`, `reason`, plus live state (safe
+mode, heartbeat, watchdog, spread/autonomous flags, IVR status, cooldown, minutes to the
+14:55 flat and the 0-DTE cutoff). The table lives in `ai-docs/00_START_HERE.md`.
+Disobeying the returned `forbidden_actions` is a hard failure, whatever this file says.
+
+## 5. Fixed section template — every `ai-docs/NN_*.md`
+
+Every phase doc uses exactly these sections, in this order:
+
+1. **Header** — doc name, IST window or scope.
+2. **Read first** — prerequisite docs and files.
+3. **Objective** — one sentence.
+4. **Inputs & tools** — the MCP calls allowed here, and the forbidden ones.
+5. **Rules** — `HARD` and `NEVER` bullets.
+6. **Decision table** — condition → action.
+7. **Output** — what is journaled / written.
+8. **Failure modes** — reason codes → the mandatory next step.
+9. **Exit criteria** — what ends this phase.
+10. **Handover** — the next doc and when to switch.
+11. **Related** — code paths this doc describes.
+
+A doc missing a section is a doc bug: fix the doc, do not silently work around it.
+
+## 6. Hard rules (never negotiated)
+
+- PAPER only. No live order, no credential or token reading, no Kite login.
+- `authorize_entry` is the only entry path. `arm_trigger` is the only waiting path.
+- Never widen or lower a stop. Never add to a losing position. Never move risk numbers.
+- **A reason code the code emits must exist in `ai-docs/04_execution_failures.md`.**
+  `./run_trader.sh selftest` fails when they drift (`execution/doc_drift.py`).
+- **Never clear SAFE MODE except** `./run_trader.sh clear-safe-mode "<why>"`. It runs the
+  reconciler first, records who and why, and starts the 30-minute entry cooldown.
+- Journal every decision: `get_session_context` first, then `log_stand_aside` or the order
+  call. The journal and tape are local only (`.gitignore: execution/runtime/`).
+- Do not delete modules. Disable behind a default-off flag and document why.
+- One concern per commit, full test tree (`pytest tests stock_scanner/tests`) after every
+  change, then a clear commit message.
+
+## 7. Commands
+
+| Command | What it proves |
+|---|---|
+| `./run_trader.sh selftest` | Tape harness + EV parity + the whole test tree + doc drift. A failed stage means the base is broken; do not size on its numbers. |
+| `./run_trader.sh preflight` | Kite session, Guardian, `:8776` bridge, GPU, triggers, authority, budget. |
+| `./run_trader.sh start` | Guardian **and** the watchdog (stale-heartbeat restarter), detached. |
+| `./run_trader.sh status` | Guardian + watchdog + bridge + heartbeat + authority. |
+| `./run_trader.sh clear-safe-mode "<why>"` | The only SAFE MODE clear, logged, reconciled. |
+| `./run_trader.sh radar` / `pulse` / `sl-audit` / `eod-review` | The in-session shortcuts. |
+| `python3 -m pytest tests stock_scanner/tests -q` | The whole suite. |
+
+## 8. When something is unclear
+
+Write the question into `ai-docs/audit/OPEN_QUESTIONS.md` and continue with the safest
+default. Money, order flow and risk-limit changes stay blocked until the owner answers.

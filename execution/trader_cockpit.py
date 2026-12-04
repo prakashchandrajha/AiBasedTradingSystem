@@ -99,6 +99,7 @@ def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
 
 
 SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
+SAFE_MODE_CLEARED_PATH = RUNTIME_DIR / "safe_mode_cleared.json"
 RECONCILIATION_REQUIRED_PATH = RUNTIME_DIR / "reconciliation_required.json"
 
 
@@ -118,6 +119,54 @@ def read_safe_mode(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
 
 def is_safe_mode_active(path: Optional[Path] = None) -> bool:
     return read_safe_mode(path=path) is not None
+
+
+def read_safe_mode_cleared(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Reads the last SAFE MODE clear record. A missing file means no cooldown."""
+    p = path or SAFE_MODE_CLEARED_PATH
+    if not p.exists():
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {"reason_code": "CORRUPT_SAFE_MODE_CLEAR_FILE"}
+    except (OSError, ValueError):
+        return {"reason_code": "CORRUPT_SAFE_MODE_CLEAR_FILE"}
+
+
+def entry_cooldown_remaining_minutes(
+    policy: Optional[TradingPolicy] = None,
+    now_ist: Optional[datetime] = None,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Account-wide entry cooldown that starts when a latched SAFE MODE is cleared.
+
+    Clearing the latch is a human judgement that the fault is gone, not evidence that it is.
+    Exits and risk reduction are always allowed; only new risk has to wait.
+    """
+    pol = policy or get_trading_policy()
+    cleared = read_safe_mode_cleared(path=path)
+    if not cleared:
+        return {"active": False, "remaining_minutes": 0.0, "operator": None, "reason": None}
+    full = float(getattr(pol, "safe_mode_exit_cooldown_minutes", 30.0) or 0.0)
+    now = now_ist or datetime.now(timezone.utc).astimezone(IST)
+    try:
+        cleared_at = datetime.fromisoformat(str(cleared.get("cleared_at_ist")))
+        if cleared_at.tzinfo is None:
+            cleared_at = cleared_at.replace(tzinfo=IST)
+        elapsed = max(0.0, (now - cleared_at).total_seconds() / 60.0)
+    except (TypeError, ValueError):
+        # An unreadable clear record must not fail open: charge the full cooldown.
+        elapsed = 0.0
+    remaining = max(0.0, full - elapsed)
+    return {
+        "active": remaining > 0.0,
+        "remaining_minutes": round(remaining, 1),
+        "operator": cleared.get("operator"),
+        "reason": cleared.get("reason"),
+        "cleared_at_ist": cleared.get("cleared_at_ist"),
+        "corrupt": str(cleared.get("reason_code") or "") == "CORRUPT_SAFE_MODE_CLEAR_FILE",
+    }
 
 
 def read_reconciliation_required(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -1786,6 +1835,24 @@ class TraderCockpit:
         clock = evaluate_session_clock(self.policy, now_ist=active_now)
         if not allow_after_hours and not clock["entries_allowed"]:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
+
+        ref_now = active_now or datetime.now(timezone.utc).astimezone(IST)
+
+        # 0b. SAFE MODE exit cooldown. Clearing the latch proves a human looked at the fault,
+        #     not that it is gone; re-entering immediately turns one bad cycle into a losing day.
+        cooldown = entry_cooldown_remaining_minutes(self.policy, now_ist=ref_now)
+        if cooldown["active"]:
+            return {
+                "status": "REJECTED",
+                "reason": f"SAFE_MODE_EXIT_COOLDOWN:{cooldown['remaining_minutes']:.1f}m_remaining",
+            }
+
+        # 0c. On expiry day, no NEW 0-DTE index entries after the cutoff. Existing 0-DTE
+        #     positions are still closed by 14:55, which is a separate clock and rule.
+        cutoff = getattr(self.policy, "zero_dte_new_entry_cutoff", (14, 30))
+        cutoff_hhmm = f"{int(cutoff[0]):02d}:{int(cutoff[1]):02d}"
+        if clock["is_expiry_day"] and sym in INDEX_UNDERLYINGS and clock["hhmm_ist"] >= cutoff_hhmm:
+            return {"status": "REJECTED", "reason": f"ZERO_DTE_ENTRY_CUTOFF:{clock['hhmm_ist']}>={cutoff_hhmm}"}
 
         # 1. Combined Drawdown hard halt & 2-loss 30-min Cooldown guard
         # The policy is NOT reloaded here: one entry decision must use exactly one policy, or the

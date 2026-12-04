@@ -41,6 +41,8 @@ from live_kite_feed import LiveMarketSnapshot
 import mcp_server
 from options_analytics import OptionStrikeData
 from paper_ledger import AIPaperLedger
+import reconciler
+import safe_mode_control
 import screener_bridge
 import trader_cockpit
 from trader_cockpit import TraderCockpit
@@ -291,6 +293,7 @@ def _patch_runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(screener_bridge, "DEFAULT_INTEL_PATH", tmp_path / "screener_intelligence.json")
     monkeypatch.setattr(guardian, "HEARTBEAT_PATH", tmp_path / "guardian_heartbeat.json")
     monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe_mode.json")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_CLEARED_PATH", tmp_path / "safe_mode_cleared.json")
     monkeypatch.setattr(
         trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "reconciliation_required.json"
     )
@@ -2134,3 +2137,97 @@ def test_legging_timeout_between_legs_requires_no_orphan_position(
     else:
         # The unwind could not be placed: the desk must block new entries until reconciled.
         assert trader_cockpit.is_reconciliation_required() is True
+
+
+# ==============================================================================
+# 8. SAFE MODE clearing (explicit, logged, reconciled) + entry cooldown
+# ==============================================================================
+
+def _write_latch(path: Path) -> None:
+    trader_cockpit._atomic_write_json(
+        path,
+        {
+            "reason_code": "GUARDIAN_CYCLE_FAILURES",
+            "consecutive_failures": 3,
+            "entered_at_ist": "2026-11-30T10:00:00+05:30",
+        },
+    )
+
+
+def test_clear_safe_mode_requires_a_reason() -> None:
+    # No reason, no clear: an unexplained re-arm is not reviewable.
+    with pytest.raises(ValueError):
+        safe_mode_control.clear_safe_mode("too short", cockpit=None)
+
+
+def test_clear_safe_mode_refuses_an_unreconciled_book(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    _write_latch(tmp_path / "safe_mode.json")
+    monkeypatch.setattr(
+        reconciler,
+        "reconcile_positions",
+        lambda _co: {
+            "status": "MISMATCH",
+            "source": "BROKER_FEED",
+            "mismatches": [{"contract": "RELIANCE26DEC1300CE", "ledger_qty": 75, "broker_qty": 0}],
+        },
+    )
+
+    res = safe_mode_control.clear_safe_mode(
+        "guardian cycle failed; desk and bridge restarted", cockpit=cockpit
+    )
+    assert res["status"] == "REFUSED"
+    assert "RECONCILE_MISMATCH" in res["reason"]
+    assert trader_cockpit.is_safe_mode_active() is True
+
+
+def test_clear_safe_mode_logs_who_and_why_and_starts_the_entry_cooldown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    _write_latch(tmp_path / "safe_mode.json")
+
+    res = safe_mode_control.clear_safe_mode(
+        "three failed cycles after the feed dropped", operator="vvd", cockpit=cockpit
+    )
+    assert res["status"] == "CLEARED"
+    assert trader_cockpit.is_safe_mode_active() is False
+    assert res["cooldown"]["active"] is True
+    assert res["cooldown"]["remaining_minutes"] >= 29.0
+
+    alerts = trader_cockpit.check_alerts()
+    assert any(a["code"] == "SAFE_MODE_CLEARED" for a in alerts["alerts"])
+    decisions = cockpit.ledger.get_recent_cio_decisions(5)
+    assert any(d["action"] == "SAFE_MODE_CLEARED" for d in decisions)
+
+    # Entries wait out the cooldown; the block is explicit and names the remaining time.
+    rej = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert rej["status"] == "REJECTED"
+    assert "SAFE_MODE_EXIT_COOLDOWN" in rej["reason"]
+
+    cockpit.now_fn = lambda: market_dt + timedelta(minutes=31)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    assert ent["status"] == "OPENED_TRADE"
+
+
+def test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    expiry_dt = datetime(2026, 12, 1, 14, 35, tzinfo=IST)  # Tuesday = NSE weekly expiry
+    assert get_trading_policy().is_expiry_day(expiry_dt.date()) is True
+    cockpit = _make_test_cockpit(tmp_path, now_dt=expiry_dt)
+
+    rej = _authorize(cockpit, "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0)
+    assert rej["status"] == "REJECTED"
+    assert "ZERO_DTE_ENTRY_CUTOFF" in rej["reason"]
+
+    cockpit.now_fn = lambda: datetime(2026, 12, 1, 14, 25, tzinfo=IST)
+    ent = _authorize(cockpit, "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0)
+    assert ent["status"] == "OPENED_TRADE"

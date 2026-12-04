@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_DIR="$ROOT_DIR/execution/runtime"
 PID_FILE="$RUNTIME_DIR/guardian.pid"
 LOG_FILE="$RUNTIME_DIR/guardian.log"
+WATCHDOG_PID_FILE="$RUNTIME_DIR/guardian_watchdog.pid"
+WATCHDOG_LOG_FILE="$RUNTIME_DIR/guardian_watchdog.log"
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
 
 mkdir -p "$RUNTIME_DIR"
@@ -15,10 +17,10 @@ if [[ $# -gt 0 ]]; then
   shift
 fi
 
-is_running() {
-  if [[ -f "$PID_FILE" ]]; then
-    local pid
-    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+pid_running() {
+  local pid_file="$1" pid
+  if [[ -f "$pid_file" ]]; then
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       return 0
     fi
@@ -26,21 +28,48 @@ is_running() {
   return 1
 }
 
+is_running() { pid_running "$PID_FILE"; }
+
+start_guardian() {
+  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" "$@" > "$LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "Guardian started (PID $pid) | Log: $LOG_FILE"
+    return 0
+  fi
+  echo "Guardian failed to start. Check $LOG_FILE"
+  return 1
+}
+
+start_watchdog() {
+  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" --watchdog "$@" > "$WATCHDOG_LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$WATCHDOG_PID_FILE"
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "Watchdog started (PID $pid) | Log: $WATCHDOG_LOG_FILE"
+    return 0
+  fi
+  echo "Watchdog failed to start. Check $WATCHDOG_LOG_FILE"
+  return 1
+}
+
 case "$cmd" in
   start)
+    # Guardian AND the outside-the-loop watchdog. Protection must not depend on the
+    # operator remembering a second command: a Guardian crash with no watchdog leaves
+    # stops unenforced until someone notices.
     if is_running; then
       echo "Guardian already running (PID $(cat "$PID_FILE"))."
-      exit 0
-    fi
-    nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" ${1+"$@"} > "$LOG_FILE" 2>&1 &
-    pid=$!
-    echo "$pid" > "$PID_FILE"
-    sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
-      echo "Guardian started (PID $pid) | Log: $LOG_FILE"
     else
-      echo "Guardian failed to start. Check $LOG_FILE"
-      exit 1
+      start_guardian ${1+"$@"} || exit 1
+    fi
+    if pid_running "$WATCHDOG_PID_FILE"; then
+      echo "Watchdog already running (PID $(cat "$WATCHDOG_PID_FILE"))."
+    else
+      start_watchdog ${1+"$@"} || exit 1
     fi
     ;;
 
@@ -58,6 +87,28 @@ case "$cmd" in
       rm -f "$PID_FILE"
       echo "Guardian is not running."
     fi
+    # Stop the watchdog LAST: otherwise it sees a stale heartbeat and restarts the
+    # Guardian we just stopped.
+    if pid_running "$WATCHDOG_PID_FILE"; then
+      pid="$(cat "$WATCHDOG_PID_FILE")"
+      kill "$pid" 2>/dev/null || true
+      rm -f "$WATCHDOG_PID_FILE"
+      echo "Watchdog stopped (PID $pid)."
+    else
+      rm -f "$WATCHDOG_PID_FILE"
+      echo "Watchdog is not running."
+    fi
+    ;;
+
+  clear-safe-mode)
+    # The ONLY way a latched SAFE MODE is ever cleared. Needs a reason, records the
+    # operator, runs the reconciler first and starts the 30-minute entry cooldown.
+    if [[ -z "${1:-}" ]]; then
+      echo "Usage: $0 clear-safe-mode \"<why the desk is being re-armed>\" [--operator NAME] [--force]"
+      echo "A reason is mandatory: the clear is logged and must be reviewable afterwards."
+      exit 2
+    fi
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/safe_mode_control.py" clear "$@"
     ;;
 
   status)
@@ -65,6 +116,11 @@ case "$cmd" in
       echo "Guardian: RUNNING (PID $(cat "$PID_FILE"))"
     else
       echo "Guardian: STOPPED"
+    fi
+    if pid_running "$WATCHDOG_PID_FILE"; then
+      echo "Watchdog: RUNNING (PID $(cat "$WATCHDOG_PID_FILE"))"
+    else
+      echo "Watchdog: STOPPED"
     fi
     "$PYTHON_BIN" - <<'PY'
 import json
@@ -136,7 +192,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {start|watchdog|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
+    echo "Usage: $0 {start|watchdog|stop|clear-safe-mode|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
     exit 1
     ;;
 esac

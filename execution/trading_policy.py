@@ -72,6 +72,13 @@ class TradingPolicy:
     spread_entry_enabled: bool = False
     spread_legging_chase_steps: int = 2
     spread_legging_window_seconds: float = 10.0
+    # Price hierarchy. Kite is the authority for anything executable (orders, stops, marks);
+    # NSE MCP and Desk are cross-checks only. A disagreement beyond this % is NO-TRADE.
+    price_source_max_skew_pct: float = 0.05
+    # On expiry day no NEW 0-DTE index entries after this IST time.
+    zero_dte_new_entry_cutoff: Tuple[int, int] = (14, 30)
+    # Account-wide entry cooldown that starts when SAFE MODE is cleared.
+    safe_mode_exit_cooldown_minutes: float = 30.0
 
     @property
     def external_cio_only(self) -> bool:
@@ -203,6 +210,16 @@ def get_trading_policy() -> TradingPolicy:
     if not 0 < spread_chase_window <= 60:
         raise PolicyError("spread_legging.chase_window_seconds must be in (0, 60]")
 
+    price_skew = float(risk.get("price_source_max_skew_pct", 0.05))
+    if not 0.0 <= price_skew <= 5.0:
+        raise PolicyError("price_source_max_skew_pct must be within 0..5")
+    zero_dte_cutoff = _time_pair(
+        authority.get("zero_dte_new_entry_cutoff", "14:30"), "zero_dte_new_entry_cutoff"
+    )
+    safe_mode_cooldown = float(authority.get("safe_mode_exit_cooldown_minutes", 30.0))
+    if not 0.0 <= safe_mode_cooldown <= 240.0:
+        raise PolicyError("safe_mode_exit_cooldown_minutes must be within 0..240")
+
     max_spread_debit = float(risk.get("max_spread_net_debit_inr", 14000.0))
     if max_spread_debit <= 0:
         raise PolicyError("max_spread_net_debit_inr must be positive")
@@ -256,4 +273,7 @@ def get_trading_policy() -> TradingPolicy:
         spread_entry_enabled=str(risk.get("spread_entry_enabled", False)).strip().lower() in ("true", "1", "yes", "on"),
         spread_legging_chase_steps=spread_chase_steps,
         spread_legging_window_seconds=spread_chase_window,
+        price_source_max_skew_pct=price_skew,
+        zero_dte_new_entry_cutoff=zero_dte_cutoff,
+        safe_mode_exit_cooldown_minutes=safe_mode_cooldown,
     )

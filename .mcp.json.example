@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ai-trader": {
+      "command": "bash",
+      "args": [
+        "scripts/run_mcp.sh"
+      ]
+    }
+  }
+}

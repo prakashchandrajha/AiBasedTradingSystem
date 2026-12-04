@@ -120,8 +120,8 @@ PY
     "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --selfcheck || rc=1
     echo "== 2/3 executor EV parity (guardian grid) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
-    echo "== 3/3 test suite =="
-    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests/test_ai_trader_system.py" "$ROOT_DIR/tests/test_position_math.py" -q || rc=1
+    echo "== 3/3 test suite (every test file: tests/ + stock_scanner/tests) =="
+    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests" "$ROOT_DIR/stock_scanner/tests" -q || rc=1
     if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
     echo "SELFTEST OK"
     ;;

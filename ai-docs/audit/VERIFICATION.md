@@ -11,7 +11,8 @@ Status vocabulary:
 |---|---|
 | VERIFIED | The audit's claim is true in the current code. |
 | PARTIAL | The mechanism exists but is incomplete, display-only, or does not cover the case the audit describes. |
-| FALSE | The claim is wrong about the code as it stands. |
+| CONTROL MISSING | The audit's question is answered "no": a control is missing. This is a GAP TO FIX, not a false finding. |
+| AUDIT WRONG | The auditor's claim itself is incorrect about the code. |
 | ALREADY HANDLED | The risk the audit raises is already prevented in code. |
 
 > The audit itself did not run the code. The file paths it cites in `ai-docs/audit/` do not exist;
@@ -55,7 +56,7 @@ Status vocabulary:
 | F7 | "`.mcp.json` contains an absolute path" | **VERIFIED** | See P4. | yes, P2 |
 | F8 | "`run_trader.sh start` / Guardian cannot be launched from a tool shell" (operational note, not in audit) | **VERIFIED (operationally)** | `run_trader.sh start` uses `nohup … &` inside a SYNC shell; the child dies with the shell. Launch Guardian as a background process with the PID written from inside it instead. | note only |
 
-### Audit's own errors to correct
+### AUDIT WRONG — the auditor's claim itself is incorrect
 
 | Claim in audit | Correction |
 |---|---|
@@ -118,7 +119,7 @@ Status vocabulary:
 |---:|---|---|---|---|---|
 | 31 | Long option vs vertical spread? | **ALREADY HANDLED** | `execution/cio_helper.py:467-520` computes the vertical-spread alternative with net delta, net debit, cushion, 4-leg friction and a hurdle; `sl-audit` emits `vertical_spread` for comparison. | — | — |
 | 32 | How is the strike chosen when liquidity differs? | PARTIAL | Entry checks spread/depth on the chosen contract; `sl-audit` recommends a strike, but EV is not optimised across strikes after spread/impact. | EV-after-liquidity strike search. | P1 |
-| 33 | Is IV percentile based on sufficient clean history? | **FALSE** | No IV-percentile computation exists anywhere; `IVR` appears only as prose conditions in `execution/strategy.yaml:55-63`. The regime router cannot evaluate it as written. | Implement or delete the IVR condition. | P1 |
+| 33 | Is IV percentile based on sufficient clean history? | **CONTROL MISSING** | No IV-percentile computation exists anywhere; `IVR` appears only as prose conditions in `execution/strategy.yaml:55-63`. The regime router cannot evaluate it as written. | Implement or delete the IVR condition. | P1 |
 | 34 | Can a contract with almost no executable bid be selected? | PARTIAL | Guarded: bid/ask spread and depth gate in `authorize_entry` (max spread 2.5 %, `live_option_depth_qty` vs quantity in the synthetic path). Not a minimum-bid-depth/quote-count gate per contract. | Explicit depth+quote-count gate. | P2 |
 | 35 | Are stock options blocked before physical-delivery risk? | **ALREADY HANDLED** | `is_delivery_restricted_stock` blocks E-4 and below (`T_MINUS_n_PHYSICAL_DELIVERY_BAN` in `authorize_entry`); the coordinator also rejects `<= 4` trading days for stocks (`resolve_safe_contract`) and forces a 15:10 time-stop. | — | — |
 | 36 | Are event risks machine-read from a calendar? | PARTIAL | Varuma supplies `fno_ban_list` (`modules/varuma/engine.py:687`) and the coordinator has a T=0 earnings blacklist (Gate 0), but there is no versioned results/policy event feed or blackout levels. | Event feed. | P2 |
@@ -159,13 +160,13 @@ Status vocabulary:
 
 | # | Question | Status | Evidence | Fix | Pri |
 |---:|---|---|---|---|---|
-| 59 | Does `selftest` run every relevant test file? | **FALSE** | `run_trader.sh selftest` runs only `test_ai_trader_system.py` + `test_position_math.py` (41 of 104 tests), omitting `tests/test_session_clock.py` and all of `stock_scanner/tests`. | Run the whole tree. | P2 |
+| 59 | Does `selftest` run every relevant test file? | **CONTROL MISSING** | `run_trader.sh selftest` runs only `test_ai_trader_system.py` + `test_position_math.py` (41 of 104 tests), omitting `tests/test_session_clock.py` and all of `stock_scanner/tests`. | Run the whole tree. | P2 |
 | 60 | Is every configuration change versioned with results? | **VERIFIED (absent)** | No policy hash is recorded on decisions; `strategy.yaml` is unversioned in the trade row. | `policy_hash` per decision. | P1 |
 | 61 | Can a whole session be replayed without live services? | PARTIAL | The tape records snapshots (`execution/tape.py`, SQLite), but no deterministic replay harness exists. | Event-sourced replay. | P1 |
 | 62 | Are process crashes injected during tests? | **VERIFIED (absent)** | No fault-injection tests (no Guardian kill, no feed disconnect, no order rejection harness in `tests/`). | Fault-injection suite. | P1 |
 | 63 | Is clock drift detected? | **VERIFIED (absent)** | No NTP/drift check; session gates trust local time. | Drift monitor. | P2 |
 | 64 | Are secrets guaranteed absent from logs and prompts? | PARTIAL (not verified) | Alerts append raw exception text (`append_alert(..., str(exc))`), so broker messages can reach the journal; no secret scanner found. The `.kite_session` is a symlink outside the repo, which is good. | Secret scanning + redaction. | P1 |
-| 65 | Is `.mcp.json` portable? | **FALSE** | Absolute paths to interpreter, server and `PYTHONPATH`. | Relative/env launcher. | P2 |
+| 65 | Is `.mcp.json` portable? | **CONTROL MISSING** | Absolute paths to interpreter, server and `PYTHONPATH`. | Relative/env launcher. | P2 |
 | 66 | Can the system explain why it skipped? | PARTIAL | Free-text reasons (`log_stand_aside(reason=…)`), flow-radar status codes, and structured `REJECTED` reasons in `authorize_entry`. These are strings, not a stable reason-code enum. | Reason-code enum. | P2 |
 | 67 | Is each agent benchmarked on identical decisions? | **VERIFIED (absent)** | No blind replay tournament, no locked-input comparison. | Replay tournament. | P2 |
 | 68 | What is the rollback procedure after a bad deployment? | **VERIFIED (absent)** | No documented or scripted rollback; `run_trader.sh` has no version switch. | Rollback + paper fallback. | P1 |
@@ -178,13 +179,28 @@ Status vocabulary:
 |---|---|
 | VERIFIED | 20 |
 | PARTIAL | 39 |
-| FALSE | 4 |
+| CONTROL MISSING | 4 |
 | ALREADY HANDLED | 5 |
 | **Total** | **68** |
 
 VERIFIED-as-*risk* (i.e. the audit is right that a control is missing): #2, #5, #7, #16, #21, #22, #23, #24, #28, #37, #39, #43, #52, #53, #56, #58, #60, #62, #63, #67 → these are the fix list, not a clean bill of health.
 
-FALSE: #18 (calendar is hard-coded, not exchange-sourced), #33 (no IV percentile exists), #59 (selftest skips suites), #65 (`.mcp.json` not portable).
+**CONTROL MISSING** (question answered "no" — gaps to fix, NOT false findings):
+
+| # | Question | State |
+|---:|---|---|
+| 18 | Trading calendar exchange-sourced? | Hard-coded in `strategy.yaml: market_calendar`; expiry inferred as `weekday() == 1` |
+| 33 | IV percentile from clean history? | No implementation exists; `IVR` is prose in `strategy.yaml` only |
+| 59 | `selftest` runs every test file? | Now fixed: `run_trader.sh selftest` runs `tests/` **and** `stock_scanner/tests` |
+| 65 | `.mcp.json` portable? | Absolute interpreter, server and `PYTHONPATH` paths |
+
+**AUDIT WRONG** (claims about the code that are incorrect):
+
+| Claim | Reality |
+|---|---|
+| "`run_autonomous_cycle()` implements … execution" | It never executes; it returns `QUALIFIED` at Gate 4 |
+| "Fifty cross-examination questions" | The tables contain **68** |
+| "Two contradictory authority models" as two *live* paths | The autonomous coordinator is never instantiated in production |
 
 Audit findings: 5 VERIFIED, 1 PARTIAL.
 

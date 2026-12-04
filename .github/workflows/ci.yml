@@ -1,0 +1,42 @@
+name: CI
+
+# A green badge is evidence; "it passed on my machine" is not. `selftest` is the same
+# command AGENTS.md tells every agent to run: tape harness, EV parity, doc drift, doc
+# contract, then the whole test tree. The secrets job keeps runtime state and tokens out
+# of this public repo.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    name: Selftest (tape, EV parity, docs, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install numpy pyyaml pytest fastmcp
+          # mcuda imports torch at module import time, so the suite needs it too (CPU build).
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Selftest
+        run: ./run_trader.sh selftest
+
+  secrets:
+    name: Secrets scan (no tokens, no runtime state)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan the tracked tree for session state, env files and credentials
+        run: bash scripts/scan_secrets.sh

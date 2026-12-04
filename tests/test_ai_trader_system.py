@@ -2425,3 +2425,28 @@ def test_router_never_returns_a_doc_that_does_not_exist() -> None:
 
 def test_every_emitted_reason_code_is_documented() -> None:
     assert doc_drift.check() == 0
+
+
+def test_the_drift_check_sees_fstrings_and_code_constants(tmp_path: Path) -> None:
+    # A reason built by an f-string and a code held in a `..._CODE` constant were both
+    # invisible while only quoted literals on hint-word lines were scanned.
+    src = tmp_path / "sample.py"
+    src.write_text(
+        'reason = f"SAFE_MODE_EXIT_COOLDOWN:{minutes}m"\n'
+        'ORDER_REJECTION_CODE = "ORDER_REJECTION_STREAK"\n'
+        'raise PolicyError(f"Cannot read policy: {POLICY_PATH}")\n',
+        encoding="utf-8",
+    )
+    codes = doc_drift.collect_codes([src])
+    assert "SAFE_MODE_EXIT_COOLDOWN" in codes
+    assert "ORDER_REJECTION_STREAK" in codes
+    assert "POLICY_PATH" not in codes  # a substituted constant is not a code
+
+
+def test_the_drift_check_never_covers_a_longer_code_with_a_shorter_row() -> None:
+    # Documented prefix → longer dynamic suffix is allowed (allow-list only); the reverse
+    # direction used to let a truncated or misspelled emitted code pass.
+    documented = {"SAFE_MODE", "SAFE_MODE_EXIT_COOLDOWN"}
+    assert doc_drift._covered("SAFE_MODE", documented)
+    assert doc_drift._covered("SAFE_MODE_EXIT_COOLDOWN:29.0m", documented)
+    assert not doc_drift._covered("SAFE_MODE_FAILURE", documented)

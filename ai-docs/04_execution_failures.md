@@ -19,50 +19,93 @@ Every entry/trigger/management call. This doc is consulted, never called.
 - **HARD** a code you cannot find here is a hard stop: report it, do not improvise.
 - **HARD** `execution/doc_drift.py --check` fails `selftest` if a code is missing here.
 - **NEVER** retry a rejected order more than once without reading its code.
+- **HARD** the table also carries emitted *labels* (`PRE_MARKET`, `IN_TRADE`, `LIVE_EXCHANGE`,
+  `CATCH_UP`): they are reasons and tags, never a veto, and their row says so.
+- **HARD** prefix matching is one-directional: a row may cover a longer dynamic suffix only
+  for a prefix listed in `doc_drift.DYNAMIC_SUFFIX_PREFIXES`, and never the reverse.
 
 ## 6. Decision table — reason code table
 
 | Code | Meaning | Mandatory next step |
 |---|---|---|
+
 | `ALL_SQUARED_OFF` | Nothing is open. | None; manage nothing, start from `00_START_HERE.md`. |
+| `ASK_SLIPPAGE_VETO` | The option or hedge ask moved past the allowed slippage. | No order at that ask; re-arm only if the ask returns inside the cap. |
+| `ATR_BREAKEVEN_VETO` | A trail to breakeven would land inside option ATR noise. | Keep the current stop; retry once the ATR band clears. |
+| `ATR_CHANDELIER_VETO` | A chandelier trail would cross the live mark. | Keep the current stop; re-audit the band. |
+| `AXIS_FLIPPED` | The time-spread axis flipped sign mid-trade. | Re-audit the spread; do not hold it on the old axis. |
 | `AXIS_TOO_FLAT` | Time-spread axis is too flat to price. | Skip the spread; long premium only if the pillars pass. |
 | `BARRIER_NOT_SOLVABLE` | The barrier cannot be inverted to a price. | No trigger on it; pick a barrier that converts. |
 | `BARRIER_ON_WRONG_SIDE` | The barrier is already behind the market. | Re-derive the level; never chase it. |
 | `BARRIER_THROUGH_MARK` | The barrier already sits through the mark. | Re-audit; a trigger there fires instantly. |
+| `BOOK_RISK_CAP_EXCEEDED` | Open risk at the stops would exceed the daily limit. | No entry; trim or close before adding risk. |
 | `BRIEFING_REFRESH_ERROR` | The briefing rebuild failed. | Keep the cached briefing, note the age, retry once. |
 | `BROKER_BOOK_UNAVAILABLE` | The broker position book cannot be read. | Not a clean reconcile; no live entries until it is readable. |
 | `BULLISH_EXPANSION` | Regime label: bullish expansion. | Read `02`/`03` per the router; not an instruction by itself. |
 | `CANCELLED_BY_MASTER` | You cancelled the trigger. | None; re-arm only from `02`. |
+| `CANNOT_REMOVE_SAFE_MODE_LATCH` | The latch file could not be removed. | Treat SAFE MODE as still latched; fix permissions, do not trade on it. |
+| `CAS_EOD_SQUARE_OFF` | Guardian squared off on the CAS EOD schedule. | Accept it; journal the exit and re-read the router. |
+| `CATCH_UP` | Session-clock log label: the loop was late and caught up. | None; it is a log label, not a refusal. |
+| `CE_SPOT_SL` | A CE spot stop input was rejected by the broker. | Re-derive the stop from a completed bar. |
+| `CIO_PARTIAL_BOOK` | A partial book failed; the remainder is still open. | Retry once, then alert and reconcile. |
 | `CLOSE_FAILED` | The exit did not complete. | The trade is still open: retry once, then alert and reconcile. |
+| `COOLDOWN_30M_ACTIVE` | Two consecutive losses latched the 30-minute cooldown. | No new entry until it clears; manage what is open. |
 | `CORRUPT_RECONCILIATION_FILE` | The reconciliation latch is unreadable. | Treat as latched: no entries; reconcile with the broker. |
 | `CORRUPT_SAFE_MODE_CLEAR_FILE` | The clear record is unreadable. | Fail closed: charge the full cooldown. |
 | `CORRUPT_SAFE_MODE_FILE` | The SAFE MODE latch is unreadable. | Treat as latched; a human inspects and clears. |
 | `CROWDED_WITHOUT_WALL` | Position is crowded but no wall to trade against. | Stand aside; no entry without a wall. |
+| `DAILY_DRAWDOWN_HARD_HALT` | Combined realised + unrealised PnL hit the daily loss limit. | Stand aside for the day; no new entry, exits only. |
+| `DESK_COLLISION` | The symbol is open in Trader 2's book (collision firewall). | Do not trade it; pick another candidate. |
+| `DUPLICATE_OPEN_UNDERLYING` | That underlying already has an open trade. | Manage the open one; no second position. |
 | `EMPTY_UNIVERSE` | The scan returned no symbols. | Report the feed; do not fabricate candidates. |
+| `EXCEEDS_DEMAT_BUDGET` | Deploying this ticket would exceed the Demat budget. | Smaller lots or stand aside; never borrow the reserve. |
+| `EXCEEDS_MAX_TRADE_RISK` | Ticket risk at the stop exceeds `max_single_trade_risk_inr`. | Smaller lots or a tighter (never looser) stop. |
+| `EXPIRY_DAY_FLAT_1455` | Expiry day: entries closed, the 14:55 flat is running. | Manage exits only; be flat by 14:55. |
 | `EXTENSION_CAPTURE_ERROR` | The Screener extension capture failed. | Use the cached intel and say it is stale. |
 | `FIRST_POLL_OF_SESSION` | The first tape poll; no baseline yet. | Normal; wait for the next poll. |
 | `FLOW_NOT_YET_ACCELERATING` | Flow exists but is not accelerating. | Do not force a breakout; wait for acceleration. |
 | `FLOW_NO_LONGER_ARRIVING` | Flow has stopped. | If in trade: re-validate or exit; if flat: stand aside. |
+| `FLOW_STILL` | Institutional flow has not started. | Wait; do not force a breakout. |
+| `GRADUATED_TRAIL_VETO` | One trail step would close more of the gap than the cap allows. | Move the stop in smaller steps. |
+| `GUARDIAN_HEARTBEAT_STALE` | The Guardian heartbeat is missing or older than 15 s. | Reduce-only until the heartbeat is fresh. |
+| `GUARDIAN_OPT_SL` | Guardian closed the option at its hard stop. | Accept the loss; no re-entry for 10–15 min. |
+| `GUARDIAN_SPOT_SL` | Guardian closed on the spot stop. | Accept the loss; re-audit before any retry. |
 | `HARD_DELIVERY_EXIT` | The E-4/E-5 delivery protection closed the trade. | Accept it; no re-entry on that stock. |
+| `HARD_E4_DELIVERY_EXIT` | E-4 delivery protection forced the exit. | Accept it; no current-month re-entry on that stock. |
+| `HARD_E5_DELIVERY_EXIT` | E-5 delivery protection forced the exit. | Accept it; no current-month re-entry on that stock. |
+| `HARD_EOD` | The hard EOD square-off ran. | Accept it; the book is 100% cash. |
 | `HARD_EOD_SQUARE_OFF` | Guardian squared off at the EOD cutoff. | Accept it; write the missed management clock into `LESSONS.md`. |
 | `HARD_OPTION_SL` | The hard option stop filled. | Accept the loss; no re-entry for 10–15 min. |
 | `HARD_SPOT_SL` | The hard spot stop filled. | Accept the loss; re-audit before any retry. |
 | `HIGH_RISK` | A candidate scored high risk. | Smaller size, spread, or stand aside. |
+| `INVALID_DIRECTION` | Direction is not `CE` or `PE`. | Fix the call; nothing is routed. |
+| `INVALID_JSON` | The Screener bridge received an invalid JSON payload. | Fix the payload; retry once. |
 | `INVALID_LOTS` | Lots is zero or negative. | Fix the call; never round up. |
+| `INVALID_OPTION_SL` | The option stop is missing, zero or not below the entry. | Re-derive the stop; never place it above entry. |
+| `INVALID_SPOT_CONDITION` | The spot condition cannot be parsed. | Re-derive it from a completed bar. |
+| `INVALID_SPOT_SL` | The spot stop sits on the wrong side of the live spot. | Re-derive the spot stop from the bar. |
 | `INVALID_SPOT_TRIGGER` | The spot trigger is not a valid price. | Re-derive it from a completed bar. |
 | `INVALID_SYMBOL` | The symbol is not in the master. | Do not trade it; re-read the universe. |
+| `INVALID_TRAIL_SL` | The requested trail is looser than the current stop or sits through the mark. | Only tighten; re-derive it from the band. |
+| `IN_TRADE` | Router label: an open position is being managed. | Manage it per `03_trade_management.md`. |
 | `IVR_KNOWN` | IV percentile is known. | Use it as one more pillar, never alone. |
 | `IVR_UNKNOWN` | No clean IV history. | Do not claim an IVR regime; lean on other pillars. |
 | `LEG2_PARTIAL_UNWOUND` | The hedge leg partly filled and was unwound. | No new entries; check the ledger, then reconcile. |
 | `LEG2_RECONCILIATION_REQUIRED` | The long leg could not be unwound. | Blocked until reconciled; reduce-only. |
 | `LEG2_REJECTED_UNWOUND` | The hedge leg was rejected; the long leg was sold back. | Verify flat in the ledger, then re-audit before retrying. |
+| `LIVE_EXCHANGE` | Source tag prefix for a live exchange fill. | None; it is a tag, not a refusal. |
 | `LIVE_EXCHANGE_EXIT` | Guardian closed a live position at the exchange. | Accept, journal, re-read the router. |
+| `LIVE_EXCHANGE_PARTIAL` | A live partial exit was placed. | Reconcile the quantity; the remainder is still open. |
 | `LIVE_EXIT_REJECTED` | The exchange rejected the exit. | Retry once, then alert; the position is unprotected. |
 | `LIVE_KITE_BATCH` | Live breadth came from Kite in one batch. | Normal; not an error. |
 | `LIVE_ORDER_REJECTED` | The broker rejected the order. | Read the typed reason; do not resubmit blindly. |
 | `LIVE_PARTIAL_REJECTED` | A partial fill was rejected. | Reconcile quantity before any new order. |
 | `LOGGED_STAND_ASIDE` | The no-trade decision was journaled. | None; that is the correct outcome. |
+| `LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE` | The long leg could not be sold after the hedge leg closed. | Reduce-only until reconciled; the leg is unprotected. |
+| `MARKET_CLOSED` | Router label: the market is closed (post-market or weekend). | Write the day up; no orders. |
+| `MAX_CONCURRENT_POSITIONS` | The concurrent-position cap is reached. | No new entry; manage what is open. |
 | `MC_ENGINE_NOT_AVAILABLE` | The Monte Carlo engine is unavailable. | Treat EV as unknown; never invent a number. |
+| `MICROSTRUCTURE_ENTRY_VETO` | A trail would land inside the exact-entry dead-zone. | Keep the current stop; re-audit the spread. |
 | `MISSING_SYMBOL` | No symbol supplied. | Fix the call. |
 | `MISSING_SYMBOL_OR_CONTRACT` | Symbol or contract missing. | Fix the call. |
 | `NON_POSITIVE_INPUT` | A price or size input is not positive. | Re-read the live quote; never guess. |
@@ -72,33 +115,60 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `NO_CANDIDATE_PASSED_FLOW_GATES` | Nothing passed the flow gates. | Stand aside; do not lower the gates. |
 | `NO_FLOW_FOUND` | No institutional flow found. | Stand aside (`log_stand_aside`). |
 | `NO_LIVE_FLOW_ROW` | No live flow row for the symbol. | Skip it; do not infer flow. |
+| `NO_LIVE_QUOTE_FOR` | No live quote for the contract. | No order; retry after the feed recovers. |
 | `NO_LIVE_SPOT_OR_ATR` | No live spot or ATR. | Skip; retry after the feed recovers. |
 | `NO_MATCHING_ARMED_TRIGGER` | No armed trigger matched. | Arm one, or do nothing. |
+| `NO_NEW_ENTRIES` | Router label: the clock forbids new entries, a position is open. | Manage only. |
+| `NO_NEW_ENTRIES_FLAT` | Router label: flat, but the clock forbids entries. | Wait or stand aside; do not arm. |
 | `NO_PREVIOUS_POLL` | No previous tape poll to compare with. | Wait for the next poll. |
 | `NO_UNIVERSE` | No F&O universe returned. | Report the feed; no entries. |
 | `OFFLINE_NO_LIVE_FEED` | The live feed is offline. | No orders; read `08_safe_mode.md`. |
 | `OPENED_TRADE` | The entry filled and is open. | Switch to `03_trade_management.md`. |
+| `OPEN_TRADE_NOT_FOUND` | No open trade for that id. | Re-read `get_portfolio`; do not invent one. |
+| `OUTSIDE_ENTRY_WINDOW` | The entry would fall outside the session window. | No order; wait for the window. |
 | `PARTIAL_BOOKED` | Part of the position was booked. | Update the stop on the remainder; re-read `position_math`. |
 | `PARTIAL_BOOK_FAILED` | The partial book did not execute. | The full position is still open: retry once, then alert. |
 | `PARTIAL_PROFIT_BOOK_CIO` | A profit-taking partial was executed. | Trail the remainder; do not re-add. |
 | `PARTIAL_SQUAREOFF_RETRY_NEEDED` | A partial square-off needs a retry. | Retry once; the remainder stays open. |
+| `PE_SPOT_SL` | A PE spot stop input was rejected by the broker. | Re-derive the stop from a completed bar. |
+| `POLL_AGE` | The tape pulse is older than `MAX_POLL_AGE_S`. | Treat the pulse as stale; wait for a fresh one. |
 | `POSITIONS_CONSISTENT` | Ledger and broker agree. | Proceed; in PAPER this proves local consistency only. |
 | `POSITIONS_MISMATCH` | Ledger and broker disagree. | `RECONCILIATION_REQUIRED`: reduce-only until they match. |
+| `PRE_MARKET` | Router label: pre-market or opening quarantine. | Follow `01_pre_market.md`; no entries. |
+| `PROMOTER_PLEDGE` | Screener risk flag: promoter pledged a share of the holding. | Smaller size or stand aside. |
 | `RANGEBOUND_STAND_ASIDE` | Regime D: range-bound. | Stand aside; no naked premium. |
 | `RECONCILE_NO_LEDGER` | No ledger to reconcile against. | Fix the wiring; do not clear SAFE MODE. |
+| `RECONCILIATION_REQUIRED` | The ledger and the broker book are unreconciled. | Reconcile; no entries until they match. |
 | `RED_LIGHT` | The generals gate says bearish. | Read `02`; CE needs a much stronger case. |
+| `SAFE_MODE_ACTIVE` | SAFE MODE is latched. | Reduce risk; only the owner clears it. |
+| `SAFE_MODE_EXIT_COOLDOWN` | The 30-minute post-clear entry cooldown is running. | No entries; exits and `manage_position` stay open. |
+| `SCORE_DECAY` | The setup score decayed below its peak threshold. | Exit or stand aside; re-audit from scratch. |
+| `SELECTION_OPEN` | Router label: flat and the clock allows a new entry. | Run the full audit in `02_trade_selection.md`. |
+| `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Monte Carlo EV at the stop is below zero. | No entry; the payoff does not pay for the risk. |
+| `SHORT_BID_VETO` | The hedge leg's bid is outside the allowed band. | No spread at that bid; re-arm later. |
 | `SKIPPED_VERTICAL_SPREAD` | Monte Carlo was skipped for a spread. | Expected: a spread's payoff is capped. |
 | `SL_UPDATED` | The stop move was accepted. | None; continue managing. |
+| `SPREAD_ASK_SLIPPAGE` | The spread's net debit exceeded the ask cap. | No order; re-arm if the debit returns inside the cap. |
 | `STALE_DATA` | The data is stale. | Do not act on it; note the age and retry. |
 | `STAND_ASIDE` | A deliberate no-trade decision. | None; journal it and move on. |
+| `STARTUP_RECONCILE` | Guardian startup reconciliation ran. | Read its status; a mismatch latches SAFE MODE. |
+| `STOP_INSIDE_OPTION_NOISE` | The stop is inside 0.5σ of option noise. | Widen the stop before entry; never widen it afterwards. |
+| `STOP_LOSS` | Guardian stop-loss exit message prefix. | Accept the exit; journal the reason. |
 | `TRADE_OPENED` | Alert: a trade opened. | Manage it per `03`. |
 | `TRAIL_UPDATE_FAILED` | The stop update failed. | The old stop stands: retry once, then alert. |
 | `TTL_EXPIRED` | The armed trigger expired. | Re-arm from `02` only if the setup still exists. |
+| `T_MINUS` | Physical-delivery T-minus ban (T-4 / T-5) for that stock. | No current-month entry on that stock. |
 | `UNKNOWN_REGIME` | The regime could not be classified. | Smaller size or stand aside. |
+| `UNSUPPORTED_ACTION` | The broker was asked for an action it does not implement. | Fix the call; do not retry blindly. |
 | `VERTICAL_DELTA_TOO_SMALL` | The spread's net delta is too small to pay. | Wider strikes or a single leg. |
 | `VIX_VETO` | India VIX is outside the viable band. | Stand aside or spreads only. |
 | `WAITING_SPOT_BARRIER` | The trigger is armed, waiting for spot. | Wait; re-audit the stop if older than 2 min. |
 | `WARMING_UP` | The scan is still warming up. | Wait for the next cycle. |
+| `WATCHDOG_DEAD` | A dead watchdog: nothing would restart the Guardian. | No entries; start both and say so. |
+| `WIDE_BID_ASK_SPREAD` | The bid-ask spread is wider than the cap. | No order; wait for liquidity. |
+| `ZERO_DTE_ENTRY_CUTOFF` | A new 0-DTE index entry after 14:30 on expiry day. | No new 0-DTE entry; be flat by 14:55. |
+| `ZERO_PRICE_FOR` | A zero price came back for the contract. | Re-read the quote; no order. |
+| `ZERO_SHORT_BID_FOR` | A zero bid came back for the hedge leg. | No spread; re-read the quote. |
 
 ## 7. Output
 Every code above is written to `execution/runtime/alerts.jsonl` and/or the decision

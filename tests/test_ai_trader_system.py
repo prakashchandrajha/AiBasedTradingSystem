@@ -2283,6 +2283,21 @@ def test_cold_start_3_stale_heartbeat_goes_reduce_only() -> None:
     assert "manage_position" in ctx["allowed_actions"]
 
 
+def test_cold_start_5_dead_watchdog_with_a_live_guardian_allows_no_entries() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 2, 11, 20, tzinfo=IST),
+        heartbeat_age_s=3.0,  # Guardian is alive and beating
+        watchdog_alive=False,  # but nothing would restart it if it died
+        open_positions=1,
+    )
+    assert ctx["doc"] == session_context.DOC_SAFE_MODE
+    assert ctx["mode"] == session_context.MODE_NO_ENTRIES
+    assert ctx["reason"] == "WATCHDOG_DEAD"
+    assert "authorize_entry" in ctx["forbidden_actions"]
+    assert "arm_trigger" in ctx["forbidden_actions"]
+    assert "manage_position" in ctx["allowed_actions"]
+
+
 def test_cold_start_4_expiry_afternoon_exits_before_the_flat() -> None:
     ctx = _cold_start(
         datetime(2026, 12, 1, 14, 50, tzinfo=IST),  # Tuesday expiry, past 14:40

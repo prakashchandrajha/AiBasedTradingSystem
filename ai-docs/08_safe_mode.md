@@ -32,7 +32,8 @@ Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside 
 | NSE MCP down | `nse_query` errors | Kite facts still served; pre-open facts cached | Do not invent auction/OI facts; skip auction-dependent setups | NSE answers again |
 | Kite down | quote/position calls fail | Entries and exits fail closed, alerts appended | Stop new entries; report; do not guess prices | Kite answers and reconcile passes |
 | Guardian dead | heartbeat missing or > 15 s | Watchdog restarts it | Assume stops were unenforced in the gap; reconcile | Heartbeat fresh + reconcile passes |
-| Watchdog dead | watchdog PID missing, heartbeat stale | Nothing restarts Guardian | Start both (`./run_trader.sh start`) and say so | Both PIDs live |
+| Watchdog dead, Guardian alive | watchdog PID missing, heartbeat < 15 s | `WATCHDOG_DEAD` → `NO_ENTRIES`; nothing restarts Guardian, so exits still pass | Say so; treat the next Guardian crash as unenforced | Start both (`./run_trader.sh start`) | Both PIDs live |
+| Watchdog dead, heartbeat stale | watchdog PID missing, age > 15 s | `WATCHDOG_DEAD` + `GUARDIAN_HEARTBEAT_STALE` → `REDUCE_ONLY` | Assume stops were unenforced in the gap; reconcile | Both PIDs live and fresh |
 | Heartbeat stale | age > 15 s | Watchdog restart path | Reduce-only until fresh | Fresh heartbeat |
 | Price disagreement | Kite vs NSE/Desk skew > `price_source_max_skew_pct` | `PRICE_SOURCE_DISAGREEMENT` rejects entries | Re-check both feeds; no order at a disputed price | Feeds agree |
 | Reconciliation mismatch | ledger vs broker book differ | `RECONCILIATION_REQUIRED` blocks entries | Reconcile with the broker; do not clear it to trade | Books match |

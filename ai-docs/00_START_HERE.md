@@ -8,7 +8,7 @@ heartbeat, reconciliation and cooldown state the clock does not.
 
 | Phase | IST window | State trigger | Doc | Allowed | Forbidden | Exit when |
 |---|---|---|---|---|---|---|
-| Safe mode / fault | any | SAFE MODE latched, reconciliation required, heartbeats stale (> 15 s), watchdog dead | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger` | latch cleared by a human + 30-min cooldown elapsed |
+| Safe mode / fault | any | SAFE MODE latched, reconciliation required, heartbeats stale (> 15 s), watchdog dead (`NO_ENTRIES`, or `REDUCE_ONLY` if the heartbeat is stale too) | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger` | latch cleared by a human + 30-min cooldown elapsed |
 | Post-market | 15:15 → 08:30 | flat, market closed / weekend | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger` | next session pre-market |
 | Pre-market | 08:30 → 09:25 | entries not allowed yet, incl. opening quarantine | `01_pre_market.md` | `get_session_context`, `get_morning_prep`, `get_trading_authority`, `get_compact_radar`, `cancel_trigger` | `authorize_entry`, `arm_trigger` | 09:25 or an explicit open |
 | In-trade | 09:25 → 15:15 | ≥ 1 open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` | flat |

@@ -140,12 +140,29 @@ def build_session_context(
             _READ + ["manage_position"],
             ["authorize_entry", "arm_trigger"],
         )
-    if heartbeat_age_s is None or float(heartbeat_age_s) > heartbeat_stale_after_s:
+    heartbeat_stale = (
+        heartbeat_age_s is None or float(heartbeat_age_s) > heartbeat_stale_after_s
+    )
+    if not watchdog_alive and not heartbeat_stale:
+        # A dead watchdog is a fault of its own: nothing restarts the Guardian, so its next
+        # crash goes unnoticed and stops are unenforced until a human looks. The Guardian is
+        # alive, so exits still work; that is risk reduction, not permission to add risk.
+        return _out(
+            DOC_SAFE_MODE,
+            MODE_NO_ENTRIES,
+            "WATCHDOG_DEAD",
+            _READ + ["manage_position"],
+            ["authorize_entry", "arm_trigger"],
+        )
+    if heartbeat_stale:
         reason = (
             "GUARDIAN_HEARTBEAT_MISSING"
             if heartbeat_age_s is None
             else f"GUARDIAN_HEARTBEAT_STALE:{round(float(heartbeat_age_s), 1)}s"
         )
+        if not watchdog_alive:
+            # Dead restarter AND a stale Guardian: nothing is enforcing the stops right now.
+            reason = f"WATCHDOG_DEAD:{reason}"
         return _out(
             DOC_SAFE_MODE,
             MODE_REDUCE_ONLY,

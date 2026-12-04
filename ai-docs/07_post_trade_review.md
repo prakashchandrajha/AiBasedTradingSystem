@@ -1,5 +1,8 @@
 # 07 — Post-trade review (after the flat)
 
+## Header
+Review · 15:15 → 08:30 IST, after the flat and before the next pre-market.
+
 ## Read first
 `AGENTS.md`, `ai-docs/04_execution_failures.md`, `ai-docs/LESSONS.md`, today's journal.
 

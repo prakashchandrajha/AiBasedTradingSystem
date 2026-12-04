@@ -1,5 +1,9 @@
 # 06 — Agent handover (joining mid-session)
 
+## Header
+Handover · mid-session, whenever an agent joins a desk that may already
+have open positions.
+
 ## Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
 `ai-docs/08_safe_mode.md`, today's journal (`ai-docs/journal/YYYY-MM-DD.md`) if it exists.
@@ -18,6 +22,15 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` until steps 4–5
 - **NEVER** manage a position before re-reading its thesis.
 - **NEVER** assume the previous agent's state is current: the tape and journal are history,
   not permission.
+
+## Decision table
+| Observed state | Next step |
+|---|---|
+| The router names `08_safe_mode.md` | Stop; `08_safe_mode.md`; only the owner re-arms entries. |
+| `RECONCILIATION_REQUIRED` | Reconcile with the broker book before anything else. |
+| Heartbeat stale or missing | Assume the Guardian is dead; `./run_trader.sh start` and say so. |
+| Thesis missing from the journal | Treat the position as unowned: re-derive it or exit it. |
+| Every thesis re-validated | Manage per `03_trade_management.md`. |
 
 ## Handover sequence
 | # | Step | Tool | Why |

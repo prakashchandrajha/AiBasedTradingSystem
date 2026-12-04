@@ -1,5 +1,9 @@
 # 05 — Portfolio risk (book, not trade)
 
+## Header
+Portfolio · whenever an entry, exit or partial changes the book; re-read
+`get_portfolio` first.
+
 ## Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
 `execution/position_math.py`, `execution/trader_cockpit.py` (`get_portfolio_status`).

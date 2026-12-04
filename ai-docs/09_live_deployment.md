@@ -1,5 +1,8 @@
 # 09 — Live deployment (PAPER → LIVE)
 
+## Header
+LIVE deployment · never during a session; every blocker below is closed by a human.
+
 ## Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/08_safe_mode.md`,
 `ai-docs/audit/VERIFICATION.md`, `ai-docs/audit/OPEN_QUESTIONS.md`.
@@ -24,6 +27,14 @@ this session; anything that reads, copies or asks for Kite credentials or tokens
 - **NEVER** touch `.kite_session`, tokens, TOTP or login flows as an agent. The owner
   logs in; `preflight` only reads whether the session is valid today.
 - **NEVER** enable live while `RECONCILIATION_REQUIRED` or a SAFE MODE latch is set.
+
+## Decision table
+| Task | Venue | Allowed |
+|---|---|---|
+| Any test, rehearsal or backtest | `PAPER` | Everything this repo does. |
+| A code or policy change | PAPER only | Never while a session is live. |
+| A real order | `LIVE` | Only after every blocker below is closed by a human. |
+| Clearing a fault | `LIVE` | Only `./run_trader.sh clear-safe-mode "<why>"`. |
 
 ## Blockers (must be closed by a human before LIVE)
 | # | Blocker | Why it blocks live |

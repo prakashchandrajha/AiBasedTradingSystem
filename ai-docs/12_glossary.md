@@ -1,5 +1,8 @@
 # 12 — Glossary
 
+## Header
+Vocabulary · any time a term, code or unit is unclear.
+
 ## Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`.
 
@@ -14,6 +17,14 @@ None. This doc is read-only vocabulary.
 - **HARD** a term used in a doc but missing here is a doc bug: add it here, not in a chat.
 - **NEVER** invent a synonym for an existing term (it breaks doc drift and the reason-code
   check).
+
+## Decision table
+| You need | Look in |
+|---|---|
+| The meaning of a reason code | `04_execution_failures.md` (this doc only names it) |
+| A phase, or which doc to read | `00_START_HERE.md` |
+| A tool and its cost | `11_tool_map.md` |
+| A unit, rate or price rule | The doc that owns it, then this table |
 
 ## Terms
 | Term | Meaning |

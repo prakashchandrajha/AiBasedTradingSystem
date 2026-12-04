@@ -1,5 +1,8 @@
 # 11 — Tool map (every MCP tool, when to use it)
 
+## Header
+Tools · before the first call of a session, and whenever a tool surprises you.
+
 ## Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`.
 
@@ -15,6 +18,15 @@ Server: `ai-trader`, launched by `scripts/run_mcp.sh` (repo-relative, see `.mcp.
 - **NEVER** loop `get_briefing` (≈130 KB JSON) when `get_compact_radar` (≈20 lines) answers
   the question.
 - **NEVER** poll NSE for data Kite already returns.
+
+## Decision table
+| Question | Cheapest tool | Never |
+|---|---|---|
+| Which doc now? | `get_session_context` | Guess from the clock |
+| Can I enter? | `authorize_entry` | A direct order path (`direct_order_mcp_enabled: false`) |
+| What is open? | `get_portfolio` | The session's memory |
+| Is the stop still right? | `get_trade_pulse`, `audit_sl_sizing` | Editing the stop by hand |
+| Full picture? | `get_briefing` once | Looping it in a fast session |
 
 ## Tool table
 | Tool | What it does | Cost | Use when |

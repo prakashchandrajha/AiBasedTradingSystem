@@ -1,5 +1,8 @@
 # 08 — Safe mode and component failure
 
+## Header
+Faults · any time; this doc outranks every phase doc while a fault is latched.
+
 ## Read first
 `AGENTS.md`, `ai-docs/04_execution_failures.md`, `execution/guardian.py`,
 `execution/reconciler.py`, `execution/safe_mode_control.py`.
@@ -26,6 +29,16 @@ Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside 
   reason. Exits and `manage_position` stay open.
 - **NEVER** clear it automatically, on a timer, or "because the desk looks fine now".
 - **NEVER** widen a stop, or add a position, while a component is unhealthy.
+
+## Decision table
+| Fault state | Mode | Entries | Exits |
+|---|---|---|---|
+| SAFE MODE latched | `REDUCE_ONLY` | Forbidden | Allowed |
+| Reconciliation required | `REDUCE_ONLY` | Forbidden | Allowed |
+| Heartbeat stale or missing | `REDUCE_ONLY` | Forbidden | Allowed |
+| Watchdog dead, Guardian alive | `NO_ENTRIES` | Forbidden | Allowed |
+| Post-clear cooldown | `NO_ENTRIES` | Forbidden | Allowed |
+| Every component healthy and reconciled | Router's doc | Allowed | Allowed |
 
 ## Failure table
 | Failure | Detection | Automatic system action | Agent must do | How to exit |

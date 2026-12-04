@@ -1,5 +1,8 @@
 # 10 — Decision schema (the written thesis)
 
+## Header
+Thesis contract · before every `authorize_entry`, in every phase.
+
 ## Read first
 `AGENTS.md`, `ai-docs/02_trade_selection.md`, `ai-docs/04_execution_failures.md`.
 
@@ -20,6 +23,14 @@ it is journaled and cannot be edited later.
   and/or an option stop, named in the text *and* passed as `spot_stop_loss` /
   `stop_loss_option`.
 - **NEVER** auto-author a thesis, and never edit one after the entry.
+
+## Decision table
+| Request | Verdict | Code |
+|---|---|---|
+| Thesis missing or empty | Rejected | `THESIS_REQUIRED` |
+| Thesis shorter than `thesis_min_chars` | Rejected | `THESIS_TOO_SHORT` |
+| Thesis without an invalidation level | Rejected | `THESIS_NO_INVALIDATION` |
+| Thesis with a level, a trigger and an invalidation | Accepted | — |
 
 ## Thesis template
 ```

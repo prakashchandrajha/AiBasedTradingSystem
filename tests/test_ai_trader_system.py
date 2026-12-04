@@ -42,6 +42,7 @@ import mcp_server
 from options_analytics import OptionStrikeData
 import paper_ledger
 from paper_ledger import AIPaperLedger
+import doc_contract
 import doc_drift
 import reconciler
 import safe_mode_control
@@ -2476,6 +2477,28 @@ def test_router_never_returns_a_doc_that_does_not_exist() -> None:
 
 def test_every_emitted_reason_code_is_documented() -> None:
     assert doc_drift.check() == 0
+
+
+def test_ai_docs_follow_the_template_and_name_real_tools_and_files() -> None:
+    # 3 of the 8 defects were doc-vs-code drift the reason-code check cannot see: a doc
+    # missing a template section, a tool name that no longer exists, a path that never did.
+    assert doc_contract.check() == 0
+
+
+def test_the_doc_contract_flags_a_stale_tool_and_a_missing_path() -> None:
+    text = "# X\n\n## Read first\n`get_imaginary_radar` then `execution/no_such_module.py`\n"
+    tools = doc_contract.registered_tools()
+    functions = doc_contract.repo_functions()
+    assert doc_contract.unknown_tools(text, tools, functions) == ["get_imaginary_radar"]
+    assert doc_contract.missing_paths(text) == ["execution/no_such_module.py"]
+    missing = doc_contract.missing_sections(text)
+    assert "Header" in missing and "Decision table" in missing
+    # A real tool, a real internal function and a real path all pass.
+    ok = "`get_session_context`, `log_cio_decision`, `execution/reconciler.py`"
+    assert doc_contract.unknown_tools(ok, tools, functions) == []
+    assert doc_contract.missing_paths(ok) == []
+    # A document name written relative to ai-docs/ resolves.
+    assert doc_contract.missing_paths("`04_execution_failures.md`") == []
 
 
 def test_the_drift_check_sees_fstrings_and_code_constants(tmp_path: Path) -> None:

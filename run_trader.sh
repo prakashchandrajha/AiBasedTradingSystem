@@ -186,13 +186,15 @@ PY
   selftest)
     # One command that proves the base: tape harness, EV parity, doc drift, full suite.
     rc=0
-    echo "== 1/4 tape (4 s microstructure harness) =="
+    echo "== 1/5 tape (4 s microstructure harness) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --selfcheck || rc=1
-    echo "== 2/4 executor EV parity (guardian grid) =="
+    echo "== 2/5 executor EV parity (guardian grid) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
-    echo "== 3/4 doc drift (every emitted reason code is in ai-docs/04_execution_failures.md) =="
+    echo "== 3/5 doc drift (every emitted reason code is in ai-docs/04_execution_failures.md) =="
     "$PYTHON_BIN" "$ROOT_DIR/execution/doc_drift.py" --check || rc=1
-    echo "== 4/4 test suite (every test file: tests/ + stock_scanner/tests) =="
+    echo "== 4/5 doc contract (template sections, tool names and file paths in ai-docs/) =="
+    "$PYTHON_BIN" "$ROOT_DIR/execution/doc_contract.py" --check || rc=1
+    echo "== 5/5 test suite (every test file: tests/ + stock_scanner/tests) =="
     "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests" "$ROOT_DIR/stock_scanner/tests" -q || rc=1
     if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
     echo "SELFTEST OK"

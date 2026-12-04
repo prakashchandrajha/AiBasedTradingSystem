@@ -49,6 +49,7 @@ import screener_bridge
 import session_context
 import trader_cockpit
 from trader_cockpit import TraderCockpit
+import trading_calendar
 import trading_policy
 from trading_policy import TradingPolicy, get_trading_policy
 
@@ -2282,6 +2283,56 @@ def test_every_logged_decision_appends_a_readable_journal_line(
     assert "| STAND_ASIDE | RELIANCE | NO_FLOW_FOUND | -" in lines[0]
     assert "| ENTER | RELIANCE | RELIANCE coiled 0.30 ATR above VWAP" in lines[1]
     assert lines[1].endswith("| 7")
+
+
+def test_the_market_calendar_is_dated_and_a_stale_one_fails_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import cio_helper
+
+    # strategy.yaml used to carry the expiry calendar with no date of its own, so it aged
+    # silently. The calendar is now a dated file and preflight fails when it is too old.
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    fresh = tmp_path / "fresh_calendar.yaml"
+    fresh.write_text(
+        'as_of: "2026-12-04"\n'
+        'weekly_expiry_weekday:\n  nifty_nse: "Tuesday"\n'
+        'holidays: []\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(trading_calendar, "CALENDAR_PATH", fresh)
+    ok = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
+    assert ok["status"] == "OK"
+    assert ok["market_calendar"]["stale"] is False
+
+    stale = tmp_path / "stale_calendar.yaml"
+    stale.write_text(
+        'as_of: "2020-01-01"\n'
+        'weekly_expiry_weekday:\n  nifty_nse: "Tuesday"\n'
+        'holidays: []\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(trading_calendar, "CALENDAR_PATH", stale)
+    old = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
+    assert old["status"] == "STALE"
+    assert old["market_calendar"]["stale"] is True
+    assert "Calendar:" in old["formatted_text"]
+
+
+def test_an_expiry_weekday_holiday_expires_on_the_previous_trading_day() -> None:
+    calendar = {
+        "as_of": "2026-12-04",
+        "weekly_expiry_weekday": {"nifty_nse": "Tuesday"},
+        "holidays": ["2026-12-08"],
+    }
+    assert trading_calendar.is_expiry_day(datetime(2026, 12, 8).date(), calendar) is False
+    assert trading_calendar.is_expiry_day(datetime(2026, 12, 7).date(), calendar) is True  # Monday
+    assert trading_calendar.is_expiry_day(datetime(2026, 12, 1).date(), calendar) is True  # Tuesday
+    assert trading_calendar.is_expiry_day(datetime(2026, 12, 9).date(), calendar) is False
 
 
 def test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff(

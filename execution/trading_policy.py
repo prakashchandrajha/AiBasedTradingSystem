@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
+import trading_calendar
 import yaml
 
 
@@ -101,17 +102,19 @@ class TradingPolicy:
         """
         Determines whether the given date is an NSE F&O expiry day.
 
-        NSE schedule after SEBI's one-weekly-expiry-per-exchange rule:
-          - NIFTY weekly options expire every Tuesday.
-          - NIFTY / BANKNIFTY / MIDCPNIFTY and single-stock monthly F&O expire on the last Tuesday.
-        Because every last Tuesday is already a Tuesday, `weekday() == 1` covers both.
-
-        The previous last-Thursday branch belonged to the pre-2025 NSE schedule (and to BSE/Sensex,
-        which this NSE-only book does not trade). It flagged one normal Thursday each month as
-        0-DTE, forcing needless 14:55 flat + tighter expiry risk rules on real trading days.
+        Reads `execution/market_calendar.yaml` (a DATED file) instead of assuming Tuesday:
+        the weekly expiry weekday and the holiday list come from there, and an expiry
+        weekday that falls on a holiday expires on the previous trading day. A hard-coded
+        weekday cannot know about either, and a calendar a few days stale picks the wrong
+        expiry silently.
         """
         d = TradingPolicy._coerce_ist_date(target_date)
-        return d.weekday() == 1
+        try:
+            return trading_calendar.is_expiry_day(d)
+        except trading_calendar.CalendarError:
+            # Fail toward the stricter side: an unreadable calendar treats every day as an
+            # expiry day (no news 0-DTE after 14:30, flat by 14:55), and preflight fails.
+            return True
 
     def get_market_close(self, on_date: Any = None) -> Tuple[int, int]:
         """Returns regular NSE F&O market close time (15:30 pre-CAS, 15:45 post-CAS cutover)."""

@@ -8,12 +8,9 @@ system:
   version: "V3.0-APEX"
   regime_governance: "EXTERNAL_CIO_DISCRETION_WITH_MECHANICAL_SAFETY"
   market: "NSE_FNO_DERIVATIVES"
-  next_live_session: "2026-12-02" # Wednesday — current live session (next NSE weekly expiry 2026-12-08 Tue)
-  market_calendar:
-    recent_holiday: "2026-11-24" # Guru Nanak Jayanti (Market Closed)
-    expiry_weekly_nifty: "Tuesday"
-    expiry_weekly_sensex_bse: "Thursday"
-    expiry_monthly_fno: "Last Tuesday of Month (NSE cash-settled F&O; preceding trading day if holiday). BSE Sensex monthly stays last Thursday."
+  # The NSE holiday and weekly-expiry calendar is NOT here: it lives in
+  # `execution/market_calendar.yaml`, a DATED file, and `preflight` fails once its `as_of`
+  # is older than 30 days. Dates written here without a date of their own go stale silently.
 
 external_cio_authority:
   execution_mode: "EXTERNAL_CIO_ONLY"

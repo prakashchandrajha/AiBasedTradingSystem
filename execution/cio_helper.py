@@ -33,6 +33,7 @@ from broker_execution import parse_option_strike, round_nse_tick  # noqa: E402
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days  # noqa: E402
 from paper_ledger import AIPaperLedger  # noqa: E402
 import screener_bridge  # noqa: E402
+import trading_calendar  # noqa: E402
 from position_math import estimate_spread_margin_inr, one_sigma_option_move_pts  # noqa: E402
 from trader_cockpit import INDEX_UNDERLYINGS, TraderCockpit, check_alerts, get_cockpit  # noqa: E402
 
@@ -116,6 +117,7 @@ def run_preflight(
     guardian = _check_guardian_heartbeat()
     triggers = armed_triggers.list_triggers(active_only=True)
     cuda = _check_cuda_status() if check_cuda else {"available": None, "device": "SKIPPED"}
+    calendar = trading_calendar.freshness()
 
     report = {
         "status": "OK",
@@ -130,8 +132,13 @@ def run_preflight(
         "screener_bridge": screener,
         "cuda": cuda,
         "armed_triggers_count": len(triggers),
+        "market_calendar": calendar,
         "authority": auth,
     }
+    if calendar["stale"]:
+        # A stale calendar eventually picks the wrong expiry day, so preflight must not
+        # report a green board on dates nobody has confirmed.
+        report["status"] = "STALE"
     report["formatted_text"] = _format_preflight_text(report)
     return report
 
@@ -141,6 +148,7 @@ def _format_preflight_text(rep: Dict[str, Any]) -> str:
     gd = rep["guardian"]
     sc = rep["screener_bridge"]
     cu = rep["cuda"]
+    cg = rep["market_calendar"]
     au = rep["authority"]
     bg = au["budget"]
     sess = au["session"]
@@ -150,6 +158,7 @@ def _format_preflight_text(rep: Dict[str, Any]) -> str:
         f"=== PREFLIGHT ({sess['date_ist']} {sess['hhmm_ist']} IST | {sess['phase']} | {sess['expiry_regime']}) ===",
         f"Authority: {au['execution_authority_mode']} | Venue={au['venue']} ({au['product']}) | EOD={sess['eod_square_off_hhmm']} | Cutoff={sess['entry_cutoff_hhmm']}",
         f"KiteSession: valid={ks['valid']} is_today={ks['is_today']} date={ks['date']} user={ks['user_id']}",
+        f"Calendar: as_of={cg['as_of']} age={cg['age_days']}d max={cg['max_age_days']}d stale={cg['stale']} ({cg['reason']})",
         f"Daemons: Guardian={'RUNNING' if gd['guardian_running'] else 'STOPPED'} (hb_age={gd['heartbeat_age_s']}s) | Screener(:8776)={sc.get('running')} | CUDA={cu.get('available')} ({cu.get('device')})",
         f"Budget: Demat=₹{bg['demat_budget_inr']:.0f} | Tier1=₹{bg['tier_1_super_setup_budget_inr']:.0f} | MaxRisk/Trade=₹{bg['max_single_trade_risk_inr']:.0f} | MaxPos={bg['max_concurrent_positions']} | Halt=₹{bg['daily_drawdown_hard_halt_inr']:.0f}",
         f"State: OpenPos={st['open_positions_count']} ({st['open_symbols']}) | ArmedTriggers={rep['armed_triggers_count']} | CombinedPnL=₹{bg.get('combined_daily_pnl_inr', bg['today_realized_pnl_inr']):+.2f} | Streak={bg.get('today_consecutive_losses', 0)} | Halted={bg['drawdown_halted']}{cool_tag} | DeskOpen={st['desk_open_symbols']}",

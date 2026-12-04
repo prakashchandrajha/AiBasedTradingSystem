@@ -82,7 +82,7 @@ A doc missing a section is a doc bug: fix the doc, do not silently work around i
 | Command | What it proves |
 |---|---|
 | `./run_trader.sh selftest` | Tape harness + EV parity + the whole test tree + doc drift. A failed stage means the base is broken; do not size on its numbers. |
-| `./run_trader.sh preflight` | Kite session, Guardian, `:8776` bridge, GPU, triggers, authority, budget. |
+| `./run_trader.sh preflight` | Kite session, Guardian, `:8776` bridge, GPU, triggers, authority, budget, dated calendar (fails when `as_of` is > 30 days old). |
 | `./run_trader.sh start` | Guardian **and** the watchdog (stale-heartbeat restarter), detached. |
 | `./run_trader.sh status` | Guardian + watchdog + bridge + heartbeat + authority. |
 | `./run_trader.sh clear-safe-mode "<why>"` | The only SAFE MODE clear, logged, reconciled. |

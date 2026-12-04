@@ -1,22 +1,37 @@
-# Open Questions — Phase 0
+# Open Questions — Phase 0 → DECIDED 2026-12-04
 
-Each item now carries a **DEFAULTED** recommendation (the safest option). Items that do not touch
-money, order flow or risk limits are applied; the rest stay **BLOCKED** and are listed in the
-report until the money/risk owner approves.
+Every question from the Phase 0 audit now has an owner decision. "DECIDED" means the
+question is closed: the answer is the rule, and code/docs follow it. Where an answer needs
+code that is not written yet, the row says so explicitly. Nothing here is a DEFAULTED guess
+any more.
 
-| # | Question | Status | DEFAULTED recommendation |
+| # | Question | Status | DECIDED answer (2026-12-04) |
 |---:|---|---|---|
-| 0 | Thesis enforcement: reject or warn? | **ANSWERED** | **REJECT.** Implemented: `THESIS_REQUIRED`, `THESIS_TOO_SHORT` (40 chars), `THESIS_NO_INVALIDATION`; no auto-thesis; missing config key = true. |
-| 1 | Spread legging failure protocol | **ANSWERED + IMPLEMENTED** | Long leg first, hedge leg re-priced ≤2 times in ≤10 s, then cancel + unwind + `RECONCILIATION_REQUIRED`; a partial hedge unwinds only the unmatched long quantity. Spreads stay blocked by `spread_entry_enabled: false`. See `ai-docs/04_execution_failures.md`. |
-| 2 | Which price wins when Desk / NSE MCP / Kite disagree? | **BLOCKED** | Default would be: exchange (Kite) wins for the traded contract, Desk wins for the index tide, and any disagreement beyond one friction unit is NO-TRADE. Not applied: it changes which price an order is sized at (money). |
-| 3 | Delete the autonomous coordinator or flag it off? | **ANSWERED** | **Flag off** (no deletion): `AUTONOMOUS_CAPITAL_HOPPER_ENABLED` must be true, default off. Implemented. |
-| 4 | (superseded by 0) Thesis: reject or warn? | **ANSWERED** | See 0. |
-| 5 | Is the 0-DTE 14:55 flat hard for index options too, or stocks only? | **BLOCKED** | Default would be: 14:55 hard flat for **0-DTE index** options, 15:15 for everything else, and the stricter of the two always wins. Not applied: it changes when positions are closed (money). |
-| 6 | Does the 30-min cooldown also apply after a data failure? | **BLOCKED** | Default would be: **yes**, and the cooldown starts when data quality recovers, not when it broke. Not applied: it lengthens a risk block (money). |
-| 7 | Who may read the decision journal and the tape? | **BLOCKED** | Default would be: the operator only, never inside prompts or third-party tools; the journal stores reason codes, not PnL, wherever a code is enough. Not applied: it is an access-policy change, so it needs a human decision. |
-| 8 | Does the daily loss limit include rejected-order exposure? | **BLOCKED** | Default would be: **no** — the halt uses realised + unrealised only, because rejected orders never became exposure; rejected-order attempts are tracked separately as a risk signal. Not applied: it redefines the kill-switch threshold (money). |
+| 0 | Thesis enforcement: reject or warn? | **DECIDED + IMPLEMENTED** | **REJECT.** `THESIS_REQUIRED`, `THESIS_TOO_SHORT` (40 chars), `THESIS_NO_INVALIDATION`; no auto-thesis; a missing config key means true. |
+| 1 | Spread legging failure protocol | **DECIDED + IMPLEMENTED** | Long leg first, hedge leg re-priced ≤2 times in ≤10 s, then cancel + unwind + `RECONCILIATION_REQUIRED`; a partial hedge unwinds only the unmatched long quantity. `spread_entry_enabled: false`. See `ai-docs/04_execution_failures.md`. |
+| 2 | Which price wins when Kite / NSE MCP / Desk disagree? | **DECIDED** | **Kite is the authority for anything executable**: LTP, bid/ask, depth, positions, orders, stops. **NSE MCP is second**, for OI, option chain and spot cross-check only. **Desk and Screener are analytics only**, never a price for an order or a stop. If Kite and the NSE/Desk spot differ by more than `position_sizing_and_risk.price_source_max_skew_pct` (new key, default `0.05` %), reject the entry with `PRICE_SOURCE_DISAGREEMENT`. The threshold key is added; the gate is **queued** (the test fixtures carry a Desk NIFTY spot of 24500 against a Kite book of 25860, so wiring it in changes fixtures first). |
+| 3 | Is the 0-DTE 14:55 flat hard for index options too, or stocks only? | **DECIDED + IMPLEMENTED** | **EVERYTHING intraday, 0-DTE index options included**, is flat by 14:55. On expiry day, **no NEW 0-DTE index entries after `external_cio_authority.zero_dte_new_entry_cutoff`** (new key, default `14:30`) — enforced in `authorize_entry` as `ZERO_DTE_ENTRY_CUTOFF`. No existing risk number changes. |
+| 4 | Does the cooldown apply after a data failure too? | **DECIDED + IMPLEMENTED** | **Yes.** Every SAFE MODE exit starts an account-wide `external_cio_authority.safe_mode_exit_cooldown_minutes` (new key, default `30`) entry cooldown, enforced in `authorize_entry` as `SAFE_MODE_EXIT_COOLDOWN`. Exits and risk reduction are always allowed. Clearing SAFE MODE is explicit and never automatic (`./run_trader.sh clear-safe-mode`). |
+| 5 | Does the daily loss limit include rejected-order exposure? | **DECIDED** | **No.** The halt is realised + unrealised at the executable bid + all charges; a rejected order never became exposure, so it is **not** a loss. Rejected orders are still a risk signal: **3 rejections inside 10 minutes latch SAFE MODE** (`ORDER_REJECTION_STREAK`). The rejection-burst latch is **queued**: it needs broker rejection alerting wired first, so today the count would always read zero. |
+| 6 | Who may read the decision journal and the tape? | **DECIDED** | **Local only, never sent anywhere.** They live in `execution/runtime/` (`ai_cio_decisions` in the paper ledger, `tape/tape_<date>.db`), which `.gitignore` excludes. Any agent in this repo may read them. Tokens and account IDs are redacted before writing. |
+| 7 | Who may read... (merged into 6) | CLOSED | See 6. |
+| 8 | (merged into 5) | CLOSED | See 5. |
 
-## Applied vs blocked
+## Implemented now vs queued
 
-- **Applied (no money / order flow / risk-limit change):** #0, #1, #3.
-- **Blocked (needs your approval):** #2, #5, #6, #7, #8.
+| Answer | Code | Test |
+|---|---|---|
+| 0 | `execution/trader_cockpit.py` thesis gate | `tests/test_ai_trader_system.py` thesis tests |
+| 1 | `execution/broker_execution.py` legging path | 3 fault-injection tests |
+| 2 | key only (`strategy.yaml`, `trading_policy.py`) | gate queued |
+| 3 | `authorize_entry` `ZERO_DTE_ENTRY_CUTOFF` | `test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff` |
+| 4 | `safe_mode_control.clear_safe_mode`, `SAFE_MODE_EXIT_COOLDOWN` | `test_clear_safe_mode_*`, cooldown test |
+| 5 | daily P&L already realised + unrealised at the bid + charges | rejection burst queued |
+| 6 | `.gitignore: execution/runtime/` | n/a (config) |
+
+## Open work created by these answers (Phase 2, not silently skipped)
+
+1. `PRICE_SOURCE_DISAGREEMENT` gate: move the test fixtures to a Kite-consistent Desk spot,
+   then enable the gate and add a disagreement test.
+2. `ORDER_REJECTION_STREAK` latch: alert every broker rejection, then count them in a
+   10-minute window inside `authorize_entry`.

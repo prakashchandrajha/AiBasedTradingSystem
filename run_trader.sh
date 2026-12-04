@@ -44,6 +44,10 @@ case "$cmd" in
     fi
     ;;
 
+  watchdog)
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/guardian.py" --watchdog ${1+"$@"}
+    ;;
+
   stop)
     if is_running; then
       pid="$(cat "$PID_FILE")"
@@ -132,7 +136,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {start|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
+    echo "Usage: $0 {start|watchdog|stop|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
     exit 1
     ;;
 esac

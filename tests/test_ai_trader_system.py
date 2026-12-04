@@ -1874,3 +1874,118 @@ def test_spread_entries_are_blocked_by_default_and_flagged_off(
         thesis=VALID_THESIS,
     )
     assert single["status"] == "OPENED_TRADE"
+
+
+# ==============================================================================
+# 11. Guardian supervisor (P0-4a)
+# ==============================================================================
+
+def test_guardian_survives_an_injected_cycle_exception_then_latches_safe_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    safe_path = tmp_path / "safe_mode.json"
+    monkeypatch.setattr(guardian, "SAFE_MODE_PATH", safe_path)
+    heartbeat = tmp_path / "guardian_heartbeat.json"
+    market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    def _explode(*_a: Any, **_k: Any) -> Dict[str, Any]:
+        raise RuntimeError("injected cycle failure")
+
+    monkeypatch.setattr(guardian, "run_guardian_cycle", _explode)
+
+    # 1. One injected exception is survived: the failure is counted, not fatal.
+    r1 = guardian._run_guarded_cycle(
+        cockpit, failures=0, refresh_briefing=False, tape=None, safe_mode_path=safe_path
+    )
+    assert r1["ok"] is False and r1["failures"] == 1 and r1["safe_mode"] is False
+    assert safe_path.exists() is False
+    # The heartbeat is still written, so an outside watchdog can see a live but unhealthy daemon.
+    assert guardian.heartbeat_age_seconds(path=heartbeat) is not None
+
+    # 2. Repeated exceptions latch SAFE MODE on the third consecutive failure.
+    r2 = guardian._run_guarded_cycle(
+        cockpit, failures=1, refresh_briefing=False, tape=None, safe_mode_path=safe_path
+    )
+    assert r2["failures"] == 2 and r2["safe_mode"] is False
+    r3 = guardian._run_guarded_cycle(
+        cockpit, failures=2, refresh_briefing=False, tape=None, safe_mode_path=safe_path
+    )
+    assert r3["failures"] == 3 and r3["safe_mode"] is True
+    assert safe_path.exists() is True
+
+    # 3. SAFE MODE blocks new entries.
+    assert trader_cockpit.is_safe_mode_active() is True
+    blocked = cockpit.authorize_entry(
+        symbol="RELIANCE",
+        direction="CE",
+        contract="RELIANCE26DEC1300CE",
+        lots=1,
+        stop_loss_option=34.0,
+        thesis=VALID_THESIS,
+    )
+    assert blocked["status"] == "REJECTED"
+    assert "SAFE_MODE_ACTIVE" in blocked["reason"]
+
+
+    # 4. A healthy cycle resets the counter and does not re-latch anything.
+    monkeypatch.undo()
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(guardian, "SAFE_MODE_PATH", tmp_path / "safe2.json")
+    cockpit_ok = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit_ok._mc_engine = None
+    ok = guardian._run_guarded_cycle(
+        cockpit_ok, failures=2, refresh_briefing=False, tape=None,
+        safe_mode_path=tmp_path / "safe2.json",
+    )
+    assert ok["ok"] is True and ok["failures"] == 0 and ok["safe_mode"] is False
+
+
+def test_watchdog_restarts_guardian_on_a_stale_heartbeat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    hb = tmp_path / "guardian_heartbeat.json"
+
+    # 1. A stale heartbeat means the daemon is dead.
+    hb.write_text(json.dumps({"ts": time.time() - 60}), encoding="utf-8")
+    age = guardian.heartbeat_age_seconds(path=hb)
+    assert age is not None and age >= 59
+    assert guardian.watchdog_should_restart(age, 15.0) is True
+
+    restarts: List[int] = []
+
+    def _fake_restart(poll_seconds: float = 4.0) -> int:
+        restarts.append(int(poll_seconds))
+        return 4242
+
+    events = guardian.run_watchdog(
+        interval_seconds=0.5,
+        stale_after_seconds=15.0,
+        poll_seconds=4.0,
+        max_rounds=1,
+        heartbeat_path=hb,
+        restart_fn=_fake_restart,
+    )
+    assert events[0]["action"] == "RESTART" and events[0]["pid"] == 4242
+    assert restarts == [4]
+
+    # 2. A fresh heartbeat does not trigger a restart.
+    hb.write_text(json.dumps({"ts": time.time()}), encoding="utf-8")
+    fresh = guardian.run_watchdog(
+        interval_seconds=0.5, stale_after_seconds=15.0, max_rounds=1,
+        heartbeat_path=hb, restart_fn=_fake_restart,
+    )
+    assert fresh[0]["action"] == "OK"
+    assert restarts == [4]
+
+    # 3. A missing heartbeat also triggers a restart (never assume the daemon is alive).
+    hb.unlink()
+    missing = guardian.run_watchdog(
+        interval_seconds=0.5, stale_after_seconds=15.0, max_rounds=1,
+        heartbeat_path=hb, restart_fn=_fake_restart,
+    )
+    assert missing[0]["action"] == "RESTART"
+    assert len(restarts) == 2

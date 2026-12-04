@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import signal
+import subprocess
 import sys
 import time
+import traceback
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,6 +37,9 @@ PROJECT_ROOT = EXECUTION_DIR.parent
 REPO_ROOT = PROJECT_ROOT.parent
 RUNTIME_DIR = EXECUTION_DIR / "runtime"
 HEARTBEAT_PATH = RUNTIME_DIR / "guardian_heartbeat.json"
+SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
+# Consecutive failed cycles that latch SAFE MODE (new entries blocked).
+SAFE_MODE_FAILURE_THRESHOLD = 3
 
 for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
@@ -60,6 +65,172 @@ def _write_heartbeat(payload: Dict[str, Any], path: Optional[Path] = None) -> No
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
     tmp.replace(target)
+
+
+def _write_safe_mode(
+    reason_code: str,
+    failures: int,
+    detail: str,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Latches SAFE MODE on disk. Only a human or agent clears it; no loop timer does."""
+    target = path or SAFE_MODE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload: Dict[str, Any] = {
+        "reason_code": str(reason_code).upper(),
+        "consecutive_failures": int(failures),
+        "detail": detail,
+        "entered_at": time.time(),
+        "entered_at_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
+    }
+    tmp = target.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
+    tmp.replace(target)
+    return payload
+
+
+def _run_guarded_cycle(
+    cockpit: TraderCockpit,
+    *,
+    failures: int = 0,
+    refresh_briefing: bool = False,
+    tape: Optional[Any] = None,
+    now_ist: Optional[datetime] = None,
+    safe_mode_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Runs ONE cycle with failure containment.
+
+    A stop-loss must never die because one cycle raised. The exception is logged in full, the
+    heartbeat is still written (so a watchdog sees a live but unhealthy daemon), and
+    SAFE_MODE_FAILURE_THRESHOLD consecutive failures latch SAFE MODE so no new risk is added.
+    """
+    try:
+        summary = run_guardian_cycle(
+            cockpit, now_ist=now_ist, refresh_briefing=refresh_briefing, tape=tape
+        )
+        return {"ok": True, "failures": 0, "safe_mode": False, "summary": summary}
+    except Exception:
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr)
+        failures += 1
+        try:
+            append_alert(
+                "CRITICAL",
+                "GUARDIAN_CYCLE_FAILED",
+                f"Guardian cycle failed ({failures} consecutive)",
+                {"traceback": tb[-4000:]},
+            )
+        except Exception:
+            pass
+        try:
+            _write_heartbeat(
+                {
+                    "ts": time.time(),
+                    "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
+                    "healthy": False,
+                    "consecutive_failures": failures,
+                }
+            )
+        except Exception:
+            pass
+
+        entered = False
+        if failures >= SAFE_MODE_FAILURE_THRESHOLD:
+            try:
+                _write_safe_mode(
+                    "GUARDIAN_CYCLE_FAILURES", failures, tb[-2000:], path=safe_mode_path
+                )
+                append_alert(
+                    "CRITICAL",
+                    "SAFE_MODE_ENTERED",
+                    (
+                        f"SAFE MODE after {failures} consecutive Guardian cycle failures; "
+                        "new entries are blocked until it is cleared"
+                    ),
+                    {"consecutive_failures": failures},
+                )
+                entered = True
+            except Exception:
+                pass
+        return {"ok": False, "failures": failures, "safe_mode": entered, "traceback": tb}
+
+
+def heartbeat_age_seconds(path: Optional[Path] = None, now_ts: Optional[float] = None) -> Optional[float]:
+    """Age of the Guardian heartbeat in seconds, or None when it is missing/unreadable."""
+    target = path or HEARTBEAT_PATH
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f)
+        ts = float(data.get("ts") or 0.0)
+    except (OSError, ValueError, TypeError):
+        return None
+    if ts <= 0:
+        return None
+    now = float(now_ts if now_ts is not None else time.time())
+    return max(0.0, now - ts)
+
+
+def watchdog_should_restart(age: Optional[float], stale_after_seconds: float = 15.0) -> bool:
+    """A missing or stale heartbeat means the Guardian is dead: restart it."""
+    return age is None or age > float(stale_after_seconds)
+
+
+def _restart_guardian(poll_seconds: float = 4.0) -> Optional[int]:
+    """Starts a detached Guardian daemon and returns its PID (None if the spawn fails)."""
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(Path(__file__).resolve()), "--poll", str(poll_seconds)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return int(proc.pid)
+    except Exception:
+        return None
+
+
+def run_watchdog(
+    interval_seconds: float = 5.0,
+    stale_after_seconds: float = 15.0,
+    poll_seconds: float = 4.0,
+    max_rounds: Optional[int] = None,
+    heartbeat_path: Optional[Path] = None,
+    restart_fn: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Outside-the-loop watchdog: restarts Guardian when its heartbeat goes stale.
+
+    This is the only thing that survives a Guardian crash, so it must not depend on Guardian.
+    `restart_fn(pid)` is injectable so the behaviour can be tested without spawning.
+    """
+    events: List[Dict[str, Any]] = []
+    rounds = 0
+    while True:
+        age = heartbeat_age_seconds(path=heartbeat_path)
+        event: Dict[str, Any] = {
+            "ts": time.time(),
+            "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
+            "heartbeat_age_s": None if age is None else round(age, 2),
+        }
+        if watchdog_should_restart(age, stale_after_seconds):
+            pid = (restart_fn or _restart_guardian)(poll_seconds=poll_seconds)
+            event.update({"action": "RESTART", "pid": pid})
+            try:
+                append_alert(
+                    "CRITICAL",
+                    "GUARDIAN_WATCHDOG_RESTART",
+                    f"Guardian heartbeat stale ({event['heartbeat_age_s']}s); restarted (PID {pid})",
+                    event,
+                )
+            except Exception:
+                pass
+        else:
+            event.update({"action": "OK", "pid": None})
+        events.append(event)
+        rounds += 1
+        if max_rounds is not None and rounds >= max_rounds:
+            return events
+        time.sleep(max(0.5, float(interval_seconds)))
 
 
 def _check_delivery_exit_due(
@@ -349,11 +520,18 @@ def run_guardian_loop(
         tape = None
 
     last_briefing_ts = 0.0
+    consecutive_failures = 0
     try:
         while not stop_requested:
             now_ts = time.time()
             should_refresh = (now_ts - last_briefing_ts) >= max(5.0, briefing_interval_seconds)
-            run_guardian_cycle(cockpit, refresh_briefing=should_refresh, tape=tape)
+            guarded = _run_guarded_cycle(
+                cockpit,
+                failures=consecutive_failures,
+                refresh_briefing=should_refresh,
+                tape=tape,
+            )
+            consecutive_failures = int(guarded["failures"])
             if should_refresh:
                 last_briefing_ts = now_ts
             if once:
@@ -376,7 +554,26 @@ def main() -> None:  # pragma: no cover
     parser.add_argument("--screener-port", type=int, default=8776, help="Screener Chrome extension bridge port")
     parser.add_argument("--no-screener", action="store_true", help="Disable embedded :8776 Screener HTTP bridge")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")
+    parser.add_argument(
+        "--watchdog",
+        action="store_true",
+        help="Run the external watchdog (restarts Guardian when its heartbeat goes stale) instead of the loop",
+    )
+    parser.add_argument(
+        "--stale-after",
+        type=float,
+        default=15.0,
+        help="Watchdog: restart Guardian when its heartbeat is older than this many seconds",
+    )
     args = parser.parse_args()
+
+    if args.watchdog:
+        run_watchdog(
+            interval_seconds=max(1.0, args.poll),
+            stale_after_seconds=args.stale_after,
+            poll_seconds=args.poll,
+        )
+        return
 
     run_guardian_loop(
         poll_seconds=args.poll,

@@ -2141,6 +2141,25 @@ def test_legging_timeout_between_legs_requires_no_orphan_position(
         assert trader_cockpit.is_reconciliation_required() is True
 
 
+def test_paper_broker_with_a_position_method_is_still_ledger_derived(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A paper broker that exposes get_open_positions must still be labelled as derived from
+    # the ledger: the capability check used to run first and mislabel the book as a feed.
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path)
+    monkeypatch.setattr(
+        PaperExecutionBroker,
+        "get_open_positions",
+        lambda self: [{"symbol": "RELIANCE26DEC1300CE", "quantity": 250}],
+        raising=False,
+    )
+    res = reconciler.reconcile_positions(cockpit)
+    assert res["source"] == "PAPER_LEDGER_DERIVED"
+    assert res["status"] == "CONSISTENT"
+    assert "exchange execution" not in res["note"].lower() or "never exchange execution" in res["note"]
+
+
 # ==============================================================================
 # 8. SAFE MODE clearing (explicit, logged, reconciled) + entry cooldown
 # ==============================================================================

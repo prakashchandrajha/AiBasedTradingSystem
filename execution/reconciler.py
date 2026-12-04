@@ -46,12 +46,13 @@ def _broker_rows(cockpit: Any) -> Tuple[List[Dict[str, Any]], str]:
     """Returns (rows, source). Never invents a broker book it cannot read."""
     broker = getattr(cockpit, "broker", None)
     ledger = getattr(cockpit, "ledger", None)
+    # Identity first, capability second. The paper broker's book IS this ledger, so a paper
+    # broker that also exposes `get_open_positions` must not be labelled an exchange feed:
+    # that would compare a file with itself and call the result a reconciliation.
+    if ledger is not None and broker is not None and getattr(broker, "ledger", None) is ledger:
+        return list(ledger.get_open_trades()), "PAPER_LEDGER_DERIVED"
     if broker is not None and hasattr(broker, "get_open_positions"):
         return list(broker.get_open_positions() or []), "BROKER_FEED"
-    # The paper broker's book IS this ledger. Say so instead of comparing a file with
-    # itself under an exchange-looking label.
-    if broker is not None and getattr(broker, "ledger", None) is ledger:
-        return list(ledger.get_open_trades() if ledger else []), "PAPER_LEDGER_DERIVED"
     return [], "UNAVAILABLE"
 
 

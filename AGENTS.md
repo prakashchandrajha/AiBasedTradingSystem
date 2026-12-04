@@ -59,6 +59,8 @@ Every phase doc uses exactly these sections, in this order:
 11. **Related** — code paths this doc describes.
 
 A doc missing a section is a doc bug: fix the doc, do not silently work around it.
+**A failure-table row whose control does not exist yet must say `NOT IMPLEMENTED (QUEUED)` in its
+`Automatic system action` column**; a row that reads as if the control is live is a doc bug.
 
 ## 6. Hard rules (never negotiated)
 

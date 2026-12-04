@@ -1989,3 +1989,148 @@ def test_watchdog_restarts_guardian_on_a_stale_heartbeat(
     )
     assert missing[0]["action"] == "RESTART"
     assert len(restarts) == 2
+
+
+# ==============================================================================
+# 12. Spread legging protocol fault injection
+# ==============================================================================
+
+def _leg_test_broker(tmp_path: Path, script: List[Dict[str, Any]]):
+    from broker_execution import LiveKiteExecutionBroker
+
+    class _ScriptedKite:
+        VARIETY_REGULAR = "regular"
+        EXCHANGE_NFO = "NFO"
+        PRODUCT_NRML = "NRML"
+        ORDER_TYPE_LIMIT = "LIMIT"
+        ORDER_TYPE_MARKET = "MARKET"
+
+        def __init__(self) -> None:
+            self.placed: List[Dict[str, Any]] = []
+            self.cancelled: List[str] = []
+
+        def place_order(self, **kwargs: Any) -> str:
+            self.placed.append(kwargs)
+            return f"OID_{len(self.placed)}"
+
+        def order_history(self, oid: str) -> List[Dict[str, Any]]:
+            idx = int(str(oid).split("_")[1]) - 1
+            if idx >= len(script):
+                return [{"status": "OPEN", "filled_quantity": 0}]
+            return [script[idx]]
+
+        def cancel_order(self, variety: str, oid: str) -> str:
+            self.cancelled.append(oid)
+            return oid
+
+    kite = _ScriptedKite()
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        spread_entry_enabled=True,
+        spread_legging_window_seconds=3.0,
+        spread_legging_chase_steps=2,
+    )
+    ledger = AIPaperLedger(db_path=tmp_path / "leg.db")
+    broker = LiveKiteExecutionBroker(ledger=ledger, policy=pol)
+    broker._get_kite = lambda: kite  # type: ignore[assignment]
+    return broker, kite, ledger
+
+
+def _leg_entry(broker: Any, **overrides: Any) -> Dict[str, Any]:
+    args: Dict[str, Any] = {
+        "symbol": "RELIANCE",
+        "direction": "CE",
+        "contract": "RELIANCE26DEC1300CE",
+        "lots": 2,
+        "lot_size": 250,
+        "exec_px": 42.2,
+        "sl": 9.0,
+        "target": 20.0,
+        "thesis": VALID_THESIS,
+        "clock": {"now_ist": "2026-12-04T10:15:00+05:30", "expiry_regime": "NORMAL_DAY"},
+        "max_risk": 2200.0,
+        "ticket": 16750.0,
+        "spot_stop_loss": 1292.0,
+        "short_contract": "RELIANCE26DEC1320CE",
+        "short_exec_px": 28.8,
+    }
+    args.update(overrides)
+    return broker.execute_entry(**args)
+
+
+def test_legging_leg2_rejected_unwinds_the_long_leg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    broker, kite, ledger = _leg_test_broker(
+        tmp_path, [{"status": "COMPLETE", "average_price": 42.2}, {"status": "REJECTED"}]
+    )
+    res = _leg_entry(broker)
+    assert res["status"] == "LEG2_REJECTED_UNWOUND"
+    # Long leg first, hedge leg second, unwind third (always SELL of the long leg).
+    assert kite.placed[0]["transaction_type"] == "BUY"
+    assert kite.placed[1]["transaction_type"] == "SELL"
+    assert kite.placed[2]["transaction_type"] == "SELL"
+    assert kite.placed[2]["tradingsymbol"] == "RELIANCE26DEC1300CE"
+    assert ledger.get_open_trades() == []
+    assert trader_cockpit.is_reconciliation_required() is False
+
+
+def test_legging_leg2_partial_unwinds_only_the_unmatched_quantity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    broker, kite, ledger = _leg_test_broker(
+        tmp_path,
+        [
+            {"status": "COMPLETE", "average_price": 42.2},
+            {"status": "OPEN", "filled_quantity": 250},
+            {"status": "REJECTED"},
+        ],
+    )
+    res = _leg_entry(broker)
+    assert res["status"] == "LEG2_PARTIAL_UNWOUND"
+    assert res["filled_qty"] == 250
+    assert res["unwound_qty"] == 250
+    assert kite.placed[-1]["quantity"] == 250
+    assert kite.placed[-1]["transaction_type"] == "SELL"
+    assert ledger.get_open_trades() == []
+
+
+def test_legging_timeout_between_legs_requires_no_orphan_position(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    broker, kite, ledger = _leg_test_broker(tmp_path, [])
+
+    class _TimeoutKite:
+        VARIETY_REGULAR = kite.VARIETY_REGULAR
+        EXCHANGE_NFO = kite.EXCHANGE_NFO
+        PRODUCT_NRML = kite.PRODUCT_NRML
+        ORDER_TYPE_LIMIT = kite.ORDER_TYPE_LIMIT
+        ORDER_TYPE_MARKET = kite.ORDER_TYPE_MARKET
+
+        def __init__(self) -> None:
+            self.placed: List[Dict[str, Any]] = []
+
+        def place_order(self, **kwargs: Any) -> str:
+            self.placed.append(kwargs)
+            return f"OID_{len(self.placed)}"
+
+        def order_history(self, oid: str) -> List[Dict[str, Any]]:
+            if str(oid) == "OID_1":
+                return [{"status": "COMPLETE", "average_price": 42.2}]
+            raise TimeoutError("API timeout between the legs")
+
+    timeout_kite = _TimeoutKite()
+    broker._get_kite = lambda: timeout_kite  # type: ignore[assignment]
+    res = _leg_entry(broker)
+    assert res["status"] in ("LEG2_REJECTED_UNWOUND", "LEG2_RECONCILIATION_REQUIRED")
+    if res["status"] == "LEG2_REJECTED_UNWOUND":
+        # The long leg was sold back, and nothing was left open in the ledger.
+        assert timeout_kite.placed[-1]["transaction_type"] == "SELL"
+        assert timeout_kite.placed[-1]["tradingsymbol"] == "RELIANCE26DEC1300CE"
+        assert ledger.get_open_trades() == []
+    else:
+        # The unwind could not be placed: the desk must block new entries until reconciled.
+        assert trader_cockpit.is_reconciliation_required() is True

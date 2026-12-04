@@ -7,12 +7,21 @@ Toggled seamlessly via strategy.yaml: external_cio_authority.target_venue = "PAP
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+    IST = ZoneInfo("Asia/Kolkata")
+except Exception:  # pragma: no cover
+    IST = timezone.utc
 
 from greeks_gex import FrontierAnalyticsEngine, effective_dte_days
 from live_kite_feed import LiveKiteFeed
@@ -971,6 +980,15 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         short_contract: Optional[str] = None,
         short_exec_px: Optional[float] = None,
     ) -> Dict[str, Any]:
+        # ------------------------------------------------------------------
+        # Spread legging protocol (ai-docs/04_execution_failures.md)
+        #  1. The long protective leg is ALWAYS first (never the short leg).
+        #  2. The hedge leg is a marketable limit inside the LPP band, re-priced at most
+        #     `spread_legging_chase_steps` times inside `spread_legging_window_seconds`.
+        #  3. Not fully filled in that window: cancel the remainder, unwind the first leg,
+        #     and require reconciliation before any new entry.
+        #  4. A partial hedge is matched by unwinding the unmatched long quantity.
+        # ------------------------------------------------------------------
         kite = self._get_kite()
         qty = lots * lot_size
         d_norm = str(direction or "").upper().strip()
@@ -989,49 +1007,20 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
 
             long_px = filled_long or long_ref
 
-            # Step 2: SELL hedge OTM Short leg SECOND
-            try:
-                short_oid, filled_short = self._place_protected_order(
-                    kite, short_contract, "SELL", qty, ref_price=short_ref,
-                )
-            except Exception as exc:
-                # Immediately try protective unwind of Long leg so ₹50k capital is never left over-deployed naked
-                try:
-                    unwind_oid, _ = self._place_protected_order(
-                        kite, contract, "SELL", qty, ref_price=long_px,
-                    )
-                    return {
-                        "status": "LIVE_SPREAD_LEG2_REJECTED_UNWOUND",
-                        "venue": "LIVE",
-                        "long_order_id": long_oid,
-                        "unwind_order_id": unwind_oid,
-                        "error": str(exc),
-                    }
-                except Exception as unwind_exc:
-                    # Unwind also failed: persist filled Long leg cleanly into SQLite so Guardian stops it immediately
-                    safe_sl = max(0.05, round(long_px - (max_risk / max(1, qty)), 2))
-                    tid = self.ledger.open_trade(
-                        underlying=symbol,
-                        symbol=contract,
-                        direction=direction,
-                        entry_price=round(long_px, 2),
-                        stop_loss=safe_sl,
-                        target=round(long_px * 1.25, 2),
-                        lots=lots,
-                        lot_size=lot_size,
-                        thesis=f"[SHORT_LEG_FAILED_NAKED_GUARD] {thesis}",
-                        source_tag=f"LIVE_EXCHANGE:{long_oid}:SHORT_FAIL",
-                        spot_stop_loss=spot_stop_loss,
-                    )
-                    return {
-                        "status": "OPENED_PARTIAL_NAKED_GUARDED",
-                        "venue": "LIVE",
-                        "trade_id": tid,
-                        "long_order_id": long_oid,
-                        "error": f"Short leg failed ({exc}); unwind failed ({unwind_exc})",
-                    }
-
-            short_px = filled_short or short_ref
+            # Step 2: SELL the hedge (OTM short) leg SECOND, under the legging protocol.
+            leg2 = self._place_second_leg_with_chase(
+                kite,
+                short_tsym=short_contract,
+                contract=contract,
+                qty=qty,
+                ref_price=short_ref,
+                long_fill_px=long_px,
+            )
+            if leg2.get("status") != "OK":
+                return leg2
+            short_oid = leg2["order_id"]
+            short_px = leg2["fill_px"]
+            filled_short = short_px
             net_entry = round(max(0.05, long_px - short_px), 2)
             order_tag = f"{long_oid}/{short_oid}"
         else:
@@ -1309,6 +1298,185 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
             "failed_count": failed_count,
             "total_realized_net": total_realized_net,
             "total_friction": total_friction,
+        }
+
+
+    # -- Spread legging protocol -------------------------------------------
+    @staticmethod
+    def _poll_order_fill(
+        kite: Any, order_id: str, timeout_seconds: float = 2.0
+    ) -> Tuple[str, float, float]:
+        """Returns (status, average_price, filled_quantity). Never raises."""
+        status, avg_px, filled = "UNKNOWN", 0.0, 0.0
+        deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+        while time.monotonic() < deadline:
+            try:
+                hist = kite.order_history(order_id) or []
+                latest = hist[-1] if hist else {}
+                status = str(latest.get("status") or "UNKNOWN").upper()
+                avg_px = float(latest.get("average_price") or 0.0)
+                filled = float(latest.get("filled_quantity") or 0.0)
+                if status in ("COMPLETE", "REJECTED", "CANCELLED"):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        return status, avg_px, filled
+
+    @staticmethod
+    def _write_reconciliation_required(reason_code: str, context: Dict[str, Any]) -> None:
+        """Latches RECONCILIATION_REQUIRED on disk. Only a human/agent clears it."""
+        try:
+            # Share the latch the cockpit reads, so the block applies to the next entry.
+            from trader_cockpit import RECONCILIATION_REQUIRED_PATH as _latch
+
+            target = _latch
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "reason_code": str(reason_code).upper(),
+                "context": context,
+                "entered_at": time.time(),
+                "entered_at_ist": datetime.now(IST).isoformat(),
+            }
+            tmp = target.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
+            tmp.replace(target)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cancel_remainder(kite: Any, order_id: str) -> bool:
+        """Cancels an unfilled remainder. A canceller that is absent is not an error."""
+        cancel = getattr(kite, "cancel_order", None)
+        if not callable(cancel) or not order_id:
+            return False
+        try:
+            cancel(getattr(kite, "VARIETY_REGULAR", "regular"), order_id)
+            return True
+        except Exception:
+            return False
+
+    def _unwind_first_leg(
+        self, kite: Any, contract: str, qty: int, ref_price: float
+    ) -> Tuple[bool, str]:
+        """Sells back an unmatched long quantity as a reduce-only marketable limit."""
+        if qty <= 0:
+            return True, ""
+        try:
+            oid, _ = self._place_protected_order(
+                kite, contract, "SELL", int(qty), ref_price=ref_price,
+            )
+            return True, oid
+        except Exception as exc:
+            return False, str(exc)
+
+    def _place_second_leg_with_chase(
+        self,
+        kite: Any,
+        short_tsym: str,
+        contract: str,
+        qty: int,
+        ref_price: float,
+        long_fill_px: float,
+    ) -> Dict[str, Any]:
+        """Places the hedge (short) leg under the legging protocol.
+
+        Returns status OK (order_id / fill_px / filled_qty) or a terminal failure status that has
+        already unwound the first leg where it could.
+        """
+        chase_steps = int(getattr(self.policy, "spread_legging_chase_steps", 2))
+        window = float(getattr(self.policy, "spread_legging_window_seconds", 10.0))
+        deadline = time.monotonic() + max(1.0, window)
+        price = float(ref_price)
+        remaining = int(qty)
+        filled_total = 0.0
+        fill_px = 0.0
+        last_oid = ""
+        last_error = ""
+        attempts = 0
+
+        while remaining > 0 and attempts <= chase_steps:
+            attempts += 1
+            if time.monotonic() > deadline:
+                last_error = "LEG2_CHASE_WINDOW_EXPIRED"
+                break
+            try:
+                oid, _ = self._place_protected_order(
+                    kite, short_tsym, "SELL", remaining, ref_price=price,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                break
+            last_oid = oid
+            status, avg_px, filled = self._poll_order_fill(kite, oid)
+            if status == "COMPLETE":
+                filled_total += remaining
+                remaining = 0
+                fill_px = avg_px or price
+                break
+            done = int(max(0.0, filled))
+            if done > 0:
+                filled_total += done
+                remaining -= done
+                fill_px = avg_px or price
+            self._cancel_remainder(kite, oid)
+            if time.monotonic() > deadline:
+                last_error = "LEG2_CHASE_WINDOW_EXPIRED"
+                break
+            # Chase one ₹0.05 tick lower per attempt (never a market order in options).
+            price = round_nse_tick(max(0.05, price - 0.05))
+
+        if remaining <= 0 and filled_total > 0:
+            return {
+                "status": "OK",
+                "order_id": last_oid,
+                "fill_px": fill_px,
+                "filled_qty": int(filled_total),
+            }
+
+        # Not fully hedged. Partial: unwind only the unmatched long quantity so legs stay equal.
+        if filled_total > 0:
+            unwound, unwind_ref = self._unwind_first_leg(
+                kite, contract, int(remaining), long_fill_px
+            )
+            if unwound:
+                return {
+                    "status": "LEG2_PARTIAL_UNWOUND",
+                    "venue": "LIVE",
+                    "order_id": last_oid,
+                    "fill_px": fill_px,
+                    "filled_qty": int(filled_total),
+                    "unwound_qty": int(remaining),
+                    "unwind_order_id": unwind_ref,
+                    "error": last_error,
+                }
+            self._write_reconciliation_required(
+                "LEG2_PARTIAL_UNWIND_FAILED",
+                {"contract": contract, "short": short_tsym, "unmatched": int(remaining)},
+            )
+            return {
+                "status": "LEG2_RECONCILIATION_REQUIRED",
+                "venue": "LIVE",
+                "error": f"partial hedge could not be unwound: {unwind_ref}",
+            }
+
+        # Nothing filled on the hedge leg: unwind the whole first leg.
+        unwound, unwind_ref = self._unwind_first_leg(kite, contract, int(qty), long_fill_px)
+        if unwound:
+            return {
+                "status": "LEG2_REJECTED_UNWOUND",
+                "venue": "LIVE",
+                "unwind_order_id": unwind_ref,
+                "error": last_error or "LEG2_NOT_FILLED",
+            }
+        self._write_reconciliation_required(
+            "LEG2_UNWIND_FAILED", {"contract": contract, "short": short_tsym, "qty": int(qty)}
+        )
+        return {
+            "status": "LEG2_RECONCILIATION_REQUIRED",
+            "venue": "LIVE",
+            "error": f"hedge leg failed and the long leg could not be unwound: {unwind_ref}",
         }
 
 

@@ -7,7 +7,21 @@ PID_FILE="$RUNTIME_DIR/guardian.pid"
 LOG_FILE="$RUNTIME_DIR/guardian.log"
 WATCHDOG_PID_FILE="$RUNTIME_DIR/guardian_watchdog.pid"
 WATCHDOG_LOG_FILE="$RUNTIME_DIR/guardian_watchdog.log"
-PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+
+# Same interpreter resolution as scripts/run_mcp.sh: an explicit PYTHON_BIN wins, then the
+# repo's own .venv, then python3 from PATH. A hard-coded interpreter path made this script
+# machine-specific and skipped the venv the MCP launcher uses.
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+    PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+  else
+    PYTHON_BIN="$(command -v python3 || true)"
+  fi
+fi
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  echo "run_trader.sh: python3 not found (looked for PYTHON_BIN, .venv/bin/python and python3 on PATH)" >&2
+  exit 1
+fi
 
 mkdir -p "$RUNTIME_DIR"
 export PYTHONPATH="$ROOT_DIR/..:$ROOT_DIR:$ROOT_DIR/execution:${PYTHONPATH:-}"

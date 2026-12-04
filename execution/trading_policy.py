@@ -29,6 +29,19 @@ def _time_pair(raw: Any, field: str) -> Tuple[int, int]:
 _CAS_CUTOVER_YEAR, _CAS_CUTOVER_MONTH, _CAS_CUTOVER_DAY = 2026, 12, 7
 
 
+def _flag_default_true(raw: Any) -> bool:
+    """Reads a safety flag that must fail closed: ONLY an explicit false-like value disables it.
+
+    A missing key (None), an empty string or a typo must never silently turn a safety rule off,
+    so anything that is not an explicit false is treated as True.
+    """
+    if raw is None or raw == "":
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("false", "0", "no", "off", "disabled")
+
+
 @dataclass(frozen=True)
 class TradingPolicy:
     execution_mode: str
@@ -52,6 +65,13 @@ class TradingPolicy:
     microstructure_spread_multiple: float = 2.0
     microstructure_entry_floor_pct: float = 0.005
     executor_poll_seconds: float = 4.0  # guardian.py --poll; drives the MC stop-fill overshoot model
+    # Written-thesis contract. `require_written_thesis` fails CLOSED: a missing key means True.
+    thesis_min_chars: int = 40
+    thesis_requires_invalidation: bool = True
+    # Spread legging protocol. Spread entries stay OFF until the protocol is verified live.
+    spread_entry_enabled: bool = False
+    spread_legging_chase_steps: int = 2
+    spread_legging_window_seconds: float = 10.0
 
     @property
     def external_cio_only(self) -> bool:
@@ -171,6 +191,18 @@ def get_trading_policy() -> TradingPolicy:
     if max_position_deployment > budget:
         raise PolicyError("tier_1_super_setup_budget_inr cannot exceed the Demat budget")
 
+    thesis_min_chars = int(authority.get("thesis_min_chars", 40) or 40)
+    if thesis_min_chars < 1:
+        raise PolicyError("thesis_min_chars must be >= 1")
+
+    spread_legging = risk.get("spread_legging") or {}
+    spread_chase_steps = int(spread_legging.get("chase_steps", 2))
+    if not 0 <= spread_chase_steps <= 5:
+        raise PolicyError("spread_legging.chase_steps must be between 0 and 5")
+    spread_chase_window = float(spread_legging.get("chase_window_seconds", 10.0))
+    if not 0 < spread_chase_window <= 60:
+        raise PolicyError("spread_legging.chase_window_seconds must be in (0, 60]")
+
     max_spread_debit = float(risk.get("max_spread_net_debit_inr", 14000.0))
     if max_spread_debit <= 0:
         raise PolicyError("max_spread_net_debit_inr must be positive")
@@ -200,7 +232,7 @@ def get_trading_policy() -> TradingPolicy:
     return TradingPolicy(
         execution_mode="EXTERNAL_CIO_ONLY",
         authorized_decision_makers=authorized,
-        require_written_thesis=bool(authority.get("require_written_thesis")),
+        require_written_thesis=_flag_default_true(authority.get("require_written_thesis")),
         decision_journal_required=bool(authority.get("decision_journal_required")),
         demat_budget_inr=budget,
         max_position_deployment_inr=max_position_deployment,
@@ -219,4 +251,9 @@ def get_trading_policy() -> TradingPolicy:
         microstructure_spread_multiple=micro_spread_mult,
         microstructure_entry_floor_pct=micro_entry_pct,
         executor_poll_seconds=executor_poll,
+        thesis_min_chars=thesis_min_chars,
+        thesis_requires_invalidation=_flag_default_true(authority.get("thesis_requires_invalidation")),
+        spread_entry_enabled=str(risk.get("spread_entry_enabled", False)).strip().lower() in ("true", "1", "yes", "on"),
+        spread_legging_chase_steps=spread_chase_steps,
+        spread_legging_window_seconds=spread_chase_window,
     )

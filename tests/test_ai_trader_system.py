@@ -13,6 +13,7 @@ End-to-end offline tests for the Master/Slave AI Trader architecture:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import sqlite3
 import sys
@@ -43,12 +44,26 @@ from paper_ledger import AIPaperLedger
 import screener_bridge
 import trader_cockpit
 from trader_cockpit import TraderCockpit
+import trading_policy
 from trading_policy import TradingPolicy, get_trading_policy
 
 from modules.desk.engine import DeskTelemetryEngine
 from modules.varuma.engine import NseOfficialMcpClient, VarumaCandidate, VarumaSelectionResult
 
 IST = ZoneInfo("Asia/Kolkata")
+
+# The written-thesis contract is enforced at the execution boundary (fail closed). Every test that
+# exercises some OTHER gate still has to satisfy it, so it supplies a real thesis here. The thesis
+# gate's own tests call `cockpit.authorize_entry` directly instead of this wrapper.
+VALID_THESIS = (
+    "RELIANCE coiled 0.30 ATR with positive order flow above VWAP; invalidation below 1295 spot "
+    "or option mark under 34.0, thesis dies on breadth reversal."
+)
+
+
+def _authorize(cockpit: TraderCockpit, *args: Any, thesis: str = VALID_THESIS, **kwargs: Any) -> Dict[str, Any]:
+    """Calls authorize_entry with the written thesis the policy now requires by default."""
+    return getattr(cockpit, "authorize_entry")(*args, thesis=thesis, **kwargs)
 
 
 # ==============================================================================
@@ -275,6 +290,10 @@ def _patch_runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(armed_triggers, "DEFAULT_TRIGGERS_PATH", tmp_path / "armed_triggers.json")
     monkeypatch.setattr(screener_bridge, "DEFAULT_INTEL_PATH", tmp_path / "screener_intelligence.json")
     monkeypatch.setattr(guardian, "HEARTBEAT_PATH", tmp_path / "guardian_heartbeat.json")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe_mode.json")
+    monkeypatch.setattr(
+        trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "reconciliation_required.json"
+    )
 
 
 def _make_test_cockpit(
@@ -284,7 +303,9 @@ def _make_test_cockpit(
     feed: Optional[_FakeFeed] = None,
     policy: Optional[TradingPolicy] = None,
 ) -> TraderCockpit:
-    pol = policy or get_trading_policy()
+    # The harness enables spread entries so the spread paths stay exercised. The default-off
+    # behaviour is proven separately against the real strategy.yaml policy.
+    pol = policy or dataclasses.replace(get_trading_policy(), spread_entry_enabled=True)
     br = bridge or _FakeBridge()
     fd = feed or _FakeFeed()
     led = AIPaperLedger(db_path=tmp_path / "test_ledger.db")
@@ -590,21 +611,21 @@ def test_cockpit_briefing_coiled_ready_and_trade_lifecycle(monkeypatch: pytest.M
     assert len(insp["contracts"]["recommended"]) >= 1
 
     # 3. Safety vetoes: invalid SL & excessive risk (> 3500)
-    rej_sl = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=45.0)
+    rej_sl = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=45.0)
     assert rej_sl["status"] == "REJECTED" and "INVALID_OPTION_SL" in rej_sl["reason"]
 
     # lot=250 * risk(42.2 - 20.0 = 22.2) = 5550 > 3500
-    rej_risk = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=20.0)
+    rej_risk = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=20.0)
     assert rej_risk["status"] == "REJECTED" and "EXCEEDS_MAX_TRADE_RISK" in rej_risk["reason"]
 
     # 4. E-4 physical delivery ban on single stock (expiry 2 trading days out)
     cockpit.feed.expiry = "2026-12-02"
-    rej_deliv = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    rej_deliv = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert rej_deliv["status"] == "REJECTED" and "PHYSICAL_DELIVERY_BAN" in rej_deliv["reason"]
     cockpit.feed.expiry = "2026-12-31"
 
     # 5. Valid Master vertical debit spread entry (long 1300CE ask=42.2, short 1320CE bid=28.8 -> net 13.4, SL=9.0, 2 lots = 500*(13.4-9.0)=2200 <= 3500)
-    ent = cockpit.authorize_entry(
+    ent = _authorize(cockpit, 
         symbol="RELIANCE",
         direction="CE",
         contract="RELIANCE26DEC1300CE",
@@ -612,14 +633,14 @@ def test_cockpit_briefing_coiled_ready_and_trade_lifecycle(monkeypatch: pytest.M
         lots=2,
         stop_loss_option=9.0,
         spot_stop_loss=1292.0,
-        thesis="Coiled spring breakout with 1320CE cap",
+        thesis="Coiled spring breakout; invalidation at 1292 spot or 9.0 on the net debit",
     )
     assert ent["status"] == "OPENED_TRADE"
     tid = ent["trade_id"]
 
     # 6. Desk collision veto if Desk holds INFY
     cockpit.bridge._open_positions = [{"underlying": "INFY"}]
-    rej_col = cockpit.authorize_entry("INFY", "PE", "INFY26DEC1600PE", lots=1, stop_loss_option=28.0)
+    rej_col = _authorize(cockpit, "INFY", "PE", "INFY26DEC1600PE", lots=1, stop_loss_option=28.0)
     assert rej_col["status"] == "REJECTED" and "DESK_COLLISION" in rej_col["reason"]
 
     # 7. Manage position: TRAIL_SL -> PARTIAL_BOOK -> BOOK_PROFIT
@@ -672,7 +693,7 @@ def test_guardian_enforces_sl_delivery_eod_and_armed_trigger_without_auto_entry(
     assert cockpit.ledger.get_open_trades() == []
 
     # Open a trade, then trip Hard Spot SL
-    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0, spot_stop_loss=1295.0)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0, spot_stop_loss=1295.0)
     assert ent["status"] == "OPENED_TRADE"
     cockpit.feed.spot_ltps["RELIANCE"] = 1294.0
     s1 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath)
@@ -703,7 +724,7 @@ def test_guardian_enforces_sl_delivery_eod_and_armed_trigger_without_auto_entry(
     # The shared test ledger now carries two real losses, so the 30-min cooldown
     # correctly blocks new entries; this sub-case tests the E-5 delivery protection,
     # not the cooldown, so the override is the honest way to isolate it.
-    ent2 = cockpit_e5.authorize_entry(
+    ent2 = _authorize(cockpit_e5, 
         "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0,
         allow_cooldown_override=True,
     )
@@ -817,7 +838,7 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
     cockpit.broker = live_broker
     cockpit.ledger = led
 
-    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent["status"] == "OPENED_TRADE"
     assert ent["venue"] == "LIVE"
     assert placed_orders[0]["transaction_type"] == "BUY"
@@ -923,7 +944,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     fd_a = _TrailTestFeed(atr_15m=45.0, spot_px=25860.0)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, feed=fd_a)
     cockpit._mc_engine = None  # Isolate deterministic trailing validation from GPU availability
-    ent = cockpit.authorize_entry(
+    ent = _authorize(cockpit, 
         "NIFTY", "CE", "NIFTY26D0125800CE", lots=1, stop_loss_option=105.0, spot_stop_loss=25790.0
     )
     assert ent["status"] == "OPENED_TRADE"
@@ -961,7 +982,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     fd_b = _TrailTestFeed(atr_15m=16.0, spot_px=25870.0)
     cockpit.feed = fd_b
     cockpit.broker.feed = fd_b
-    ent_b = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26D0125750CE", lots=1, stop_loss_option=170.0, spot_stop_loss=25800.0)
+    ent_b = _authorize(cockpit, "NIFTY", "CE", "NIFTY26D0125750CE", lots=1, stop_loss_option=170.0, spot_stop_loss=25800.0)
     assert ent_b["status"] == "OPENED_TRADE"
     tid_b = ent_b["trade_id"]
 
@@ -990,7 +1011,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     fd_c = _TrailTestFeed(atr_15m=55.0, spot_px=25900.0)
     cockpit.feed = fd_c
     cockpit.broker.feed = fd_c
-    ent_c = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26D0125900CE", lots=1, stop_loss_option=70.0, spot_stop_loss=25840.0)
+    ent_c = _authorize(cockpit, "NIFTY", "CE", "NIFTY26D0125900CE", lots=1, stop_loss_option=70.0, spot_stop_loss=25840.0)
     assert ent_c["status"] == "OPENED_TRADE"
     tid_c = ent_c["trade_id"]
 
@@ -1041,7 +1062,7 @@ def test_cio_helper_preflight_pulse_and_sl_audit(
     assert any(not c["sl_viable"] for c in bad_audit["candidates"])
     assert "SL_TOO_DEEP_FOR_STRIKE" in bad_audit["formatted_text"]
 
-    ent = cockpit.authorize_entry(
+    ent = _authorize(cockpit, 
         "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=80.0, spot_stop_loss=24450.0
     )
     assert ent["status"] == "OPENED_TRADE"
@@ -1080,7 +1101,7 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     assert "INVALID_SPOT_SL_SIDE" in inv_audit["formatted_text"]
 
     # 2. Guardian exits on genuine 0-bid spread collapse (never masks back to entry_px)
-    sp = cockpit.authorize_entry(
+    sp = _authorize(cockpit, 
         "RELIANCE", "CE", "RELIANCE26DEC1300CE", short_contract="RELIANCE26DEC1320CE",
         lots=2, stop_loss_option=9.0, spot_stop_loss=1292.0,
     )
@@ -1114,7 +1135,7 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     )
     cockpit.ledger.close_trade(t_loss1, 30.0, "Loss 1", exit_ts=market_dt.isoformat())  # ~ -1560 realized -> ~ -3760 total realized (still above -6000)
 
-    ent_open = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=90.0)
+    ent_open = _authorize(cockpit, "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=90.0)
     assert ent_open["status"] == "OPENED_TRADE"
     cockpit.feed.contract_quotes["NIFTY26DEC24500CE"].update({"bid": 75.0, "mark": 75.0, "ltp": 75.0})  # (75-110.5)*75 = -2662.5 unr -> combined <= -6000
 
@@ -1123,7 +1144,7 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     assert auth["budget"]["combined_daily_pnl_inr"] <= -6000.0
     assert auth["budget"]["drawdown_halted"] is True
 
-    rej_dd = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    rej_dd = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert rej_dd["status"] == "REJECTED"
     assert "DAILY_DRAWDOWN_HARD_HALT" in rej_dd["reason"]
 
@@ -1279,12 +1300,12 @@ def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
     cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 40.0, "ask": 42.2, "ltp": 41.0, "mark": 40.0})
-    rej_sp = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    rej_sp = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert rej_sp["status"] == "REJECTED" and "WIDE_BID_ASK_SPREAD" in rej_sp["reason"]
 
     # Normalize spread, open trade, run guardian tick above & below entry, verify MFE/MAE saved
     cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"].update({"bid": 41.8, "ask": 42.2, "ltp": 42.0, "mark": 42.0})
-    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent["status"] == "OPENED_TRADE"
     tid = ent["trade_id"]
 
@@ -1308,7 +1329,7 @@ def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
         lots=1, lot_size=300, entry_ts=market_dt.isoformat(),
     )
     cockpit.ledger.close_trade(t2, 33.0, "Loss 2", exit_ts=market_dt.isoformat())
-    rej_cd = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    rej_cd = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert rej_cd["status"] == "REJECTED" and "COOLDOWN_30M_ACTIVE" in rej_cd["reason"]
 
     # 3. Live wall-clock mode (now_dt=None -> _current_ist() is None) must inspect cleanly without AttributeError
@@ -1399,7 +1420,7 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
         {"bid": 41.8, "ask": 42.2, "ltp": 42.0, "mark": 42.0, "oi": 1_234_000}
     )
     cockpit.feed.spot_ltps["RELIANCE"] = 1_310.5
-    ent = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent["status"] == "OPENED_TRADE"
 
     rec = tape_mod.TapeRecorder(tmp_path / "tape", flush_every=1)
@@ -1409,7 +1430,7 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
         cockpit, now_ist=market_dt, trigger_path=tmp_path / "armed_triggers.json", tape=rec,
     )
     # 2. Re-open a single-stock trade; both RELIANCE and index spots (NIFTY) must record on every poll.
-    ent2 = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    ent2 = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent2["status"] == "OPENED_TRADE"
     for i in range(1, 3):
         guardian.run_guardian_cycle(
@@ -1456,7 +1477,7 @@ def test_book_risk_cap_rejects_when_open_risk_consumes_daily_limit(
         lots=1, lot_size=200, entry_ts=market_dt.isoformat(),
     )
 
-    res = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    res = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert res["status"] == "REJECTED"
     assert "BOOK_RISK_CAP_EXCEEDED" in res["reason"]
 
@@ -1629,7 +1650,7 @@ def test_zero_dte_spread_elm_margin_gate_and_briefing_snapshot_tape(
     assert audit["vertical_spread"]["expiry_elm_surcharge_inr"] > 0.0
     assert "0DTE_ELM" in audit["formatted_text"]
 
-    rej = cockpit.authorize_entry(
+    rej = _authorize(cockpit, 
         "NIFTY",
         "CE",
         "NIFTY26DEC24500CE",
@@ -1738,3 +1759,118 @@ def test_nse_call_auction_is_cached_and_scan_needs_explicit_live_permission(
     assert spy.calls == 0, "a background scan must not poll the official auction book"
     eng.scan(allow_live_call_auction=True)
     assert spy.calls == 1, "an explicit request may complete the blind snapshot once"
+
+
+# ==============================================================================
+# 10. Written-thesis contract (P0-1a)
+# ==============================================================================
+
+def test_written_thesis_gate_rejects_empty_short_and_invalidation_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    args = {"symbol": "RELIANCE", "direction": "CE", "contract": "RELIANCE26DEC1300CE", "lots": 1}
+
+    # 1. Empty / whitespace-only thesis is rejected with the typed code.
+    r_empty = cockpit.authorize_entry(**args, stop_loss_option=34.0, thesis="   ")
+    assert r_empty["status"] == "REJECTED"
+    assert r_empty["reason_code"] == "THESIS_REQUIRED"
+
+    # 2. Shorter than thesis_min_chars is rejected (never auto-expanded).
+    r_short = cockpit.authorize_entry(**args, stop_loss_option=34.0, thesis="coiled breakout")
+    assert r_short["status"] == "REJECTED"
+    assert r_short["reason_code"] == "THESIS_TOO_SHORT"
+
+    # 3. A long thesis with NO invalidation condition is rejected: the policy asks for one.
+    r_no_inv = cockpit.authorize_entry(**args, thesis=VALID_THESIS)
+    assert r_no_inv["status"] == "REJECTED"
+    assert r_no_inv["reason_code"] == "THESIS_NO_INVALIDATION"
+
+    # 4. A valid thesis (long enough, with an invalidation level) passes the gate.
+    r_ok = cockpit.authorize_entry(**args, stop_loss_option=34.0, thesis=VALID_THESIS)
+    assert r_ok["status"] == "OPENED_TRADE"
+
+    # 5. Every rejection is written to the decision journal with its reason code.
+    journal = cockpit.ledger.get_recent_cio_decisions(limit=20)
+    codes = {str(d.get("reasoning", "")).split(":")[0] for d in journal}
+    assert {"THESIS_REQUIRED", "THESIS_TOO_SHORT", "THESIS_NO_INVALIDATION"} <= codes
+    assert not any(d.get("context_json") is None for d in journal if str(d.get("reasoning", "")).startswith("THESIS_"))
+
+
+def test_thesis_flag_fails_closed_when_config_key_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A policy file WITHOUT require_written_thesis must still require it (fail closed).
+    policy_yaml = tmp_path / "strategy.yaml"
+    policy_yaml.write_text(
+        "\n".join(
+            [
+                "external_cio_authority:",
+                '  execution_mode: "EXTERNAL_CIO_ONLY"',
+                '  authorized_decision_makers: ["CODEX"]',
+                "  autonomous_entry_enabled: false",
+                "  autonomous_management_enabled: false",
+                "  direct_order_mcp_enabled: false",
+                '  target_venue: "PAPER"',
+                "position_sizing_and_risk:",
+                "  demat_budget_inr: 60000",
+                "  max_concurrent_positions: 3",
+                "  tier_1_super_setup_budget_inr: 18000",
+                "  max_single_trade_risk_inr: 3000",
+                "  daily_drawdown_hard_halt_pct: 0.10",
+                "active_trade_management:",
+                "  eod_square_off_schedule:",
+                '    cio_entry_cutoff: "14:40"',
+                '    hard_eod_square_off: "15:15"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(trading_policy, "POLICY_PATH", policy_yaml)
+    pol = get_trading_policy()
+    assert pol.require_written_thesis is True
+    assert pol.thesis_min_chars == 40
+    assert pol.spread_entry_enabled is False
+
+    # An explicit false is the only way to disable the gate; a missing/blank value never does.
+    assert trading_policy._flag_default_true(False) is False
+    assert trading_policy._flag_default_true("false") is False
+    assert trading_policy._flag_default_true(None) is True
+    assert trading_policy._flag_default_true("") is True
+
+
+def test_spread_entries_are_blocked_by_default_and_flagged_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
+    # The REAL strategy.yaml policy: spread_entry_enabled is false.
+    cockpit = _make_test_cockpit(tmp_path, policy=get_trading_policy(), now_dt=market_dt)
+    cockpit._mc_engine = None
+    r = cockpit.authorize_entry(
+        symbol="RELIANCE",
+        direction="CE",
+        contract="RELIANCE26DEC1300CE",
+        short_contract="RELIANCE26DEC1320CE",
+        lots=2,
+        stop_loss_option=9.0,
+        spot_stop_loss=1292.0,
+        thesis=VALID_THESIS,
+    )
+    assert r["status"] == "REJECTED"
+    assert "SPREAD_ENTRIES_DISABLED" in r["reason"]
+
+    # A single leg is unaffected by the spread flag.
+    single = cockpit.authorize_entry(
+        symbol="RELIANCE",
+        direction="CE",
+        contract="RELIANCE26DEC1300CE",
+        lots=1,
+        stop_loss_option=34.0,
+        thesis=VALID_THESIS,
+    )
+    assert single["status"] == "OPENED_TRADE"

@@ -21,7 +21,9 @@ external_cio_authority:
   autonomous_entry_enabled: false
   autonomous_management_enabled: false
   direct_order_mcp_enabled: false
-  require_written_thesis: true
+  require_written_thesis: true # Enforced: empty, < thesis_min_chars, or invalidation-free thesis = THESIS_REQUIRED (no auto-thesis is ever generated)
+  thesis_min_chars: 40
+  thesis_requires_invalidation: true
   decision_journal_required: true
   target_venue: "PAPER" # "PAPER" (simulated fills at real Kite quotes) | "LIVE" (real Zerodha NFO orders)
   exchange_product: "NRML" # "NRML" (identical SEBI peak margin for buyers + full hedge margin + avoids 15:20 MIS auto-square-off fee) | "MIS"
@@ -72,6 +74,10 @@ position_sizing_and_risk:
   tier_2_high_conviction_budget_inr: 12000.0
   tier_3_standard_budget_inr: 7200.0
   vertical_spreads_enabled: true # Routes >₹18k stock candidates into ATM/OTM Debit Spreads
+  spread_entry_enabled: false # OFF until the spread legging protocol (04_execution_failures.md) is verified: every spread entry is rejected while false
+  spread_legging:
+    chase_steps: 2 # Second leg may be re-priced at most twice (3 attempts total)
+    chase_window_seconds: 10 # Total chase budget; after this the first leg is unwound
   max_spread_net_debit_inr: 12000.0 # Capped debit for spreads
   reserve_dry_powder_inr: 18000.0 # Retain 30% minimum cash buffer
   max_concurrent_positions: 3 # Max 3 concurrent positions

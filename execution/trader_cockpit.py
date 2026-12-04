@@ -98,6 +98,45 @@ def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
+RECONCILIATION_REQUIRED_PATH = RUNTIME_DIR / "reconciliation_required.json"
+
+
+def read_safe_mode(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Reads the SAFE MODE latch. A missing file means normal operation; a corrupt one means active."""
+    p = path or SAFE_MODE_PATH
+    if not p.exists():
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {"reason_code": "CORRUPT_SAFE_MODE_FILE"}
+    except (OSError, ValueError):
+        # Never fail open on a corrupt latch: an unreadable latch must still block entries.
+        return {"reason_code": "CORRUPT_SAFE_MODE_FILE"}
+
+
+def is_safe_mode_active(path: Optional[Path] = None) -> bool:
+    return read_safe_mode(path=path) is not None
+
+
+def read_reconciliation_required(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Reads the unreconciled spread-legging flag. Missing or corrupt means BLOCKED (fail closed)."""
+    p = path or RECONCILIATION_REQUIRED_PATH
+    if not p.exists():
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {"reason_code": "CORRUPT_RECONCILIATION_FILE"}
+    except (OSError, ValueError):
+        return {"reason_code": "CORRUPT_RECONCILIATION_FILE"}
+
+
+def is_reconciliation_required(path: Optional[Path] = None) -> bool:
+    return read_reconciliation_required(path=path) is not None
+
+
 def append_alert(level: str, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Appends a timestamped alert event to `execution/runtime/alerts.jsonl`."""
     ALERTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1720,13 +1759,37 @@ class TraderCockpit:
         if int(lots) <= 0:
             return {"status": "REJECTED", "reason": "INVALID_LOTS"}
 
+        # 0. Hard entry blocks, checked before any risk arithmetic so nothing can slip past them:
+        #    SAFE MODE (a component died), an unreconciled legging event, and spread entries
+        #    while the legging protocol is disabled in strategy.yaml.
+        safe = read_safe_mode()
+        if safe:
+            return {
+                "status": "REJECTED",
+                "reason": f"SAFE_MODE_ACTIVE:{safe.get('reason_code', 'UNKNOWN')}_{safe.get('entered_at_ist', '')}",
+            }
+        if is_reconciliation_required():
+            return {
+                "status": "REJECTED",
+                "reason": "RECONCILIATION_REQUIRED:spread legging must be reconciled before new entries",
+            }
+        if short_tsym and not getattr(self.policy, "spread_entry_enabled", False):
+            return {
+                "status": "REJECTED",
+                "reason": (
+                    "SPREAD_ENTRIES_DISABLED:spread_entry_enabled=false in strategy.yaml "
+                    "until the legging protocol is verified"
+                ),
+            }
+
         active_now = now_ist or self._current_ist()
         clock = evaluate_session_clock(self.policy, now_ist=active_now)
         if not allow_after_hours and not clock["entries_allowed"]:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
 
         # 1. Combined Drawdown hard halt & 2-loss 30-min Cooldown guard
-        self.policy = get_trading_policy()
+        # The policy is NOT reloaded here: one entry decision must use exactly one policy, or the
+        # limits can change between gates (and an injected policy would be silently discarded).
         today_realized = self.ledger.get_today_pnl(date_str=self._session_date_str())
         open_trades = self.ledger.get_open_trades()
         mtm = self._compute_open_trades_pnl_and_capital(open_trades)
@@ -1773,7 +1836,53 @@ class TraderCockpit:
         if blocked_deliv:
             return {"status": "REJECTED", "reason": f"T_MINUS_{t_days}_PHYSICAL_DELIVERY_BAN:{sym}"}
 
-        # 5. Live quote & bid-ask liquidity verification
+        thesis_text = str(thesis or "").strip()
+
+        # 5. Written-thesis gate. Runs BEFORE the stop/liquidity arithmetic so that a missing
+        #    invalidation level is reported as THESIS_NO_INVALIDATION rather than as a generic
+        #    INVALID_OPTION_SL. A discretionary entry without a replayable thesis is not a decision:
+        #    it cannot be reviewed, journaled or counterfactually scored. No thesis is ever
+        #    auto-authored, and this fails closed when the policy says a thesis is required.
+        if getattr(self.policy, "require_written_thesis", True):
+            min_chars = int(getattr(self.policy, "thesis_min_chars", 40) or 40)
+            needs_invalidation = bool(getattr(self.policy, "thesis_requires_invalidation", True))
+            has_invalidation = (
+                (stop_loss_option is not None and float(stop_loss_option) > 0)
+                or (spot_stop_loss is not None and float(spot_stop_loss) > 0)
+            )
+            thesis_code = ""
+            if not thesis_text:
+                thesis_code = "THESIS_REQUIRED"
+            elif len(thesis_text) < min_chars:
+                thesis_code = "THESIS_TOO_SHORT"
+            elif needs_invalidation and not has_invalidation:
+                thesis_code = "THESIS_NO_INVALIDATION"
+            if thesis_code:
+                reason = (
+                    f"{thesis_code}:{len(thesis_text)}chars(min_{min_chars}) "
+                    f"invalidation={'yes' if has_invalidation else 'no'}"
+                )
+                try:
+                    self.ledger.log_cio_decision(
+                        action="STAND_ASIDE",
+                        underlying=sym,
+                        contract=long_tsym,
+                        regime=clock.get("expiry_regime"),
+                        reasoning=reason,
+                        context={
+                            "reason_code": thesis_code,
+                            "rejected_by": "THESIS_GATE",
+                            "thesis_chars": len(thesis_text),
+                            "invalidation_given": has_invalidation,
+                            "proposed_action": f"ENTER_{d_upper}",
+                        },
+                    )
+                except Exception:
+                    pass
+                append_alert("WARN", thesis_code, f"Entry rejected for {long_tsym}: {reason}")
+                return {"status": "REJECTED", "reason": reason, "reason_code": thesis_code}
+
+        # 5b. Live quote & bid-ask liquidity verification
         if ref_price_override is not None and float(ref_price_override) > 0:
             exec_px = round_nse_tick(float(ref_price_override))
             short_exec_px = None
@@ -1977,7 +2086,7 @@ class TraderCockpit:
             exec_px=exec_px,
             sl=sl_px,
             target=tgt_px,
-            thesis=thesis or f"Master discretionary {d_upper} entry on {long_tsym}",
+            thesis=thesis_text,
             clock=clock,
             max_risk=max_risk,
             ticket=ticket,

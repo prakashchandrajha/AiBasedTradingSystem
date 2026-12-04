@@ -38,6 +38,7 @@ from datetime import datetime
 import http.cookiejar
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
@@ -155,12 +156,31 @@ class NseOfficialMcpClient:
         return self.call_tool(self.CM_LIVE_URL, "cm_get_open_bell", {})
 
     def get_call_auction(self, limit: int = 100, symbol_filter: str = "") -> Optional[Dict[str, Any]]:
-        """Queries pre-open call auction leaders via cm_get_call_auction_stocks."""
-        return self.call_tool(
+        """Queries pre-open call auction leaders via cm_get_call_auction_stocks.
+
+        Call-auction ATO/IEP is the one input nothing else can supply, so NSE stays the
+        source - but it is a PRE-OPEN fact, not an intraday tick. Cache it for
+        `auction_cache_ttl_s` so a briefing rebuild, a pulse, or a multi-symbol audit
+        can never repeatedly hammer the official server for the same snapshot.
+        """
+        key = (int(limit), str(symbol_filter or ""))
+        cache = getattr(self, "_auction_cache", None)
+        if cache is None:
+            cache = {}
+            self._auction_cache = cache
+        now_ts = time.time()
+        ttl_s = float(getattr(self, "auction_cache_ttl_s", 90.0))
+        hit = cache.get(key)
+        if hit is not None and 0.0 <= (now_ts - hit[0]) <= ttl_s:
+            return hit[1]
+        res = self.call_tool(
             self.CM_LIVE_URL,
             "cm_get_call_auction_stocks",
             {"limit": limit, "symbolFilter": symbol_filter},
         )
+        if res is not None:
+            cache[key] = (now_ts, res)
+        return res
 
     def get_live_indices(self, group: str = "sectoral", name_filter: str = "") -> Optional[Dict[str, Any]]:
         """Queries live NSE sectoral/broad indices via cm_get_live_indices."""
@@ -269,6 +289,8 @@ class VarumaSelectionResult:
     candidates: List[VarumaCandidate]
     bullish_hopper_pool: List[str]
     bearish_hopper_pool: List[str]
+    ato_flow_available: bool = True
+    delivery_available: bool = True
     generated_at: str = field(default_factory=lambda: datetime.now(IST).isoformat())
 
     def to_dict(self) -> Dict[str, Any]:
@@ -281,6 +303,8 @@ class VarumaSelectionResult:
             "total_qualified": self.total_qualified,
             "bullish_hopper_pool": self.bullish_hopper_pool,
             "bearish_hopper_pool": self.bearish_hopper_pool,
+            "ato_flow_available": self.ato_flow_available,
+            "delivery_available": self.delivery_available,
             "candidates": [c.to_dict() for c in self.candidates],
             "generated_at": self.generated_at,
         }
@@ -291,7 +315,11 @@ class VarumaSelectionResult:
 
     @property
     def status(self) -> str:
-        return "OK" if self.candidates else "NO_QUALIFIED_CANDIDATES"
+        if self.candidates:
+            return "OK"
+        if not self.ato_flow_available:
+            return "ATO_FLOW_UNAVAILABLE_BLIND_SNAPSHOT"
+        return "NO_QUALIFIED_CANDIDATES"
 
     @property
     def regime(self) -> str:
@@ -303,6 +331,7 @@ class VarumaSelectionResult:
             f"=== VARUMA INSTITUTIONAL PRE-MARKET ({self.trading_date}) ===",
             f"Macro Regime: {self.macro_regime} ({self.macro_primary_bias})",
             f"Scanned: {self.total_scanned} | Qualified: {self.total_qualified}",
+            f"Data: ato_flow={'OK' if self.ato_flow_available else 'UNAVAILABLE (pre-lock snapshot: re-extract premarket after 09:08)'} | delivery={'OK' if self.delivery_available else 'UNAVAILABLE (no bhavdata)'}",
             f"Bullish Hopper: {', '.join(self.bullish_hopper_pool[:5]) or 'NONE'}",
             f"Bearish Hopper: {', '.join(self.bearish_hopper_pool[:5]) or 'NONE'}",
         ]
@@ -565,6 +594,69 @@ class VarumaEngine:
             except Exception as exc:
                 logger.debug("Failed 52W enrichment for %s: %s", c.symbol, exc)
 
+    def _merge_live_auction(
+        self,
+        cand: VarumaCandidate,
+        auction_row: Dict[str, Any],
+        macro_bias: str,
+        blacklist: Optional[Set[str]] = None,
+    ) -> bool:
+        """Fills a blind pre-lock snapshot row's zero ATO with live auction flow.
+
+        Today's `nse/premarket.json` written at 08:56 is captured *before* the 09:07
+        lock, so `atoBuyQty`/`atoSellQty`/`totalTradedVolume` are 0 and every row
+        scores NEUTRAL 0.0. Merging a live auction row (when it carries ATO) and
+        re-scoring turns that silence into the actual pre-open imbalance. Returns True
+        when the row was merged, False when the auction row has no usable price.
+        """
+        try:
+            ato_buy = int(auction_row.get("atoBuyQty") or 0)
+            ato_sell = int(auction_row.get("atoSellQty") or 0)
+            ltp = float(
+                auction_row.get("lastTradedPrice")
+                or auction_row.get("openPrice")
+                or cand.iep_price
+                or cand.close_price
+            )
+            close = float(auction_row.get("preClosePrice") or cand.close_price or ltp)
+            if ltp <= 0 or close <= 0:
+                return False
+            tot_ato = ato_buy + ato_sell
+            ato_imb = ((ato_buy - ato_sell) / tot_ato) if tot_ato > 0 else float(cand.ato_imbalance)
+            ato_val_cr = (tot_ato * ltp) / 10_000_000.0 if tot_ato > 0 else float(cand.ato_value_cr)
+            gap_pct = ((ltp - close) / close) * 100.0
+            vol = int(
+                auction_row.get("totalTradedVolume")
+                or auction_row.get("volume")
+                or cand.pre_open_volume
+            )
+
+            score, bias, buildup_state, reasons = self.compute_conviction(
+                delivery_pct=float(cand.delivery_pct),
+                delivery_val_cr=float(cand.delivery_value_cr),
+                gap_pct=gap_pct,
+                ato_imbalance=ato_imb,
+                ato_val_cr=ato_val_cr,
+                macro_bias=macro_bias,
+                in_fno_ban=bool(cand.in_fno_ban),
+                is_earnings_day=str(cand.symbol).upper() in (blacklist or set()),
+            )
+            cand.ato_buy_qty = ato_buy
+            cand.ato_sell_qty = ato_sell
+            cand.ato_imbalance = round(ato_imb, 3)
+            cand.ato_value_cr = round(ato_val_cr, 2)
+            cand.pre_open_volume = vol
+            cand.iep_price = round(ltp, 2)
+            cand.gap_pct = round(gap_pct, 2)
+            cand.conviction_score = score
+            cand.directional_bias = bias
+            cand.fno_buildup_state = buildup_state
+            cand.reasons = reasons
+            return True
+        except Exception as exc:
+            logger.debug("Failed merging live auction for %s: %s", getattr(cand, "symbol", "?"), exc)
+            return False
+
     def scan(
         self,
         target_date: Optional[str] = None,
@@ -721,16 +813,58 @@ class VarumaEngine:
                     )
                 )
 
-        # Fallback if candidates empty (or snapshot is stale): query live Official NSE MCP Call
-        # Auction stocks. Stale dates ALWAYS qualify so today's real pre-open flow is used.
-        live_auction_allowed = bool(kwargs.get("allow_live_call_auction", False)) or stale_snapshot
-        if self.mcp_client is not None and live_auction_allowed and (not candidates or stale_snapshot):
+        # A pre-open snapshot written BEFORE the 09:07 lock carries zero ATO quantities and
+        # zero auction volume for every symbol. It still builds one NEUTRAL 0.0 row per stock,
+        # which reads downstream as "49 candidates, none directional" - a silent empty day.
+        snapshot_has_ato_flow = any(
+            (
+                int((item.get("detail") or {}).get("preOpenMarket", {}).get("atoBuyQty") or 0)
+                + int((item.get("detail") or {}).get("preOpenMarket", {}).get("atoSellQty") or 0)
+            ) > 0
+            for item in pre_open_items
+        )
+        ato_flow_available = bool(snapshot_has_ato_flow)
+
+        # Fallback if candidates empty (or snapshot is stale or blind): query live Official
+        # NSE MCP Call Auction stocks. Stale dates ALWAYS qualify so today's real pre-open
+        # flow is used; a blind (pre-lock) snapshot qualifies so its zero ATO can be filled.
+        # Live auction flow can only stand in for TODAY. An explicitly requested
+        # historical date (e.g. a replay, or a date whose files do not exist) must
+        # never be filled with today's auction book - that fabricates history.
+        live_date_ok = (target_date is None) or (str(dt) == today_str)
+        allow_live_auction = bool(kwargs.get("allow_live_call_auction", False))
+        # NSE is the exception, not the heartbeat. A live auction call is justified only
+        # when (a) the caller explicitly asks for it (an explicit radar / pre-market prep),
+        # or (b) today has no usable snapshot at all. A blind pre-lock snapshot may be
+        # completed live ONLY on an explicit request: a background briefing loop must never
+        # poll the official server for it, because the snapshot's zeros cannot change just
+        # by asking again.
+        live_auction_allowed = (allow_live_auction or stale_snapshot) and live_date_ok
+        needs_live_merge = (
+            allow_live_auction and bool(pre_open_items) and not snapshot_has_ato_flow and live_date_ok
+        )
+        if self.mcp_client is not None and (
+            live_auction_allowed or needs_live_merge
+        ) and (not candidates or stale_snapshot or needs_live_merge):
             try:
                 auc_res = self.mcp_client.get_call_auction(limit=30)
                 stocks = auc_res.get("stocks") if isinstance(auc_res, dict) else []
+                existing_by_symbol = {c.symbol: c for c in candidates}
                 for st in (stocks or []):
                     sym = str(st.get("symbol") or "").strip().upper()
-                    if not sym or sym in scanned_symbols:
+                    if not sym:
+                        continue
+                    if sym in existing_by_symbol:
+                        # Fill a blind (pre-lock) snapshot's zeros with real auction flow.
+                        self._merge_live_auction(
+                            existing_by_symbol[sym], st, macro_primary_bias, self.today_event_blacklist
+                        )
+                        if (
+                            int(st.get("atoBuyQty") or 0) + int(st.get("atoSellQty") or 0)
+                        ) > 0:
+                            ato_flow_available = True
+                        continue
+                    if sym in scanned_symbols:
                         continue
                     scanned_symbols.add(sym)
                     scanned_count += 1
@@ -739,15 +873,23 @@ class VarumaEngine:
                     if ltp <= 0 or close <= 0:
                         continue
                     chg_pct = float(st.get("pChange") or (((ltp - close) / close) * 100.0))
+                    cand_delivery_pct = float(deliv_map.get(sym, {}).get("delivery_pct", 50.0))
                     vol = int(st.get("totalTradedVolume") or 0)
                     val_cr = (vol * ltp) / 10_000_000.0
 
+                    # The live MCP Call Auction row carries NO ATO quantities, only
+                    # prices and volume. Inventing an ATO (+/-0.20 from the price
+                    # change) and a floor turnover (max(val_cr, 15.0)) manufactured
+                    # a +0.62 "INSTITUTIONAL_LONG_BUILDUP" for every gap-up ticker
+                    # (BE-series junk included) - fake institutional flow. Price and
+                    # volume are recorded as what they are; the row stays non-directional
+                    # until a real ATO capture exists, and the result says so.
                     score, bias, buildup_state, reasons = self.compute_conviction(
-                        delivery_pct=50.0,
-                        delivery_val_cr=max(val_cr, 15.0),
+                        delivery_pct=float(cand_delivery_pct),
+                        delivery_val_cr=val_cr,
                         gap_pct=chg_pct,
-                        ato_imbalance=0.20 if chg_pct > 0 else -0.20,
-                        ato_val_cr=1.0,
+                        ato_imbalance=0.0,
+                        ato_val_cr=0.0,
                         macro_bias=macro_primary_bias,
                         in_fno_ban=sym in fno_ban_set,
                         is_earnings_day=sym in self.today_event_blacklist,
@@ -759,19 +901,19 @@ class VarumaEngine:
                             iep_price=round(ltp, 2),
                             gap_pct=round(chg_pct, 2),
                             deliverable_qty=vol,
-                            delivery_pct=50.0,
+                            delivery_pct=float(cand_delivery_pct),
                             delivery_value_cr=round(val_cr, 2),
-                            ato_buy_qty=vol // 2 if chg_pct > 0 else 0,
-                            ato_sell_qty=vol // 2 if chg_pct < 0 else 0,
-                            ato_imbalance=0.20 if chg_pct > 0 else -0.20,
-                            ato_value_cr=1.0,
+                            ato_buy_qty=0,
+                            ato_sell_qty=0,
+                            ato_imbalance=0.0,
+                            ato_value_cr=0.0,
                             pre_open_volume=vol,
                             in_fno_ban=sym in fno_ban_set,
-                            delivery_quality="NORMAL",
+                            delivery_quality="UNAVAILABLE",
                             directional_bias=bias,
                             fno_buildup_state=buildup_state,
                             conviction_score=score,
-                            reasons=reasons,
+                            reasons=reasons + ["Live MCP auction row has no ATO quantities; price/volume only"],
                         )
                     )
             except Exception as exc:
@@ -812,6 +954,8 @@ class VarumaEngine:
             candidates=candidates[:top_n * 2],
             bullish_hopper_pool=bullish_pool,
             bearish_hopper_pool=bearish_pool,
+            ato_flow_available=ato_flow_available,
+            delivery_available=bool(deliv_map),
         )
 
     def get_hopper_pool(

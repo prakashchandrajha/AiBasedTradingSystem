@@ -412,6 +412,16 @@ class TraderCockpit:
         fn = getattr(self, "now_fn", None)
         return fn() if fn else None
 
+    def _session_date_str(self) -> str:
+        """Today's session date in IST from the cockpit clock (replay-safe).
+
+        The ledger stamps entries with this same clock, so realized PnL must be
+        grouped by this date: reading the machine's wall-clock date instead made
+        a pinned-clock session report zero realized PnL.
+        """
+        now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+        return now.astimezone(IST).date().isoformat()
+
     def _get_desk_solver(self) -> Optional[DeskEngine]:
         if not self._desk_solver_attempted:
             self._desk_solver_attempted = True
@@ -597,7 +607,7 @@ class TraderCockpit:
         now_ist = self._current_ist()
         clock = evaluate_session_clock(self.policy, now_ist=now_ist)
         open_trades = self.ledger.get_open_trades()
-        today_pnl = self.ledger.get_today_pnl()
+        today_pnl = self.ledger.get_today_pnl(date_str=self._session_date_str())
         drawdown_limit = round(-float(self.policy.daily_loss_limit_inr), 2)
 
         mtm = self._compute_open_trades_pnl_and_capital(open_trades)
@@ -738,22 +748,28 @@ class TraderCockpit:
         except Exception:
             varuma_res = None
 
-        open_bell = None
-        call_auction = None
-        market_mood = None
+        # NSE is the exception, not the heartbeat: open bell / auction / market mood are
+        # PRE-OPEN facts nothing else can supply, so they are fetched only on an explicit
+        # pre-market refresh (`force_refresh_nse=True`) or when no capture exists yet.
+        # Every later prep reuses the last capture instead of re-polling the server.
+        _prev_nse = (_read_json_safe(MORNING_PREP_PATH) or {}).get("nse_mcp") or {}
+        open_bell = _prev_nse.get("open_bell")
+        call_auction = _prev_nse.get("call_auction")
+        market_mood = _prev_nse.get("market_mood")
+        if force_refresh_nse or not _prev_nse:
+            try:
+                open_bell = self.nse_mcp.get_open_bell()
+            except Exception:
+                pass
+            try:
+                call_auction = self.nse_mcp.get_call_auction(limit=30)
+            except Exception:
+                pass
+            try:
+                market_mood = self.nse_mcp.get_market_mood()
+            except Exception:
+                pass
         sector_movers = self._get_cached_nse_sector_movers(ttl_seconds=120.0, force=force_refresh_nse)
-        try:
-            open_bell = self.nse_mcp.get_open_bell()
-        except Exception:
-            pass
-        try:
-            call_auction = self.nse_mcp.get_call_auction(limit=30)
-        except Exception:
-            pass
-        try:
-            market_mood = self.nse_mcp.get_market_mood()
-        except Exception:
-            pass
 
         cand_list = getattr(varuma_res, "top_candidates", getattr(varuma_res, "candidates", [])) if varuma_res else []
         # Only DIRECTIONAL Varuma hoppers (|score| >= 0.25) may reach Stage 1 weighting;
@@ -1354,12 +1370,15 @@ class TraderCockpit:
         force_refresh: bool = False,
         max_cache_age_s: float = 12.0,
         include_indices: bool = True,
+        allow_live_auction: bool = False,
     ) -> Dict[str, Any]:
         """
         Builds a compact, pre-move ready market & setup briefing:
         1. Returns fresh cached briefing (<12s) unless `force_refresh=True`.
         2. Stage 1: single ~80ms batched LiveKiteFeed breadth scan across F&O universe + Desk + NSE sectors.
         3. Stage 2: deep module scoring (Coiled EMA + Sensibull + GEX + Desk friction) ONLY on top finalists.
+        4. NSE is never polled here unless `allow_live_auction=True`: this rebuild is a
+           background heartbeat, and the official auction book has no intraday substitute.
         """
         if not force_refresh:
             cached = _read_json_safe(BRIEFING_CACHE_PATH)
@@ -1377,7 +1396,7 @@ class TraderCockpit:
 
         varuma_symbols: List[str] = []
         try:
-            v_res = self.varuma.scan(top_n=8, allow_live_call_auction=True)
+            v_res = self.varuma.scan(top_n=8, allow_live_call_auction=allow_live_auction)
             cand_list = getattr(v_res, "top_candidates", getattr(v_res, "candidates", []))
             # Only DIRECTIONAL hoppers (|conviction| >= 0.25) earn the Stage-1 bonus;
             # neutral score-0.0 rows from stale/legacy folders must not distort ranking.
@@ -1708,7 +1727,7 @@ class TraderCockpit:
 
         # 1. Combined Drawdown hard halt & 2-loss 30-min Cooldown guard
         self.policy = get_trading_policy()
-        today_realized = self.ledger.get_today_pnl()
+        today_realized = self.ledger.get_today_pnl(date_str=self._session_date_str())
         open_trades = self.ledger.get_open_trades()
         mtm = self._compute_open_trades_pnl_and_capital(open_trades)
         total_unrealized = mtm["total_unrealized_pnl_inr"]
@@ -1811,7 +1830,7 @@ class TraderCockpit:
         # Already-realised losses today also consume the daily limit; otherwise a flat book
         # could re-open full risk after a -Rs4,000 morning (-Rs7,000 worst case vs Rs6,000 cap).
         try:
-            realized_today = float(self.ledger.get_today_pnl() or 0.0)
+            realized_today = float(self.ledger.get_today_pnl(date_str=self._session_date_str()) or 0.0)
         except Exception:
             realized_today = 0.0
         realized_loss = max(0.0, -realized_today)
@@ -2235,7 +2254,7 @@ class TraderCockpit:
         book_risk_inr = round(sum(open_risk_inr(t) for t in open_trades), 2)
         book_greeks = self._book_greeks(open_trades, quotes, spots)
         summary = self.ledger.get_summary()
-        today_realized = self.ledger.get_today_pnl()
+        today_realized = self.ledger.get_today_pnl(date_str=self._session_date_str())
         total_unr = mtm["total_unrealized_pnl_inr"]
         capital_used = mtm["capital_deployed_inr"]
         combined_pnl = round(today_realized + total_unr, 2)
@@ -2258,7 +2277,7 @@ class TraderCockpit:
                 "open_risk_inr": book_risk_inr,
                 "daily_loss_limit_inr": round(float(self.policy.daily_loss_limit_inr), 2),
                 "remaining_risk_inr": round(max(0.0, float(self.policy.daily_loss_limit_inr)
-                    - max(0.0, -float(self.ledger.get_today_pnl() or 0.0))
+                    - max(0.0, -float(self.ledger.get_today_pnl(date_str=self._session_date_str()) or 0.0))
                     - book_risk_inr), 2),
                 "open_risk_pct_of_limit": round(
                     book_risk_inr / max(1.0, float(self.policy.daily_loss_limit_inr)) * 100.0, 2

@@ -715,7 +715,12 @@ def run_radar(
 ) -> Dict[str, Any]:
     """Produces an ultra-compact (~25-line) setup radar instead of 130KB raw briefing JSON."""
     cp = cockpit or get_cockpit()
-    briefing = cp.build_briefing(top_n=top_n, force_refresh=force_briefing)
+    # An explicit radar is the only caller allowed to complete a blind pre-open snapshot
+    # from the official server (and `get_call_auction` caches it for 90 s); background
+    # rebuilds stay NSE-free.
+    briefing = cp.build_briefing(
+        top_n=top_n, force_refresh=force_briefing, allow_live_auction=True
+    )
     all_setups = briefing.get("all_finalists") or []
 
     # Prioritize actionable COILED_READY / FLOW_BREAKOUT + NIFTY / BANKNIFTY

@@ -83,6 +83,17 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 
 ---
 
+## 3A. ENTRY THESIS INVALIDATION — EXIT BEFORE THE STOP (2026-12-03)
+
+Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=THESIS_INVALIDATED` the moment it breaks. Waiting for the hard SL instead is how a small loss becomes a maximum loss.
+
+- **What counts as the reason being gone:** spot on the wrong side of VWAP, the `six_generals` VWAP count flipping through 50 % (CE needs `>= 4/8` above), `ad_ratio` crossing 1.0, the target wall walking further away in ATR, or `position_math.ev_hold_inr < 0` with `p_first_target < p_first_required` while the structure that justified the trade is broken.
+- **Worked record — `BAJFINANCE26DEC1120CE`, 2026-12-03:** entered ₹21.20 at 09:45 on a `FLOW_BREAKOUT`; by 09:51 spot was 1085.8 (below VWAP 1087.68), Generals `0/8` above VWAP, `AD 1.55 → 0.73`, hold EV −₹170, `R = −0.45`, `SL/σ = 0.61`. Cut on the invalidation rather than the stop.
+- **Mark-to-fill gap is real:** the displayed mark was ₹20.20, the exit filled **₹19.35** — 0.85 pt of lag on a 750-lot. Treat the `Px: mark(bid)` line as **optimistic**; expect ₹0.4–0.9 pt worse on the fill at this size. The trade closed **net −₹1,469.96** (gross −₹1,387.50 + ₹82.46 friction) against a ₹1,650 maximum.
+- **Reset is a boundary, not an eraser:** `python3 execution/reset_budget.py --capital <INR> --reset-ledger` archives the session's paper trades (`ARCHIVED`) and empties the day's PnL. Use it at a **new session boundary**; the archived rows stay queryable for the EOD review, so a red day cannot be hidden that way — only continued honestly.
+
+---
+
 ## 4. SCENARIO 3 — MARKET CONDITIONS CHANGE MID-TRADE
 
 | Regime / Clock Shift | Detection | Required Adjustment |

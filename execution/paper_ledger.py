@@ -238,9 +238,12 @@ class AIPaperLedger:
         spot_stop_loss: Optional[float] = None,
         short_contract: Optional[str] = None,
         short_entry_price: Optional[float] = None,
+        entry_ts: Optional[str] = None,
     ) -> int:
         quantity = lots * lot_size
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        # Replays and pinned-clock tests must stamp the session clock, not the
+        # machine clock: the streak/cooldown arithmetic reads these timestamps.
+        now_iso = entry_ts or datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         # Compute exact entry leg friction (for debit spreads, entry_price stores net debit = long - short)
         long_entry_px = (
@@ -393,8 +396,9 @@ class AIPaperLedger:
         exit_price: float,
         exit_reason: str,
         short_exit_price: Optional[float] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict:
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_iso = exit_ts or datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         with self._get_conn() as conn:
             cursor = conn.cursor()

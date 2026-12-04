@@ -610,6 +610,9 @@ class PaperExecutionBroker(BaseExecutionBroker):
             spot_stop_loss=spot_stop_loss,
             short_contract=short_contract,
             short_entry_price=short_entry,
+            # The session clock, not the machine clock: the 2-loss 30-min cooldown and
+            # the EOD review group trades by the session calendar (replay-safe).
+            entry_ts=(clock or {}).get("now_ist"),
         )
         self.ledger.log_cio_decision(
             action="ENTER",
@@ -1055,6 +1058,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
             spot_stop_loss=spot_stop_loss,
             short_contract=short_contract,
             short_entry_price=round(short_px, 2) if short_px is not None else None,
+            entry_ts=(clock or {}).get("now_ist"),
         )
         self.ledger.log_cio_decision(
             action="ENTER",

@@ -82,6 +82,17 @@ A missing/stale data source (e.g. `desk_pulse_fresh == false`, `screener.is_stal
 
 ---
 
+## 4A. FILL-TIME FRESHNESS — ARM LEVELS GO STALE (2026-12-03)
+
+An `ARMED` trigger is a **hypothesis with an expiry**, not a standing order. Its levels are computed from live IV/ATR and flow at arm time; both move before the fill.
+
+- **Re-audit any arm older than ~2 minutes** (`sl-audit` again) before you trust its stop. 2026-12-03 BAJFINANCE: audited 09:40 with option 15m ATR ₹2.05, fired 09:42:54 with ATR **₹6.04** — the ₹1.35 risk was inside the fresh ₹3.42 noise band, so the guardian rejected it (`STOP_INSIDE_OPTION_NOISE`). Two minutes were enough to invalidate the stop.
+- **Flow must be re-confirmed AT FILL, not inherited from arm time.** Same session: armed with Generals `8/8` above VWAP and `AD 1.55`; filled 7 minutes later with **`0/8`** and `AD 0.73`. The breakout was already over, and the position was −4.7% within minutes. A CE fill requires **current** spot above VWAP and current `above_vwap_count >= 4/8` (PE the mirror); otherwise **cancel the trigger instead of letting it fill**.
+- **Buy the delta you need, not the one you can afford.** A `Δ ≈ 0.38` 5-DTE strike needing 3–4 ATR to reach target cannot be fast — that is a lottery ticket with theta rent. When the `Δ >= 0.5` strike breaks `tier_1_super_setup_budget_inr`, the correct vehicle is the **vertical debit spread** (or no trade), never the cheap OTM leg that happens to fit the wallet.
+- **Theta pace test:** ₹15,900 ticket at `theta ≈ ₹76/h` burns **1.8 %/hour** before the spot does anything. If the target needs more hours than `theta_budget_minutes` allows, the setup is slow by construction — skip it. Speed comes from **0-DTE index gamma** (`NIFTY`/`BANKNIFTY`); on a day both indices are `OVEREXTENDED`, there is no fast trade and standing aside is the answer.
+
+---
+
 ## 5. SESSION DISCIPLINE (QUALITY GATE — APPLIES EVERY DAY)
 
 - **Loss-streak quality gate:** After **3 consecutive stopped-out entries** in one session, only **A+ setups** may be taken for the rest of the day: all hard vetoes pass + all 3 evidence pillars pass + recalibrated MC EV `> 0` with `p_win_target >= 15%` + flow alignment. If no A+ setup exists, the correct P&L for the day is **no more trades**. Waiting is not a wasted cycle; forced trades in no-payoff regimes are the fastest way to convert a small red day into a deep one.

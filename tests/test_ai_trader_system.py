@@ -700,7 +700,13 @@ def test_guardian_enforces_sl_delivery_eod_and_armed_trigger_without_auto_entry(
     # Verify Guardian E-5 forced delivery protection >= 15:10 IST
     cockpit_e5 = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit_e5.feed.expiry = "2026-12-07"  # 5 trading days from Mon Nov 30 (Dec 1,2,3,4,7)
-    ent2 = cockpit_e5.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    # The shared test ledger now carries two real losses, so the 30-min cooldown
+    # correctly blocks new entries; this sub-case tests the E-5 delivery protection,
+    # not the cooldown, so the override is the honest way to isolate it.
+    ent2 = cockpit_e5.authorize_entry(
+        "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0,
+        allow_cooldown_override=True,
+    )
     assert ent2["status"] == "OPENED_TRADE"
     e5_dt = datetime(2026, 11, 30, 15, 11, tzinfo=IST)
     s4 = guardian.run_guardian_cycle(cockpit_e5, now_ist=e5_dt, trigger_path=tpath)
@@ -1102,8 +1108,11 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
 
     # 3. Realized + Live Open Unrealized combined drawdown hard halt in authorize_entry
     # After RELIANCE spread net realized loss (~ -2200), add -1500 closed loss (~ -3700 realized)
-    t_loss1 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
-    cockpit.ledger.close_trade(t_loss1, 30.0, "Loss 1")  # ~ -1560 realized -> ~ -3760 total realized (still above -6000)
+    t_loss1 = cockpit.ledger.open_trade(
+        "INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0,
+        lots=1, lot_size=300, entry_ts=market_dt.isoformat(),
+    )
+    cockpit.ledger.close_trade(t_loss1, 30.0, "Loss 1", exit_ts=market_dt.isoformat())  # ~ -1560 realized -> ~ -3760 total realized (still above -6000)
 
     ent_open = cockpit.authorize_entry("NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=90.0)
     assert ent_open["status"] == "OPENED_TRADE"
@@ -1119,9 +1128,12 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     assert "DAILY_DRAWDOWN_HARD_HALT" in rej_dd["reason"]
 
     # 4. Two consecutive losses within 30m triggers cooldown_active telemetry
-    t_loss2 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
-    cockpit.ledger.close_trade(t_loss2, 30.0, "Loss 2")
-    streak = cockpit.ledger.get_today_loss_streak()
+    t_loss2 = cockpit.ledger.open_trade(
+        "INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0,
+        lots=1, lot_size=300, entry_ts=market_dt.isoformat(),
+    )
+    cockpit.ledger.close_trade(t_loss2, 30.0, "Loss 2", exit_ts=market_dt.isoformat())
+    streak = cockpit.ledger.get_today_loss_streak(now_dt=market_dt)
     assert streak["consecutive_losses"] >= 2
     assert streak["cooldown_active"] is True
     pre = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
@@ -1289,8 +1301,13 @@ def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
 
     # Two recent losses on same IST date -> authorize_entry rejects COOLDOWN_30M_ACTIVE
     cockpit.manage_position(tid, "EXIT", reason="Close test 1")
-    t2 = cockpit.ledger.open_trade("INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0, lots=1, lot_size=300)
-    cockpit.ledger.close_trade(t2, 33.0, "Loss 2")
+    # Stamp the fixture's own session clock: without it the loss lands on the real
+    # wall-clock date and the 30-min cooldown is silently computed for another day.
+    t2 = cockpit.ledger.open_trade(
+        "INFY", "INFY26DEC1600PE", "PE", 35.0, 20.0, 60.0,
+        lots=1, lot_size=300, entry_ts=market_dt.isoformat(),
+    )
+    cockpit.ledger.close_trade(t2, 33.0, "Loss 2", exit_ts=market_dt.isoformat())
     rej_cd = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert rej_cd["status"] == "REJECTED" and "COOLDOWN_30M_ACTIVE" in rej_cd["reason"]
 
@@ -1434,7 +1451,10 @@ def test_book_risk_cap_rejects_when_open_risk_consumes_daily_limit(
     cockpit._mc_engine = None
 
     # Rs 4,000 of live risk at the current stop on an unrelated underlying.
-    cockpit.ledger.open_trade("TCS", "TCS26DEC3500CE", "CE", 100.0, 80.0, 140.0, lots=1, lot_size=200)
+    cockpit.ledger.open_trade(
+        "TCS", "TCS26DEC3500CE", "CE", 100.0, 80.0, 140.0,
+        lots=1, lot_size=200, entry_ts=market_dt.isoformat(),
+    )
 
     res = cockpit.authorize_entry("RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert res["status"] == "REJECTED"
@@ -1652,3 +1672,69 @@ def test_zero_dte_spread_elm_margin_gate_and_briefing_snapshot_tape(
     assert float(X[-1, 0]) > 0.0  # Causal forward-fill carried snapshot l1_imb across sparse intervals
     assert abs(float(X[-1, 2])) > 0.0  # Causal forward-fill carried snapshot vwap_dist
 
+
+
+def test_nse_call_auction_is_cached_and_scan_needs_explicit_live_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NSE is the exception, not the heartbeat: cache the auction call, and never poll the
+    official server from a background scan that did not explicitly ask for it."""
+    from modules.varuma.engine import NseOfficialMcpClient, VarumaEngine
+
+    # 1. The official client must serve a cached auction payload inside its TTL.
+    client = NseOfficialMcpClient()
+    calls = {"n": 0}
+
+    def _fake_call_tool(url, tool_name, arguments):  # noqa: ANN001
+        calls["n"] += 1
+        return {"stocks": [{"symbol": "SBIN"}], "n": calls["n"]}
+
+    monkeypatch.setattr(client, "call_tool", _fake_call_tool)
+    first = client.get_call_auction(limit=30)
+    second = client.get_call_auction(limit=30)
+    assert calls["n"] == 1, "a repeated auction read inside the TTL must not hit NSE again"
+    assert first == second
+    assert client.get_call_auction(limit=30, symbol_filter="SBIN") is not None
+    assert calls["n"] == 2, "a different query key is a different fact"
+
+    # 2. A blind (pre-lock, zero ATO) snapshot must NOT be completed from NSE by a
+    #    background scan; only an explicit allow_live_call_auction=True may do it.
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today = datetime.now(ist).strftime("%Y-%m-%d")
+    root = tmp_path / "by_date"
+    (root / today / "nse").mkdir(parents=True)
+    blind = {
+        "pre_open": {
+            "data": [
+                {
+                    "metadata": {"symbol": "SBIN", "lastPrice": 1122.0},
+                    "detail": {
+                        "preOpenMarket": {
+                            "IEP": 1122.0,
+                            "atoBuyQty": 0,
+                            "atoSellQty": 0,
+                            "totalTradedVolume": 10_000,
+                        }
+                    },
+                }
+            ]
+        }
+    }
+    (root / today / "nse" / "premarket.json").write_text(json.dumps(blind), encoding="utf-8")
+
+    class _SpyNse:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_call_auction(self, limit: int = 30) -> Dict[str, Any]:
+            self.calls += 1
+            return {"stocks": []}
+
+    spy = _SpyNse()
+    eng = VarumaEngine(data_roots=[root], ai_runtime_dir=tmp_path / "rt", mcp_client=spy)
+    eng.scan()
+    assert spy.calls == 0, "a background scan must not poll the official auction book"
+    eng.scan(allow_live_call_auction=True)
+    assert spy.calls == 1, "an explicit request may complete the blind snapshot once"

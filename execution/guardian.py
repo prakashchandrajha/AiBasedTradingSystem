@@ -10,7 +10,8 @@ STRICT MASTER/SLAVE INVARIANT:
   2. Enforces single-stock E-5 (>=15:10 IST) / E-4 physical delivery exits.
   3. Enforces CAS-aware EOD square-off (`15:15` pre-2026-12-07; `15:20` expiry / `15:25` normal from 2026-12-07).
   4. Fires Master-authorized ARMED triggers via `cockpit.authorize_entry` when exact spot/slippage gates pass.
-  5. Refreshes `cockpit_briefing.json` every ~15s and hosts `:8776` Screener bridge.
+  5. Refreshes `cockpit_briefing.json` every ~60s (never forcing a live NSE auction
+     call) and hosts `:8776` Screener bridge.
 """
 from __future__ import annotations
 
@@ -301,7 +302,7 @@ def run_guardian_cycle(
 
 def run_guardian_loop(
     poll_seconds: float = 4.0,
-    briefing_interval_seconds: float = 15.0,
+    briefing_interval_seconds: float = 60.0,
     screener_port: int = 8776,
     enable_screener_server: bool = True,
     once: bool = False,
@@ -311,10 +312,23 @@ def run_guardian_loop(
     if enable_screener_server:
         health = screener_bridge.is_bridge_running(port=screener_port)
         if not health.get("running"):
-            try:
-                screener_srv = screener_bridge.start_screener_server(port=screener_port, blocking=False)
-            except OSError:
-                screener_srv = None
+            # A restart overlaps the previous daemon's shutdown: the old `:8776` bridge can
+            # still answer the health probe (or still hold the port) for a second or two, so
+            # a single attempt either skips the start or raises OSError - and the desk is
+            # left with NO bridge once the old daemon exits (2026-12-03 handover). Retry
+            # briefly, and prove the port answers before declaring the start done.
+            for _attempt in range(4):
+                try:
+                    screener_srv = screener_bridge.start_screener_server(
+                        port=screener_port, blocking=False
+                    )
+                except OSError:
+                    screener_srv = None
+                if screener_srv is not None:
+                    break
+                if screener_bridge.is_bridge_running(port=screener_port).get("running"):
+                    break
+                time.sleep(1.5)
 
     stop_requested = False
 
@@ -358,7 +372,7 @@ def run_guardian_loop(
 def main() -> None:  # pragma: no cover
     parser = argparse.ArgumentParser(description="AI Trading Guardian Daemon (Safety + Triggers + Screener Bridge)")
     parser.add_argument("--poll", type=float, default=4.0, help="Guardian poll interval in seconds")
-    parser.add_argument("--briefing-interval", type=float, default=15.0, help="Briefing refresh interval in seconds")
+    parser.add_argument("--briefing-interval", type=float, default=60.0, help="Briefing refresh interval in seconds (NSE-free rebuild)")
     parser.add_argument("--screener-port", type=int, default=8776, help="Screener Chrome extension bridge port")
     parser.add_argument("--no-screener", action="store_true", help="Disable embedded :8776 Screener HTTP bridge")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")

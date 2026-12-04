@@ -81,7 +81,6 @@ def build_session_context(
     cooldown_remaining_minutes: float = 0.0,
     spread_entry_enabled: bool = False,
     autonomous_entry_enabled: bool = False,
-    ivr_status: str = "UNKNOWN",
     heartbeat_stale_after_s: float = 15.0,
     journal_path: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -105,7 +104,13 @@ def build_session_context(
         "watchdog_alive": bool(watchdog_alive),
         "spread_entry_enabled": bool(spread_entry_enabled),
         "autonomous_entry_enabled": bool(autonomous_entry_enabled),
-        "ivr_status": str(ivr_status or "UNKNOWN").upper(),
+        # No IV-percentile implementation exists in this repository (regime_router fails closed
+        # with IVR_UNKNOWN). Reporting a constant "UNKNOWN" here would look like a live safety
+        # reading, so the field is named for what it is: unimplemented.
+        "ivr_status_unimplemented": True,
+        "ivr_status_note": (
+            "IV percentile is not implemented; iv_dependent regimes stand aside (IVR_UNKNOWN)"
+        ),
         "cooldown_remaining_minutes": round(float(cooldown_remaining_minutes or 0.0), 1),
         "minutes_to_1455_flat": _minutes_to(hhmm, "14:55"),
         "minutes_to_zero_dte_cutoff": _minutes_to(hhmm, cutoff_hhmm) if is_expiry else None,
@@ -275,6 +280,5 @@ def collect_session_context(
         autonomous_entry_enabled=bool(
             getattr(policy, "autonomous_entry_enabled", False)
         ),
-        ivr_status="UNKNOWN",
         journal_path=str(JOURNAL_DIR / f"{day}.md"),
     )

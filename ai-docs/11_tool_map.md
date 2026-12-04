@@ -19,7 +19,7 @@ Server: `ai-trader`, launched by `scripts/run_mcp.sh` (repo-relative, see `.mcp.
 ## Tool table
 | Tool | What it does | Cost | Use when |
 |---|---|---|---|
-| `get_session_context` | Phase doc, mode, allowed/forbidden actions, safe mode, heartbeats, flags, IVR, cooldown, clocks | Tiny | Start of session and after any phase change |
+| `get_session_context` | Phase doc, mode, allowed/forbidden actions, safe mode, heartbeats, flags, IVR (NOT IMPLEMENTED), cooldown, clocks | Tiny | Start of session and after any phase change |
 | `get_trading_authority` | Authority contract, venue, budget and caps, session clock, Guardian rules | Small | Pre-market and before sizing |
 | `get_morning_prep` | Desk morning intel + regime, Varuma delivery leaders, NSE open bell, Screener cache | Medium (NSE on force) | 09:00–09:14, once |
 | `get_briefing` | Breadth + top-N deep synthesis | Heavy (≈130 KB) | Once for a full picture |

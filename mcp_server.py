@@ -74,7 +74,8 @@ def get_session_context() -> str:
     Phase router. Call this FIRST, and again after any phase change.
     Returns the one `ai-docs` phase doc to read, the mode, the allowed/forbidden actions,
     and the live safety state (safe mode, reconciliation, Guardian/watchdog heartbeats,
-    spread & autonomous flags, IVR status, entry cooldown, minutes to the 14:55 flat and
+    spread & autonomous flags, IVR status (NOT IMPLEMENTED, there is no IVR reading), entry
+    cooldown, minutes to the 14:55 flat and
     the 0-DTE cutoff). Honouring `forbidden_actions` is a hard requirement.
     """
     return _run_silent(session_context.collect_session_context)

@@ -30,7 +30,7 @@ None. This doc is read-only vocabulary.
 | **friction** | STT + NSE + stamp + brokerage + GST for the round trip, in ₹. |
 | **generals (8)** | HDFCBANK, RELIANCE, ICICIBANK, INFY, TCS, BHARTIARTL, ITC, LT — ≈49.65 % of NIFTY. |
 | **GTT** | Broker-side good-till-triggered order; available for NFO F&O, NRML only. |
-| **IVR** | Implied-volatility percentile; **UNKNOWN** today (no clean history is kept). |
+| **IVR** | Implied-volatility percentile; **NOT IMPLEMENTED**: no history is kept, so `get_session_context` reports `ivr_status_unimplemented: true` and `regime_router` returns `IVR_UNKNOWN`. |
 | **legging** | Placing the two legs of a spread; long leg first, hedge leg chased ≤2 times in ≤10 s. |
 | **LPP** | NSE's limit price protection band; marketable limits stay inside it. |
 | **mark** | The price a decision uses: bid for holds/exits, ask for entries. |

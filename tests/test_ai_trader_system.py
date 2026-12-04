@@ -40,6 +40,7 @@ import guardian
 from live_kite_feed import LiveMarketSnapshot
 import mcp_server
 from options_analytics import OptionStrikeData
+import paper_ledger
 from paper_ledger import AIPaperLedger
 import doc_drift
 import reconciler
@@ -2248,6 +2249,39 @@ def test_clear_safe_mode_logs_who_and_why_and_starts_the_entry_cooldown(
     cockpit.now_fn = lambda: market_dt + timedelta(minutes=31)
     ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent["status"] == "OPENED_TRADE"
+
+
+def test_every_logged_decision_appends_a_readable_journal_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # `06_agent_handover.md` step 2 and `session_context.journal_path` both point an agent
+    # at ai-docs/journal/YYYY-MM-DD.md; before this, nothing ever wrote that file.
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    journal_dir = tmp_path / "journal"
+    monkeypatch.setattr(paper_ledger, "JOURNAL_DIR", journal_dir)
+    led = AIPaperLedger(db_path=tmp_path / "ledger.db")
+
+    led.log_cio_decision(
+        action="STAND_ASIDE",
+        reasoning="no wall to trade against",
+        underlying="reliance",
+        context={"reason_code": "NO_FLOW_FOUND"},
+    )
+    led.log_cio_decision(
+        action="ENTER",
+        reasoning="RELIANCE coiled 0.30 ATR above VWAP, invalidation below 1295 spot",
+        underlying="RELIANCE",
+        trade_id=7,
+    )
+
+    day = datetime.now(IST).strftime("%Y-%m-%d")
+    path = journal_dir / f"{day}.md"
+    assert path.is_file()
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.startswith("0") or ln[:2].isdigit()]
+    assert len(lines) == 2
+    assert "| STAND_ASIDE | RELIANCE | NO_FLOW_FOUND | -" in lines[0]
+    assert "| ENTER | RELIANCE | RELIANCE coiled 0.30 ATR above VWAP" in lines[1]
+    assert lines[1].endswith("| 7")
 
 
 def test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff(

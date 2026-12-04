@@ -19,6 +19,12 @@ from typing import Any, Dict, List, Optional
 
 DB_PATH = Path(__file__).parent / "ai_paper_trades.db"
 
+# The agent-facing journal. `06_agent_handover.md` and `session_context.journal_path` both
+# point an agent at ai-docs/journal/YYYY-MM-DD.md, so every decision written to the SQLite
+# ledger also leaves one readable line there. Gitignored: it is session state, not source.
+JOURNAL_DIR = Path(__file__).resolve().parent.parent / "ai-docs" / "journal"
+JOURNAL_REASON_MAX_CHARS = 120
+
 # Statutory & Broker Rate Schedule (Effective 1 April 2026 post-budget Indian derivatives schedule)
 RATES_FO_SCHEDULE = {
     "stt_sell": D("0.0015"),
@@ -817,6 +823,7 @@ class AIPaperLedger:
         from zoneinfo import ZoneInfo
         import json
         ts_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        decision_context = dict(context or {})
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -833,11 +840,61 @@ class AIPaperLedger:
                     contract,
                     regime,
                     reasoning,
-                    json.dumps(context or {}),
+                    json.dumps(decision_context),
                 ),
             )
             conn.commit()
-            return cursor.lastrowid
+            decision_id = cursor.lastrowid
+        self._append_journal_line(
+            action=action,
+            underlying=underlying,
+            reasoning=reasoning,
+            context=decision_context,
+            trade_id=trade_id,
+            ts_ist=ts_ist,
+        )
+        return decision_id
+
+    def _append_journal_line(
+        self,
+        action: str,
+        underlying: Optional[str],
+        reasoning: str,
+        context: Dict[str, Any],
+        trade_id: Optional[int],
+        ts_ist: str,
+    ) -> None:
+        """Appends `HH:MM | ACTION | symbol | reason code or thesis first line | trade_id`.
+
+        The SQLite journal is not the file an agent is told to read, so a decision that only
+        reached SQLite left the handover path empty. A write failure propagates: a decision
+        that claims to be journaled but is not is worse than a failed log call.
+        """
+        stamp = str(ts_ist)[:16].replace("T", " ")
+        day, hhmm = stamp.split(" ", 1)
+        code = str(context.get("reason_code") or "").strip()
+        reason = code
+        if not reason:
+            for line in str(reasoning or "").splitlines():
+                if line.strip():
+                    reason = line.strip()
+                    break
+        reason = (reason or "-")[:JOURNAL_REASON_MAX_CHARS]
+        symbol = str(underlying or "").upper().strip() or "-"
+        row = (
+            f"{hhmm} | {str(action or '').upper()} | {symbol} | {reason} | "
+            f"{trade_id if trade_id is not None else '-'}\n"
+        )
+        JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+        path = JOURNAL_DIR / f"{day}.md"
+        if not path.exists():
+            path.write_text(
+                f"# Journal {day}\n\n"
+                "HH:MM | ACTION | symbol | reason code or thesis first line | trade_id\n\n",
+                encoding="utf-8",
+            )
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(row)
 
     def get_recent_cio_decisions(self, limit: int = 15) -> List[Dict]:
         with self._get_conn() as conn:

@@ -21,6 +21,10 @@ venv/
 build/
 dist/
 
+# Session journal (written by paper_ledger.log_cio_decision; session state, not source)
+ai-docs/journal/*.md
+!ai-docs/journal/README.md
+
 # Runtime state, databases, logs, secrets
 data/
 logs/

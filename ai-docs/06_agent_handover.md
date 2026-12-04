@@ -23,7 +23,7 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` until steps 4–5
 | # | Step | Tool | Why |
 |---|---|---|---|
 | 1 | Read the router state | `get_session_context` | Which doc, which mode, what is forbidden |
-| 2 | Read today's journal | `ai-docs/journal/YYYY-MM-DD.md` | What was already decided, and why |
+| 2 | Read today's journal | `ai-docs/journal/YYYY-MM-DD.md` (every `log_cio_decision` appends a line) | What was already decided, and why |
 | 3 | Reconcile the book | `get_portfolio` + `check_alerts` | Ledger vs broker, latched faults |
 | 4 | Re-validate each open thesis against current data | `inspect_symbol`, `get_trade_pulse` | The thesis may already be invalidated |
 | 5 | Only now manage | `manage_position` | Exit/partial on an invalidated thesis, trail on a valid one |

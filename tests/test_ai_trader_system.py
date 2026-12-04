@@ -2213,6 +2213,19 @@ def test_clear_safe_mode_logs_who_and_why_and_starts_the_entry_cooldown(
     assert rej["status"] == "REJECTED"
     assert "SAFE_MODE_EXIT_COOLDOWN" in rej["reason"]
 
+    # The router must agree with the gate: NORMAL/authorize_entry here would invite the
+    # very order the gate rejects on the next line.
+    router = session_context.build_session_context(
+        trader_cockpit.evaluate_session_clock(cockpit.policy, now_ist=market_dt),
+        cockpit.policy,
+        heartbeat_age_s=3.0,
+        watchdog_alive=True,
+        cooldown_remaining_minutes=29.0,
+    )
+    assert router["mode"] == session_context.MODE_NO_ENTRIES
+    assert router["reason"].startswith("SAFE_MODE_EXIT_COOLDOWN:")
+    assert "authorize_entry" in router["forbidden_actions"]
+
     cockpit.now_fn = lambda: market_dt + timedelta(minutes=31)
     ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
     assert ent["status"] == "OPENED_TRADE"
@@ -2281,6 +2294,30 @@ def test_cold_start_3_stale_heartbeat_goes_reduce_only() -> None:
     assert "authorize_entry" in ctx["forbidden_actions"]
     assert "arm_trigger" in ctx["forbidden_actions"]
     assert "manage_position" in ctx["allowed_actions"]
+
+
+def test_cold_start_6_the_post_clear_cooldown_is_routed_as_no_entries() -> None:
+    ctx = _cold_start(
+        datetime(2026, 12, 2, 9, 40, tzinfo=IST),  # flat, inside the entry window
+        heartbeat_age_s=3.0,
+        watchdog_alive=True,
+        cooldown_remaining_minutes=29.0,
+    )
+    assert ctx["doc"] == session_context.DOC_SAFE_MODE
+    assert ctx["mode"] == session_context.MODE_NO_ENTRIES
+    assert ctx["reason"] == "SAFE_MODE_EXIT_COOLDOWN:29.0m"
+    assert "authorize_entry" in ctx["forbidden_actions"]
+    assert "arm_trigger" in ctx["forbidden_actions"]
+
+    # Once the cooldown is over the same state routes to selection again.
+    after = _cold_start(
+        datetime(2026, 12, 2, 10, 10, tzinfo=IST),
+        heartbeat_age_s=3.0,
+        watchdog_alive=True,
+        cooldown_remaining_minutes=0.0,
+    )
+    assert after["doc"] == session_context.DOC_SELECTION
+    assert after["mode"] == session_context.MODE_NORMAL
 
 
 def test_cold_start_5_dead_watchdog_with_a_live_guardian_allows_no_entries() -> None:

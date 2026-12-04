@@ -214,6 +214,18 @@ def build_session_context(
             [],
         )
 
+    # 6b: flat, in an open window, but a SAFE MODE clear is still cooling down. The gate
+    #     already rejects with SAFE_MODE_EXIT_COOLDOWN; the router must not say NORMAL.
+    if cooldown_remaining_minutes and float(cooldown_remaining_minutes) > 0.0:
+        minutes = round(float(cooldown_remaining_minutes), 1)
+        return _out(
+            DOC_SAFE_MODE,
+            MODE_NO_ENTRIES,
+            f"SAFE_MODE_EXIT_COOLDOWN:{minutes}m",
+            _READ + ["manage_position", "check_alerts"],
+            ["authorize_entry", "arm_trigger"],
+        )
+
     # 7–9: flat. Selection is allowed only while the clock allows a new entry.
     if entries_allowed:
         return _out(

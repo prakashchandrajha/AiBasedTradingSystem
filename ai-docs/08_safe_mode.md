@@ -21,6 +21,9 @@ Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside 
   `SAFE_MODE_ACTIVE:<reason>`; exits and risk reduction always pass.
 - **HARD** only `./run_trader.sh clear-safe-mode "<why>"` clears it: reconciler first,
   operator and reason recorded, then a 30-minute entry cooldown.
+- **HARD** while the cooldown runs the router returns `NO_ENTRIES` with
+  `SAFE_MODE_EXIT_COOLDOWN:<minutes>m`, and `authorize_entry` rejects with the same
+  reason. Exits and `manage_position` stay open.
 - **NEVER** clear it automatically, on a timer, or "because the desk looks fine now".
 - **NEVER** widen a stop, or add a position, while a component is unhealthy.
 

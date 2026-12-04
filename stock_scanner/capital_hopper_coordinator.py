@@ -22,6 +22,7 @@ from decimal import Decimal as D, ROUND_HALF_UP
 import json
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -64,6 +65,21 @@ from modules.execution import SyntheticExecutionEngine, ExecutionEngine
 
 logger = logging.getLogger("CapitalHopperCoordinator")
 IST = ZoneInfo("Asia/Kolkata")
+
+# The autonomous Capital Hopper contradicts the EXTERNAL_CIO_ONLY authority contract in
+# strategy.yaml (it can size and execute a trade with no agent decision). It therefore stays
+# DISABLED unless an operator explicitly turns it on for a dedicated experiment.
+AUTONOMOUS_FLAG_ENV = "AUTONOMOUS_CAPITAL_HOPPER_ENABLED"
+
+
+def autonomous_capital_hopper_enabled() -> bool:
+    """True only when the environment explicitly enables autonomous entries (default: OFF)."""
+    return str(os.environ.get(AUTONOMOUS_FLAG_ENV, "")).strip().lower() in (
+        "true",
+        "1",
+        "yes",
+        "on",
+    )
 
 
 @dataclass
@@ -133,6 +149,14 @@ class CapitalHopperCoordinator:
         broker: Optional[BaseExecutionBroker] = None,
         mode: Optional[str] = None,  # Optional programmatic override; defaults to strategy.yaml
     ) -> None:
+        # 0. Hard authority gate: no autonomous exposure while the flag is off (the default).
+        if not autonomous_capital_hopper_enabled():
+            raise RuntimeError(
+                "CapitalHopperCoordinator is DISABLED: an autonomous entry path contradicts the "
+                "EXTERNAL_CIO_ONLY authority contract. Set "
+                f"{AUTONOMOUS_FLAG_ENV}=true to run it in an isolated experiment."
+            )
+
         # 1. Single Source of Truth: load policy from strategy.yaml
         self.policy = policy or get_trading_policy()
 

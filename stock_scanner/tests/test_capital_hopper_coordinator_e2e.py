@@ -31,11 +31,32 @@ from AiBasedTradingSystem.stock_scanner.capital_hopper_coordinator import (
     CapitalHopperCoordinator,
     CandidateEvaluation,
     SyntheticOrderPlan,
+    autonomous_capital_hopper_enabled,
 )
 from common.connector.desk_engine import TradingCalcy
 from options_analytics import OptionStrikeData
 from paper_ledger import AIPaperLedger
 from broker_execution import PaperExecutionBroker, LiveKiteExecutionBroker
+
+
+def test_autonomous_coordinator_is_flagged_off_by_default(monkeypatch, tmp_path):
+    """The autonomous pipeline must be unreachable unless explicitly enabled."""
+    monkeypatch.delenv("AUTONOMOUS_CAPITAL_HOPPER_ENABLED", raising=False)
+    assert autonomous_capital_hopper_enabled() is False
+    with pytest.raises(RuntimeError):
+        CapitalHopperCoordinator(ledger=AIPaperLedger(db_path=tmp_path / "flag_off.db"))
+
+
+    # No production module may instantiate it: test files are the only callers.
+    project_root = Path(__file__).resolve().parents[1]
+    offenders = [
+        str(path.relative_to(project_root))
+        for path in project_root.rglob("*.py")
+        if ".git" not in path.parts
+        and "tests" not in path.parts
+        and "CapitalHopperCoordinator(" in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert offenders == [], f"production modules must not instantiate the autonomous coordinator: {offenders}"
 
 
 @pytest.fixture

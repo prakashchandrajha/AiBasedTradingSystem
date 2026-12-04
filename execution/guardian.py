@@ -522,6 +522,29 @@ def run_guardian_loop(
     last_briefing_ts = 0.0
     consecutive_failures = 0
     try:
+        # Startup reconciliation. A ledger row left over from a previous session is not a
+        # protected position, and a local success is not exchange execution: say which it is
+        # before the first poll can act on a stale book.
+        try:
+            from reconciler import reconcile_positions
+
+            startup_rec = reconcile_positions(cockpit)
+            append_alert(
+                "INFO" if startup_rec.get("status") != "MISMATCH" else "CRITICAL",
+                f"STARTUP_RECONCILE_{startup_rec.get('status')}",
+                f"Startup reconcile {startup_rec.get('status')} ({startup_rec.get('source')}): "
+                f"{len(startup_rec.get('mismatches') or [])} mismatch(es)",
+                startup_rec,
+            )
+            if startup_rec.get("status") == "MISMATCH":
+                _write_safe_mode(
+                    "STARTUP_RECONCILE_MISMATCH",
+                    0,
+                    json.dumps(startup_rec.get("mismatches"), default=str)[:2000],
+                )
+        except Exception:
+            pass
+
         while not stop_requested:
             now_ts = time.time()
             should_refresh = (now_ts - last_briefing_ts) >= max(5.0, briefing_interval_seconds)

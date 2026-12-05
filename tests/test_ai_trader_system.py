@@ -1467,6 +1467,35 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
     )
 
 
+def test_tape_drops_after_hours_rows_and_one_sided_depth(tmp_path: Path) -> None:
+    """A frozen after-close book and a one-sided depth must never enter the tape.
+
+    2026-12-04 recorded 4,971 rows after 15:30 IST (up to 17:21:56), and 3,415 `bid_qty5`
+    rows against only 3,074 `ask_qty5`. Both corrupt any l1_imb score, so the recorder
+    refuses them instead of writing a sample where spot could not move.
+    """
+    import numpy as np
+    import tape as tape_mod
+
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_hygiene", flush_every=1)
+    inside = datetime(2026, 12, 2, 10, 30, tzinfo=IST).timestamp()  # Wednesday
+    after_close = datetime(2026, 12, 2, 16, 15, tzinfo=IST).timestamp()
+    saturday = datetime(2026, 12, 5, 10, 30, tzinfo=IST).timestamp()
+
+    assert rec.tick("NIFTY", inside, spot=25_000.0, bid_qty5=400, ask_qty5=300) is True
+    assert rec.tick("NIFTY", after_close, spot=25_000.0) is False
+    assert rec.tick("NIFTY", saturday, spot=25_000.0) is False
+    assert rec.errors == 0, "a policy skip is not a recorder error"
+    assert rec.tick("NIFTY", inside + 4.0, spot=25_001.0, bid_qty5=400) is True
+    rec.close()
+
+    back = tape_mod.load_ticks(tmp_path / "tape_hygiene" / "tape_2026-12-02.db", "NIFTY")
+    assert back["ts"].size == 2, f"only the two in-session rows are stored, got {back['ts'].size}"
+    assert float(back["l1_imb"][0]) == pytest.approx((400 - 300) / 700)
+    assert np.isnan(back["bid_qty5"][-1]), "one-sided depth is stored as missing, never as half a book"
+    assert np.isnan(back["l1_imb"][-1]), "one-sided depth must not produce an imbalance"
+
+
 # ==============================================================================
 # 7. Book-Level Risk Cap (sum of open risk vs the daily loss limit)
 # ==============================================================================

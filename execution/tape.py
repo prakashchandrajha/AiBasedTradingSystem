@@ -93,6 +93,11 @@ _NUMERIC_COLS = (
     "atm_strike", "atm_iv",
 )
 
+# Rows outside this IST window are not stored. 09:00 keeps the pre-open ATO/IEP auction,
+# 15:35 keeps the closing trades; 15:30..17:21 is a frozen book (2026-12-04 recorded
+# 4,971 such rows = 22.6% of that partition).
+SESSION_WINDOW = ("09:00", "15:35")
+
 
 class TapeRecorder:
     """Append-only 4-second tape writer. Never raises into the caller.
@@ -150,10 +155,17 @@ class TapeRecorder:
 
     # -- write -------------------------------------------------------------- #
     def tick(self, symbol: str, ts: float, **fields: Any) -> bool:
-        """Records one sample. Returns True if stored; never raises."""
+        """Records one sample. Returns True if stored; never raises.
+
+        A sample outside `SESSION_WINDOW` on a weekday is not stored (a Guardian left
+        running after the close polls a frozen book, and those rows poison any AUC).
+        """
+        if not _in_session_window(ts):
+            return False
         try:
             day_ist = _day_ist(ts)
             row = {c: fields.get(c) for c in _NUMERIC_COLS}
+            _drop_one_sided_depth(row)
             if row["bid_qty5"] is not None and row["ask_qty5"] is not None and row["l1_imb"] is None:
                 tot = float(row["bid_qty5"]) + float(row["ask_qty5"])
                 row["l1_imb"] = ((float(row["bid_qty5"]) - float(row["ask_qty5"])) / tot) if tot > 0 else 0.0
@@ -227,6 +239,29 @@ class TapeRecorder:
 # --------------------------------------------------------------------------- #
 # 2. Loading & dataset construction
 # --------------------------------------------------------------------------- #
+def _in_session_window(ts: float) -> bool:
+    dt = datetime.fromtimestamp(float(ts), tz=IST) if IST else datetime.utcfromtimestamp(float(ts))
+    if dt.weekday() >= 5:
+        return False
+    return SESSION_WINDOW[0] <= dt.strftime("%H:%M") <= SESSION_WINDOW[1]
+
+
+def _drop_one_sided_depth(row: Dict[str, Any]) -> None:
+    """Stores no depth row unless BOTH sides carry size.
+
+    2026-12-04 has 3,415 `bid_qty5` rows against 3,074 `ask_qty5`: an imbalance built
+    from one side alone runs to +/-1 and reads as a huge imbalance that never existed.
+    An index spot book is zero-size on purpose; that must stay missing, not become 0.
+    """
+    b5, a5 = row.get("bid_qty5"), row.get("ask_qty5")
+    if b5 is None and a5 is None:
+        return
+    if b5 is None or a5 is None or float(b5) <= 0.0 or float(a5) <= 0.0:
+        row["bid_qty5"] = None
+        row["ask_qty5"] = None
+        row["l1_imb"] = None
+
+
 def _day_ist(ts: float) -> str:
     dt = datetime.fromtimestamp(float(ts), tz=IST) if IST else datetime.utcfromtimestamp(float(ts))
     return dt.strftime("%Y-%m-%d")
@@ -655,7 +690,10 @@ def report(db_path: Path | str, symbol: str = "NIFTY", horizon_minutes: float = 
         raw_arr = np.asarray(tape.get(raw_cols[i], np.full(tape["ts"].size, np.nan)), dtype=np.float64)
         valid_ticks = int(np.sum(np.isfinite(raw_arr) & ((raw_arr != 0.0) if raw_cols[i] == "vwap" else True)))
         if valid_ticks < 20:
-            print(f"  {nm:<12} NOT RECORDED ({valid_ticks} valid ticks — Guardian records spot/option quotes only)")
+            print(
+                f"  {nm:<12} NOT RECORDED ({valid_ticks} valid ticks on {symbol} — this symbol's "
+                f"rows carry no traded depth size; single stocks do, the index spot book does not)"
+            )
             continue
         per_day = daily_auc(X, y, ts, i)
         if not per_day:

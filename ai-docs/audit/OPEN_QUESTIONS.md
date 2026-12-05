@@ -16,6 +16,7 @@ any more.
 | 6 | Who may read the decision journal and the tape? | **DECIDED** | **Local only, never sent anywhere.** They live in `execution/runtime/` (`ai_cio_decisions` in the paper ledger, `tape/tape_<date>.db`), which `.gitignore` excludes. Any agent in this repo may read them. Tokens and account IDs are redacted before writing. |
 | 7 | Who may read... (merged into 6) | CLOSED | See 6. |
 | 8 | (merged into 5) | CLOSED | See 5. |
+| 9 | Which book supplies the INDEX L1 imbalance, now that the index spot book has no size? | **OPEN — measured 2026-12-05** | The tape **does** record `l1_imb`/`aggressor`: **4,582** rows on 2026-12-03 and **2,896** on 2026-12-04 (SBIN 292/292 and 262/370). **Only single stocks get them**: NIFTY / BANKNIFTY / FINNIFTY have 3,845 and 6,085 rows with **0** filled, while those same rows carry `vwap`/`bid`/`oi` (573 and 470) — so `record_snapshot` reaches the tape for indices and only the depth size is empty. `INDEX_SPOT_MAP` quotes the index itself (`NSE:NIFTY 50`), whose depth has no tradeable size, so `bid_qty5 = bid5 or None` stores NULL. Options: **(a)** record index depth from `NIFTY-FUT` / `BANKNIFTY-FUT` quotes (real sizes, one extra Kite quote per index per snapshot); **(b)** keep stocks only and never call the index rows an L1 signal. First real load on SBIN: `l1_imb` AUC 0.541 / 0.669, `aggressor` 0.286 / 0.377 — a hint, NOT evidence (2 sessions). **Owner decision needed; no code changed.** |
 
 ## Implemented now vs queued
 
@@ -35,3 +36,6 @@ any more.
    then enable the gate and add a disagreement test.
 2. `ORDER_REJECTION_STREAK` latch: alert every broker rejection, then count them in a
    10-minute window inside `authorize_entry`.
+3. Index L1 depth source — see question 9. Two coupled data defects were measured with it
+   on 2026-12-05: **4,971 rows recorded after 15:30 IST** on 2026-12-04 (up to 17:21:56,
+   22.6% of that file) and **one-sided depth** (3,415 `bid_qty5` vs 3,074 `ask_qty5`).

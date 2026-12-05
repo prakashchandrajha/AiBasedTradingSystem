@@ -1585,6 +1585,105 @@ def test_index_l1_depth_comes_from_the_front_month_future(
     assert json.loads(extra)["l1"] == "fut:NIFTY26DECFUT", "the row says which book it measured"
 
 
+def test_index_fut_front_month_is_read_from_the_instruments_file(tmp_path: Path) -> None:
+    """Only the nearest unexpired index future is kept, and a stock future is never an index.
+
+    NFO-FUT also lists every stock future (~200 names), so an unfiltered map would claim an
+    index book for SBIN and an expired month for NIFTY. `_index_fut_l1` only quotes
+    `INDEX_SPOT_MAP` names, so the map must be built the same way.
+    """
+    from live_kite_feed import LiveKiteFeed
+
+    today = datetime.now(IST).date()
+    dec = (today + timedelta(days=10)).isoformat()
+    jan = (today + timedelta(days=40)).isoformat()
+    nov = (today - timedelta(days=10)).isoformat()
+
+    def _fut(name: str, tsym: str, exp: str) -> Dict[str, Any]:
+        return {
+            "segment": "NFO-FUT",
+            "instrument_type": "FUT",
+            "tradingsymbol": tsym,
+            "name": name,
+            "expiry": exp,
+            "lot_size": 65,
+        }
+
+    blob = [
+        _fut("NIFTY", "NIFTY26DECFUT", dec),
+        _fut("NIFTY", "NIFTY26JANFUT", jan),
+        _fut("NIFTY", "NIFTY26NOVFUT", nov),
+        _fut("SBIN", "SBIN26DECFUT", dec),
+        {
+            "segment": "NFO-OPT",
+            "instrument_type": "CE",
+            "tradingsymbol": "NIFTY26DEC25000CE",
+            "name": "NIFTY",
+            "expiry": dec,
+            "lot_size": 65,
+            "strike": 25000,
+        },
+    ]
+    inst_path = tmp_path / "instruments.json"
+    inst_path.write_text(json.dumps({"raw": blob}), encoding="utf-8")
+
+    class _Bridge:
+        def get_master_instruments_path(self) -> Path:
+            return inst_path
+
+    feed = LiveKiteFeed(bridge=_Bridge())
+    assert feed._ensure_instruments() is True
+    assert feed._index_futs == {"NIFTY": "NIFTY26DECFUT"}, "nearest unexpired month only"
+    assert "SBIN" not in feed._index_futs, "a stock future is not an index book"
+
+
+def test_tape_tags_the_future_book_only_and_leaves_spot_rows_untagged(
+    tmp_path: Path,
+) -> None:
+    """A spot row stays untagged; only a non-spot book says `{"l1": "fut:..."}`.
+
+    `guardian._record_tape` already writes `extra_json={"opt": ...}` on the same primary key,
+    so stamping `{"l1": "spot"}` on every snapshot row is noise a replacement can lose
+    without telling anyone which book the row actually measured.
+    """
+    import sqlite3
+    import tape as tape_mod
+
+    inside = datetime(2026, 12, 2, 10, 31, tzinfo=IST).timestamp()
+
+    def _snap(source: str, ts: float) -> LiveMarketSnapshot:
+        return LiveMarketSnapshot(
+            symbol="NIFTY",
+            spot_symbol="NSE:NIFTY 50",
+            spot_price=25_010.0,
+            vwap_live=25_000.0,
+            prev_close=24_900.0,
+            lot_size=65,
+            strike_step=50.0,
+            expiry="2026-12-29",
+            chain=[],
+            contract_map={},
+            price_history=[25_000.0],
+            volume_history=[1],
+            fetched_at=ts,
+            spot_bid_depth=[(25_009.9, 400)],
+            spot_ask_depth=[(25_010.1, 300)],
+            l1_source=source,
+        )
+
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_tag", flush_every=1)
+    assert rec.record_snapshot(_snap("spot", inside), inside) is True
+    assert rec.record_snapshot(_snap("fut:NIFTY26DECFUT", inside + 4.0), inside + 4.0) is True
+    rec.close()
+
+    conn = sqlite3.connect(str(tmp_path / "tape_tag" / "tape_2026-12-02.db"))
+    rows = conn.execute("select l1_imb, extra_json from ticks order by ts").fetchall()
+    conn.close()
+    assert rows[0][1] is None, "a spot book row must stay untagged"
+    assert float(rows[0][0]) == pytest.approx((400 - 300) / 700), "spot depth still scores"
+    assert json.loads(rows[1][1])["l1"] == "fut:NIFTY26DECFUT"
+
+
 # ==============================================================================
 # 7. Book-Level Risk Cap (sum of open risk vs the daily loss limit)
 # ==============================================================================

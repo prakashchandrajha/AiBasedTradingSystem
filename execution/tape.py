@@ -33,6 +33,8 @@ DESIGN CONSTRAINTS (deliberate)
   reads as a +/-1 imbalance that never existed.
 * An index's own spot book has no traded size, so an index row's `l1_imb` is measured on the
   front-month index future instead (`live_kite_feed._index_fut_l1`, `l1_source` in `extra_json`).
+  That covers the briefing snapshot rows only (NIFTY, BANKNIFTY, ~1/min): the 4 s `tick()` rows
+  and FINNIFTY still carry no index depth, and no report reads `extra_json` yet.
 * WAL + synchronous=NORMAL: a 4 s cadence at ~20 symbols is ~430k rows/day; WAL keeps the
   fsync cost off the exit path.
 """
@@ -214,6 +216,7 @@ class TapeRecorder:
             chain = getattr(snap, "chain", None) or []
             if chain and spot > 0:
                 atm = min(chain, key=lambda s: abs(float(s.strike) - spot))
+            l1_book = str(getattr(snap, "l1_source", "spot") or "spot")
             return self.tick(
                 getattr(snap, "symbol", "?"),
                 t,
@@ -229,9 +232,13 @@ class TapeRecorder:
                 buy_qty=int(getattr(snap, "spot_buy_qty", 0) or 0) or None,
                 sell_qty=int(getattr(snap, "spot_sell_qty", 0) or 0) or None,
                 atm_strike=float(atm.strike) if atm else None,
-                # Say which book the depth came from: the index spot book has no traded
-                # size, so an index row's imbalance is measured on NIFTY-FUT instead.
-                extra_json=json.dumps({"l1": str(getattr(snap, "l1_source", "spot") or "spot")}),
+                # Tag the book only when it is NOT the index spot book: the spot book has no
+                # traded size, so an index row's imbalance is measured on NIFTY-FUT instead.
+                # NULL means the spot book (or a row written before 2026-12-05), and a stock
+                # row keeps the `{"opt": ...}` tag `guardian._record_tape` already put there.
+                extra_json=(
+                    json.dumps({"l1": l1_book}) if l1_book != "spot" else None
+                ),
             )
         except Exception:
             self.errors += 1

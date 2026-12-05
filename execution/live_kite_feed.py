@@ -267,7 +267,10 @@ class LiveKiteFeed:
                     name = str(item.get("name", "")).upper()
                     exp = str(item.get("expiry", ""))
                     tsym = str(item.get("tradingsymbol", ""))
-                    if not name or not exp or not tsym or exp < today_str:
+                    # NFO-FUT lists every stock future too (~200 names). Only INDEX_SPOT_MAP
+                    # names are ever quoted from this map, so keep it an index map: the
+                    # docstring above, and the memory, should not claim stock coverage.
+                    if name not in INDEX_SPOT_MAP or not exp or not tsym or exp < today_str:
                         continue
                     if name not in fut_expiry or exp < fut_expiry[name]:
                         fut_expiry[name] = exp

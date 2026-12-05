@@ -16,7 +16,7 @@ any more.
 | 6 | Who may read the decision journal and the tape? | **DECIDED** | **Local only, never sent anywhere.** They live in `execution/runtime/` (`ai_cio_decisions` in the paper ledger, `tape/tape_<date>.db`), which `.gitignore` excludes. Any agent in this repo may read them. Tokens and account IDs are redacted before writing. |
 | 7 | Who may read... (merged into 6) | CLOSED | See 6. |
 | 8 | (merged into 5) | CLOSED | See 5. |
-| 9 | Which book supplies the INDEX L1 imbalance, now that the index spot book has no size? | **DECIDED + IMPLEMENTED 2026-12-05** | **Option (a): the front-month index future.** `live_kite_feed._index_fut_l1` quotes `NFO:NIFTY26DECFUT` / `BANKNIFTY26DECFUT` (one quote per index per snapshot, not per 4 s tick) and uses its 5-level depth when the index spot book has no size; `LiveMarketSnapshot.l1_source` and the tape's `extra_json` say which book a row measured. Measurement behind the decision:  The tape **does** record `l1_imb`/`aggressor`: **4,582** rows on 2026-12-03 and **2,896** on 2026-12-04 (SBIN 292/292 and 262/370). **Only single stocks get them**: NIFTY / BANKNIFTY / FINNIFTY have 3,845 and 6,085 rows with **0** filled, while those same rows carry `vwap`/`bid`/`oi` (573 and 470) — so `record_snapshot` reaches the tape for indices and only the depth size is empty. `INDEX_SPOT_MAP` quotes the index itself (`NSE:NIFTY 50`), whose depth has no tradeable size, so `bid_qty5 = bid5 or None` stores NULL. Options: **(a)** record index depth from `NIFTY-FUT` / `BANKNIFTY-FUT` quotes (real sizes, one extra Kite quote per index per snapshot); **(b)** keep stocks only and never call the index rows an L1 signal. First real load on SBIN: `l1_imb` AUC 0.541 / 0.669, `aggressor` 0.286 / 0.377 — a hint, NOT evidence (2 sessions). |
+| 9 | Which book supplies the INDEX L1 imbalance, now that the index spot book has no size? | **DECIDED + IMPLEMENTED 2026-12-05** | **Option (a): the front-month index future.** `live_kite_feed._index_fut_l1` quotes `NFO:NIFTY26DECFUT` / `NFO:BANKNIFTY26DECFUT` (one quote per index per snapshot, not per 4 s tick) and uses its 5-level depth when the index spot book has no size; `LiveMarketSnapshot.l1_source` and the tape's `extra_json` say which book a row measured (`{"l1": "fut:..."}` only when it is not the spot book). **Coverage is the briefing snapshot rows only**: NIFTY/BANKNIFTY got 573/574 filled snapshot rows of 3,845 on 2026-12-03 and 470 of 6,085 on 2026-12-04; the 4 s `guardian._record_tape` rows (3,272 of 3,845 on 12-03) and every FINNIFTY row (3,842, never in `build_briefing`) still carry no index depth, and no report reads `extra_json` yet. Measurement behind the decision: The tape **does** record `l1_imb`/`aggressor`: **4,582** rows on 2026-12-03 and **2,896** on 2026-12-04 (SBIN 292/292 and 262/370). **Only single stocks get them**: NIFTY / BANKNIFTY / FINNIFTY have 3,845 and 6,085 rows with **0** filled, while those same rows carry `vwap`/`bid`/`oi` (573 and 470) — so `record_snapshot` reaches the tape for indices and only the depth size is empty. `INDEX_SPOT_MAP` quotes the index itself (`NSE:NIFTY 50`), whose depth has no tradeable size, so `bid_qty5 = bid5 or None` stores NULL. Options: **(a)** record index depth from `NIFTY-FUT` / `BANKNIFTY-FUT` quotes (real sizes, one extra Kite quote per index per snapshot); **(b)** keep stocks only and never call the index rows an L1 signal. First real load on SBIN: `l1_imb` AUC 0.541 / 0.669, `aggressor` 0.286 / 0.377 — a hint, NOT evidence (2 sessions). |
 
 ## Implemented now vs queued
 
@@ -29,7 +29,7 @@ any more.
 | 4 | `safe_mode_control.clear_safe_mode`, `SAFE_MODE_EXIT_COOLDOWN` | `test_clear_safe_mode_*`, cooldown test |
 | 5 | daily P&L already realised + unrealised at the bid + charges | rejection burst queued |
 | 6 | `.gitignore: execution/runtime/` | n/a (config) |
-| 9 | `live_kite_feed._index_fut_l1` + tape `SESSION_WINDOW` / `_drop_one_sided_depth` | `test_index_l1_depth_comes_from_the_front_month_future`, `test_tape_drops_after_hours_rows_and_one_sided_depth` |
+| 9 | `live_kite_feed._index_fut_l1` + tape `SESSION_WINDOW` / `_drop_one_sided_depth` | `test_index_l1_depth_comes_from_the_front_month_future`, `test_index_fut_front_month_is_read_from_the_instruments_file`, `test_tape_tags_the_future_book_only_and_leaves_spot_rows_untagged`, `test_tape_drops_after_hours_rows_and_one_sided_depth` |
 
 ## Open work created by these answers (Phase 2, not silently skipped)
 
@@ -41,3 +41,8 @@ any more.
    future supplies it. The two data defects measured with it are fixed in the tape recorder:
    rows outside 09:00..15:35 IST are refused (2026-12-04 had **4,971** after-close rows, up to
    17:21:56) and a depth row needs both sides (it had 3,415 `bid_qty5` vs 3,074 `ask_qty5`).
+4. Index depth on the 4 s rows: `guardian._record_tape` calls `tape.tick()` with the spot LTP
+   only, so 3,272 of 3,845 NIFTY rows on 2026-12-03 (85%) and every FINNIFTY row still have no
+   `l1_imb`, and FINNIFTY is never a briefing snapshot (`build_briefing` inspects NIFTY and
+   BANKNIFTY only). The next step is to add the index future to the *existing* batched
+   `fetch_spot_ltps` quote (no extra Kite request) and let `_record_tape` store its depth.

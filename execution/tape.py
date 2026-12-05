@@ -35,6 +35,10 @@ DESIGN CONSTRAINTS (deliberate)
   front-month index future instead (`live_kite_feed._index_fut_l1`, `l1_source` in `extra_json`).
   That covers the briefing snapshot rows only (NIFTY, BANKNIFTY, ~1/min): the 4 s `tick()` rows
   and FINNIFTY still carry no index depth, and no report reads `extra_json` yet.
+* `report` scores only the rows that MEASURED a field. `build_dataset` copies a 1-minute
+  snapshot forward across the 4 s rows (up to 300 s), so scoring every row counts one quote
+  up to 75 times and prints the AUC of a duplicated plateau; the copied rows are left out and
+  their count is printed instead (`_measured_rows_mask`).
 * WAL + synchronous=NORMAL: a 4 s cadence at ~20 symbols is ~430k rows/day; WAL keeps the
   fsync cost off the exit path.
 """
@@ -669,6 +673,29 @@ def selfcheck(tmp_dir: Optional[Path] = None) -> int:
     return 0 if passed == total else 1
 
 
+def _measured_rows_mask(
+    tape: Dict[str, np.ndarray], ts: np.ndarray, col: str
+) -> np.ndarray:
+    """Rows whose feature was MEASURED, not copied forward from an older sample.
+
+    `build_dataset` forward-fills a sparse field (`l1_imb`, `aggressor`, `vwap`) across the
+    4 s rows for up to 300 s, so a snapshot taken once a minute is scored up to 75 times.
+    Scoring every row then counts one quote as 75 independent quotes, and the per-day AUC
+    becomes the AUC of a piecewise-constant plateau. Research is scored on the rows that
+    measured the field; `vwap` is measured only when it is > 0.
+    """
+    raw = np.asarray(tape.get(col, np.zeros(0)), dtype=np.float64)
+    tape_ts = np.asarray(tape.get("ts", np.zeros(0)), dtype=np.float64)
+    if raw.size != tape_ts.size or ts.size == 0:
+        return np.ones(ts.size, dtype=bool)
+    measured = np.isfinite(raw)
+    if col == "vwap":
+        measured &= raw > 0.0
+    if not measured.any():
+        return np.zeros(ts.size, dtype=bool)
+    return np.isin(ts, tape_ts[measured])
+
+
 def daily_auc(X: np.ndarray, y: np.ndarray, ts: np.ndarray, col: int, min_rows: int = 200) -> List[float]:
     """AUC computed SEPARATELY per session.
 
@@ -712,17 +739,29 @@ def report(db_path: Path | str, symbol: str = "NIFTY", horizon_minutes: float = 
                 f"rows carry no traded depth size; single stocks do, the index spot book does not)"
             )
             continue
-        per_day = daily_auc(X, y, ts, i)
+        # Score the rows that measured the quote, not the forward-filled copies.
+        mask = _measured_rows_mask(tape, ts, raw_cols[i])
+        n_measured = int(mask.sum())
+        n_stale = int(X.shape[0] - n_measured)
+        if n_measured >= 200:
+            per_day = daily_auc(X[mask], y[mask], ts[mask], i)
+            note = f"{n_measured:,} measured rows"
+            if n_stale:
+                note += f", {n_stale:,} forward-filled copies left out"
+        else:
+            per_day = daily_auc(X, y, ts, i)
+            note = f"only {n_measured:,} measured rows, scored on all {X.shape[0]:,}"
         if not per_day:
-            print(f"  {nm:<12} not enough rows per session to score")
+            print(f"  {nm:<12} not enough measured rows per session to score ({note})")
             continue
         mean = float(np.mean(per_day))
         sd = float(np.std(per_day, ddof=1)) if len(per_day) > 1 else 0.0
         se = sd / math.sqrt(len(per_day)) if len(per_day) > 1 else float("nan")
-        print(f"  {nm:<12} AUC {mean:.3f} +/- {sd:.3f} over {len(per_day)} days (se {se:.3f})")
+        print(f"  {nm:<12} AUC {mean:.3f} +/- {sd:.3f} over {len(per_day)} days (se {se:.3f}; {note})")
     l1_valid = int(np.sum(np.isfinite(np.asarray(tape.get("l1_imb", np.array([])), dtype=np.float64))))
-    if l1_valid >= 20:
-        pooled_hr = directional_hit_rate(X[:, 0], y)
+    l1_mask = _measured_rows_mask(tape, ts, "l1_imb")
+    if l1_valid >= 20 and int(l1_mask.sum()) >= 20:
+        pooled_hr = directional_hit_rate(X[l1_mask, 0], y[l1_mask])
         print(f"\n  median-split hit rate (l1_imb): {pooled_hr['hit_rate']:.3f} over {int(pooled_hr['signals']):,} rows")
     print("  required_edge() on a 1-lot NIFTY ATM trade is ~0.515.")
     if n_days < 20:

@@ -1684,6 +1684,32 @@ def test_tape_tags_the_future_book_only_and_leaves_spot_rows_untagged(
     assert json.loads(rows[1][1])["l1"] == "fut:NIFTY26DECFUT"
 
 
+def test_tape_report_scores_only_rows_that_measured_the_feature() -> None:
+    """A forward-filled copy is the same quote, not a new observation.
+
+    `tape.build_dataset` fills `l1_imb` up to 300 s across the 4 s rows, so one 1-minute
+    snapshot is scored up to 75 times and its per-day AUC is the AUC of duplicated
+    plateaus. `report` must score the rows that measured the field, and say how many rows
+    it left out.
+    """
+    import numpy as np
+    import tape as tape_mod
+
+    ts = np.array([100.0 + 4.0 * i for i in range(10)])
+    l1 = np.full(10, np.nan)
+    l1[[0, 8]] = [0.4, -0.3]
+    mask = tape_mod._measured_rows_mask({"ts": ts, "l1_imb": l1}, ts, "l1_imb")
+    assert mask.tolist() == [
+        True, False, False, False, False, False, False, False, True, False
+    ], "only the rows that carried a depth quote are scored"
+    # vwap is measured only when positive: a stale 0.0 is still "missing".
+    vwap = np.array([0.0, 25_000.0, 25_001.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    mask_v = tape_mod._measured_rows_mask({"ts": ts, "vwap": vwap}, ts, "vwap")
+    assert mask_v.tolist() == [
+        False, True, True, False, False, False, False, False, False, False
+    ]
+
+
 # ==============================================================================
 # 7. Book-Level Risk Cap (sum of open risk vs the daily loss limit)
 # ==============================================================================

@@ -77,6 +77,21 @@ class LiveMarketSnapshot:
     spot_buy_qty: int = 0
     spot_sell_qty: int = 0
     bar_timestamps: List[str] = field(default_factory=list)
+    # Which book `spot_bid_depth` / `spot_ask_depth` came from: "spot", or the front-month
+    # index future ("fut:NIFTY26DECFUT") when the index spot book carries no size.
+    l1_source: str = "spot"
+
+
+def _depth_has_size(
+    bid_d: List[Tuple[float, int]], ask_d: List[Tuple[float, int]]
+) -> bool:
+    """True only when BOTH sides carry real traded quantity.
+
+    A `NSE:NIFTY 50` book lists price levels with zero size (an index is not traded), so
+    summing it gives 0 and `bid_qty5 = 0 or None` stores a missing row. Size, not prices,
+    is what makes a depth book usable.
+    """
+    return sum(int(q) for _, q in bid_d) > 0 and sum(int(q) for _, q in ask_d) > 0
 
 
 def _extract_5level_depth(depth_dict: Optional[Dict[str, Any]]) -> Tuple[List[Tuple[float, int]], List[Tuple[float, int]]]:
@@ -115,6 +130,8 @@ class LiveKiteFeed:
         self._baseline_oi_date: str = ""
         self._prev_spot_depth: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]]]] = {}
         self._prev_opt_depth: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]]]] = {}
+        # index name -> nearest-expiry NFO-FUT tradingsymbol (e.g. NIFTY -> NIFTY26DECFUT)
+        self._index_futs: Dict[str, str] = {}
         self._bars_cache: Dict[str, Tuple[float, Dict[str, List[Any]]]] = {}
         self._load_baseline_oi()
 
@@ -228,6 +245,7 @@ class LiveKiteFeed:
                 return False
 
             by_name_exp: Dict[str, Dict[str, List[dict]]] = {}
+            fut_expiry: Dict[str, str] = {}
             for item in raw_list:
                 seg = item.get("segment")
                 if seg == "NSE" and item.get("instrument_type") == "EQ":
@@ -244,6 +262,16 @@ class LiveKiteFeed:
                     if not name or not exp or exp < today_str:
                         continue
                     by_name_exp.setdefault(name, {}).setdefault(exp, []).append(item)
+                elif seg == "NFO-FUT" and item.get("instrument_type") == "FUT":
+                    # The index itself has no tradeable depth; its front-month future does.
+                    name = str(item.get("name", "")).upper()
+                    exp = str(item.get("expiry", ""))
+                    tsym = str(item.get("tradingsymbol", ""))
+                    if not name or not exp or not tsym or exp < today_str:
+                        continue
+                    if name not in fut_expiry or exp < fut_expiry[name]:
+                        fut_expiry[name] = exp
+                        self._index_futs[name] = tsym
 
             for sym, exp_dict in by_name_exp.items():
                 sorted_expiries = sorted(exp_dict.keys())
@@ -269,6 +297,32 @@ class LiveKiteFeed:
         except Exception:
             self._instruments_loaded = True
             return False
+
+    def _index_fut_l1(
+        self, symbol: str
+    ) -> Optional[Tuple[str, List[Tuple[float, int]], List[Tuple[float, int]]]]:
+        """The front-month index future is the only index book with real size.
+
+        `INDEX_SPOT_MAP` quotes the index itself (`NSE:NIFTY 50`). An index is not traded,
+        so every depth level carries zero quantity and its L1 imbalance is empty - which is
+        why 2026-12-03/04 tape rows have `l1_imb` filled for stocks but 0 for NIFTY and
+        BANKNIFTY. `NFO:NIFTY26DECFUT` is a real order book: bid and ask sizes exist
+        there, so the index imbalance becomes measurable. Costs one extra quote per index
+        per snapshot (~60 s), not per 4 s tick.
+        """
+        fut_sym = self._index_futs.get(str(symbol or "").upper())
+        kite = self._ensure_kite()
+        if not fut_sym or kite is None:
+            return None
+        key = f"NFO:{fut_sym}"
+        try:
+            quote = (kite.quote([key]) or {}).get(key) or {}
+        except Exception:
+            return None
+        bid_d, ask_d = _extract_5level_depth(quote.get("depth"))
+        if not _depth_has_size(bid_d, ask_d):
+            return None
+        return f"fut:{fut_sym}", bid_d, ask_d
 
     def get_symbol_meta(self, symbol: str, target_expiry: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Returns real expiry, lot size, strike step, DTE, next expiry, and spot metadata from instruments.json."""
@@ -543,6 +597,11 @@ class LiveKiteFeed:
             spot_buy_q = int(sq.get("buy_quantity", 0) or 0)
             spot_sell_q = int(sq.get("sell_quantity", 0) or 0)
             bid_d, ask_d = _extract_5level_depth(sq.get("depth"))
+            l1_source = "spot"
+            if sym in INDEX_SPOT_MAP and not _depth_has_size(bid_d, ask_d):
+                fut_l1 = self._index_fut_l1(sym)
+                if fut_l1 is not None:
+                    l1_source, bid_d, ask_d = fut_l1
             prev_bid_d, prev_ask_d = self._prev_spot_depth.get(spot_sym, ([], []))
             if bid_d or ask_d:
                 self._prev_spot_depth[spot_sym] = (bid_d, ask_d)
@@ -679,6 +738,7 @@ class LiveKiteFeed:
             spot_buy_qty=spot_buy_q,
             spot_sell_qty=spot_sell_q,
             bar_timestamps=ohlcv["timestamps"],
+            l1_source=l1_source,
         )
 
     def fetch_contract_quotes(self, tradingsymbols: List[str]) -> Dict[str, Dict[str, Any]]:

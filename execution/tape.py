@@ -27,6 +27,12 @@ DESIGN CONSTRAINTS (deliberate)
 * Recording can never raise into the guardian loop - a data problem must never stop a stop-loss.
 * One row per (day, symbol, ts) - re-recording the same tick is a no-op, so a restarted
   guardian does not double-count overnight.
+* Rows are stored only inside `SESSION_WINDOW` (09:00..15:35 IST, Mon-Fri). A Guardian left
+  running after the close polls a frozen book: 2026-12-04 held 4,971 such rows (22.6%).
+* A depth row needs size on BOTH sides. One-sided depth (3,415 vs 3,074 rows on 2026-12-04)
+  reads as a +/-1 imbalance that never existed.
+* An index's own spot book has no traded size, so an index row's `l1_imb` is measured on the
+  front-month index future instead (`live_kite_feed._index_fut_l1`, `l1_source` in `extra_json`).
 * WAL + synchronous=NORMAL: a 4 s cadence at ~20 symbols is ~430k rows/day; WAL keeps the
   fsync cost off the exit path.
 """
@@ -34,6 +40,7 @@ DESIGN CONSTRAINTS (deliberate)
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sqlite3
 import time
@@ -222,6 +229,9 @@ class TapeRecorder:
                 buy_qty=int(getattr(snap, "spot_buy_qty", 0) or 0) or None,
                 sell_qty=int(getattr(snap, "spot_sell_qty", 0) or 0) or None,
                 atm_strike=float(atm.strike) if atm else None,
+                # Say which book the depth came from: the index spot book has no traded
+                # size, so an index row's imbalance is measured on NIFTY-FUT instead.
+                extra_json=json.dumps({"l1": str(getattr(snap, "l1_source", "spot") or "spot")}),
             )
         except Exception:
             self.errors += 1

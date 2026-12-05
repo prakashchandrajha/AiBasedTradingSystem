@@ -1496,6 +1496,95 @@ def test_tape_drops_after_hours_rows_and_one_sided_depth(tmp_path: Path) -> None
     assert np.isnan(back["l1_imb"][-1]), "one-sided depth must not produce an imbalance"
 
 
+def test_index_l1_depth_comes_from_the_front_month_future(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index spot book has no traded size; its front-month future does.
+
+    2026-12-03/04 tape rows prove the gap: stocks carry `l1_imb` on every row, NIFTY and
+    BANKNIFTY on none, while those same rows still carry vwap/oi (so the snapshot reached
+    the tape and only the size was missing). `NSE:NIFTY 50` is not traded, so its depth has
+    zero quantity; `NIFTY26DECFUT` is the real index order book.
+    """
+    import numpy as np
+    import sqlite3
+    import tape as tape_mod
+    from live_kite_feed import LiveKiteFeed
+
+    class _Kite:
+        def __init__(self) -> None:
+            self.keys: List[str] = []
+
+        def quote(self, keys: List[str]) -> Dict[str, Any]:
+            self.keys.extend(keys)
+            if any("FUT" in k for k in keys):
+                return {
+                    "NFO:NIFTY26DECFUT": {
+                        "depth": {
+                            "buy": [{"price": 25_009.9, "quantity": 400}],
+                            "sell": [{"price": 25_010.1, "quantity": 300}],
+                        }
+                    }
+                }
+            return {
+                "NSE:NIFTY 50": {
+                    "depth": {
+                        "buy": [{"price": 25_009.9, "quantity": 0}],
+                        "sell": [{"price": 25_010.1, "quantity": 0}],
+                    }
+                }
+            }
+
+    feed = LiveKiteFeed(bridge=object())
+    feed._index_futs = {"NIFTY": "NIFTY26DECFUT"}
+    kite = _Kite()
+    monkeypatch.setattr(feed, "_ensure_kite", lambda: kite)
+
+    got = feed._index_fut_l1("NIFTY")
+    assert got is not None
+    source, bid_d, ask_d = got
+    assert source == "fut:NIFTY26DECFUT"
+    assert sum(q for _, q in bid_d) == 400
+    assert sum(q for _, q in ask_d) == 300
+    assert kite.keys == ["NFO:NIFTY26DECFUT"], "the future is quoted, never the untraded index"
+
+    # Unknown front-month contract: no depth is invented.
+    feed._index_futs = {}
+    assert feed._index_fut_l1("NIFTY") is None
+
+    inside = datetime(2026, 12, 2, 10, 30, tzinfo=IST).timestamp()  # Wednesday
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25_010.0,
+        vwap_live=25_000.0,
+        prev_close=24_900.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=[],
+        contract_map={},
+        price_history=[25_000.0],
+        volume_history=[1],
+        fetched_at=inside,
+        spot_bid_depth=[(25_009.9, 400)],
+        spot_ask_depth=[(25_010.1, 300)],
+        l1_source="fut:NIFTY26DECFUT",
+    )
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_fut", flush_every=1)
+    assert rec.record_snapshot(snap, inside) is True
+    rec.close()
+
+    db = tmp_path / "tape_fut" / "tape_2026-12-02.db"
+    back = tape_mod.load_ticks(db, "NIFTY")
+    assert float(back["l1_imb"][0]) == pytest.approx((400 - 300) / 700)
+    assert np.isfinite(float(back["l1_imb"][0]))
+    conn = sqlite3.connect(str(db))
+    extra = conn.execute("select extra_json from ticks where symbol = 'NIFTY'").fetchone()[0]
+    conn.close()
+    assert json.loads(extra)["l1"] == "fut:NIFTY26DECFUT", "the row says which book it measured"
+
+
 # ==============================================================================
 # 7. Book-Level Risk Cap (sum of open risk vs the daily loss limit)
 # ==============================================================================

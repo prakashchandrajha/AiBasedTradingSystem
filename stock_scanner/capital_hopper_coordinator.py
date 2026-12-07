@@ -41,8 +41,12 @@ if str(TS_ROOT) not in sys.path:
 if str(EXEC_ROOT) not in sys.path:
     sys.path.insert(0, str(EXEC_ROOT))
 
-from common.connector.desk_bridge import DeskBridge
-from common.connector.desk_engine import TradingCalcy
+import desk_pin  # noqa: E402
+
+desk_pin.seal()  # desk math comes from vendor/desk_snapshot, not the live SmartTrading tree
+
+from common.connector.desk_bridge import DeskBridge  # noqa: E402
+from common.connector.desk_engine import TradingCalcy  # noqa: E402
 from broker_execution import (
     BaseExecutionBroker,
     PaperExecutionBroker,

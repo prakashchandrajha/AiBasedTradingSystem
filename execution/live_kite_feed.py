@@ -27,6 +27,10 @@ for p in (str(REPO_ROOT), str(ROOT_DIR), str(AI_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import desk_pin
+
+desk_pin.seal()  # desk math comes from vendor/desk_snapshot, not the live SmartTrading tree
+
 try:
     from common.connector.desk_bridge import DeskBridge as SmartTradingBridge
 except ImportError:

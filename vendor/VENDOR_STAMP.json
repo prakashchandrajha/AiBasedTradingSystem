@@ -1,0 +1,11 @@
+{
+  "snapshot": "vendor/desk_snapshot",
+  "source": "SmartTrading/desk",
+  "source_commit": "f2632f58a22d582530b19f5956b55950789ecbb5",
+  "source_branch": "main",
+  "source_dirty_files": 51,
+  "captured_at": "2026-12-07T23:25:18+05:30",
+  "files": 131,
+  "tree_sha256": "6c8a614967181f96e33715304bcb7fe72b73b43d1bc8e6337fc514e7434e9b15",
+  "note": "Frozen desk math. Our process imports src.* from here, never from the live working tree. Re-vendor deliberately: see vendor/README.md"
+}

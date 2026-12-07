@@ -39,6 +39,10 @@ def _ensure_paths() -> None:
 
 _ensure_paths()
 
+import desk_pin  # noqa: E402  (pins desk math to vendor/desk_snapshot, never the live tree)
+
+desk_pin.seal()
+
 from common.connector.desk_bridge import DeskBridge as SmartTradingBridge  # noqa: E402
 from common.connector.desk_engine import DeskEngine  # noqa: E402
 

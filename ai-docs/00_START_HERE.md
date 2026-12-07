@@ -38,6 +38,27 @@ The router returns `doc`, `mode` (`NORMAL` / `MANAGE_ONLY` / `EXIT_ONLY` /
 | `LESSONS.md` | Dated mistakes and the rule that prevents a repeat. |
 | `audit/OPEN_QUESTIONS.md` | Decisions and still-open questions. |
 
+## Read budget — which doc, when, and never in bulk
+
+One phase doc per phase: the one `get_session_context()` returns. The table above and the
+index below are **lookup**, not a reading list — never open the 12 phase docs in one pass.
+
+| Situation | Open exactly this | Do **not** open |
+|---|---|---|
+| Any order, trigger, rejection or fault code | `04_execution_failures.md` (always, first) | — |
+| A word, code or unit is unclear | `12_glossary.md` | the phase doc again |
+| About to repeat something already done | `LESSONS.md` | guessing from memory |
+| Considering a 2nd / 3rd position | `05_portfolio_risk.md` | sizing from the first trade's numbers |
+| Brought in mid-session | `06_agent_handover.md` | replaying pre-market docs |
+| Writing the entry thesis or a stand-aside | `10_decision_schema.md` | free-form prose |
+| A tool's cost or behaviour is unknown | `11_tool_map.md` | trial-and-error calls |
+| Owner asks about PAPER → LIVE | `09_live_deployment.md` | anything else |
+| Desk/connector seam question | `audit/desk_seam.md` | re-deriving the pin design |
+| End of day | `07_post_trade_review.md` → `audit/OPEN_QUESTIONS.md` | editing old journal entries |
+
+The other two docs are reference and are read *by section*, never whole: `audit/*.md` and
+`ai-docs/journal/<date>.md`.
+
 ## Non-negotiables
 
 - PAPER only. `authorize_entry` is the only entry path.

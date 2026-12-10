@@ -148,6 +148,9 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SHORT_BID_VETO` | The hedge leg's bid is outside the allowed band. | No spread at that bid; re-arm later. |
 | `SKIPPED_VERTICAL_SPREAD` | Monte Carlo was skipped for a spread. | Expected: a spread's payoff is capped. |
 | `SL_UPDATED` | The stop move was accepted. | None; continue managing. |
+| `SNIPER_ASK_DEPTH_VETO` | Armed sniper saw zero ask depth on the option leg. | Keep trigger armed; wait for ask liquidity to return. |
+| `SNIPER_EXHAUSTION_VETO` | Armed sniper saw 2-minute option rank above `max_2m_rank` (chasing spike top). | Keep trigger armed; wait for a pullback inside the rank cap. |
+| `SNIPER_SPREAD_VETO` | Armed sniper saw option bid-ask spread exceed `max_spread_pct` (ask pull). | Keep trigger armed; wait for spread to tighten. |
 | `SPREAD_ASK_SLIPPAGE` | The spread's net debit exceeded the ask cap. | No order; re-arm if the debit returns inside the cap. |
 | `STALE_DATA` | The data is stale. | Do not act on it; note the age and retry. |
 | `STAND_ASIDE` | A deliberate no-trade decision. | None; journal it and move on. |
@@ -162,6 +165,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `UNSUPPORTED_ACTION` | The broker was asked for an action it does not implement. | Fix the call; do not retry blindly. |
 | `VERTICAL_DELTA_TOO_SMALL` | The spread's net delta is too small to pay. | Wider strikes or a single leg. |
 | `VIX_VETO` | India VIX is outside the viable band. | Stand aside or spreads only. |
+| `WAITING_BARRIER_CONFIRM` | Spot crossed barrier; waiting for `confirm_polls` consecutive holds. | Wait for the next poll; cancels if spot snaps back. |
 | `WAITING_SPOT_BARRIER` | The trigger is armed, waiting for spot. | Wait; re-audit the stop if older than 2 min. |
 | `WARMING_UP` | The scan is still warming up. | Wait for the next cycle. |
 | `WATCHDOG_DEAD` | A dead watchdog: nothing would restart the Guardian. | No entries; start both and say so. |

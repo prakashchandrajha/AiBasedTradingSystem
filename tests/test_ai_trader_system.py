@@ -2767,3 +2767,85 @@ def test_the_drift_check_never_covers_a_longer_code_with_a_shorter_row() -> None
     assert doc_drift._covered("SAFE_MODE", documented)
     assert doc_drift._covered("SAFE_MODE_EXIT_COOLDOWN:29.0m", documented)
     assert not doc_drift._covered("SAFE_MODE_FAILURE", documented)
+
+
+def test_sniper_trigger_anti_exhaustion_spread_depth_and_confirm_polls(tmp_path: Path) -> None:
+    tpath = tmp_path / "armed_triggers.json"
+    t0 = 1_700_000_000.0
+    arm = armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="CE",
+        spot_condition="GTE",
+        spot_trigger=25000.0,
+        contract="NIFTY26DEC25000CE",
+        lots=1,
+        max_ask_price=160.0,
+        stop_loss_option=110.0,
+        spot_stop_loss=24940.0,
+        target_option=185.0,
+        max_spread_pct=2.5,
+        max_2m_rank=0.75,
+        confirm_polls=2,
+        trigger_path=tpath,
+        now_ts=t0,
+    )
+    assert arm["status"] == "ARMED"
+    executed: List[Dict[str, Any]] = []
+
+    def _exec(**kwargs: Any) -> Dict[str, Any]:
+        executed.append(kwargs)
+        return {"status": "OPENED_TRADE", "trade_id": 99}
+
+    # Build 2m option history while spot is still below barrier: low=120, high=140
+    for dt, ask in ((10, 120.0), (20, 130.0), (30, 140.0)):
+        armed_triggers.evaluate_triggers_against_quotes(
+            {"NIFTY": 24990.0},
+            {"NIFTY26DEC25000CE": {"bid": ask - 0.5, "ask": ask, "ask_qty": 150}},
+            _exec, now_ts=t0 + dt, trigger_path=tpath,
+        )
+
+    # 1st poll above barrier -> WAITING_BARRIER_CONFIRM (1/2)
+    ev1 = armed_triggers.evaluate_triggers_against_quotes(
+        {"NIFTY": 25005.0},
+        {"NIFTY26DEC25000CE": {"bid": 139.5, "ask": 140.0, "ask_qty": 150}},
+        _exec, now_ts=t0 + 40, trigger_path=tpath,
+    )
+    assert ev1[0]["event"] == "WAITING_BARRIER_CONFIRM"
+    assert not executed
+
+    # Zero ask depth -> SNIPER_ASK_DEPTH_VETO
+    ev2 = armed_triggers.evaluate_triggers_against_quotes(
+        {"NIFTY": 25006.0},
+        {"NIFTY26DEC25000CE": {"bid": 135.0, "ask": 136.0, "ask_qty": 0}},
+        _exec, now_ts=t0 + 45, trigger_path=tpath,
+    )
+    assert ev2[0]["event"] == "SNIPER_ASK_DEPTH_VETO"
+    assert not executed
+
+    # Wide spread / ask pull (5% > 2.5%) -> SNIPER_SPREAD_VETO
+    ev3 = armed_triggers.evaluate_triggers_against_quotes(
+        {"NIFTY": 25006.0},
+        {"NIFTY26DEC25000CE": {"bid": 128.0, "ask": 135.0, "ask_qty": 100}},
+        _exec, now_ts=t0 + 50, trigger_path=tpath,
+    )
+    assert ev3[0]["event"] == "SNIPER_SPREAD_VETO"
+    assert not executed
+
+    # Chasing spike top (ask=140 => rank_2m=1.0 > 0.75) -> SNIPER_EXHAUSTION_VETO
+    ev4 = armed_triggers.evaluate_triggers_against_quotes(
+        {"NIFTY": 25008.0},
+        {"NIFTY26DEC25000CE": {"bid": 139.5, "ask": 140.0, "ask_qty": 100}},
+        _exec, now_ts=t0 + 55, trigger_path=tpath,
+    )
+    assert ev4[0]["event"] == "SNIPER_EXHAUSTION_VETO"
+    assert not executed
+
+    # Pullback to ask=133.5 (rank_2m = 13.5/20 = 0.675 <= 0.75, tight spread) -> EXECUTED
+    ev5 = armed_triggers.evaluate_triggers_against_quotes(
+        {"NIFTY": 25009.0},
+        {"NIFTY26DEC25000CE": {"bid": 133.0, "ask": 133.5, "ask_qty": 150}},
+        _exec, now_ts=t0 + 60, trigger_path=tpath,
+    )
+    assert ev5[0]["event"] == "EXECUTED"
+    assert len(executed) == 1
+

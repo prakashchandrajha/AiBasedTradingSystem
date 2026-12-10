@@ -97,6 +97,9 @@ def arm_trigger(
     thesis: str = "",
     trigger_path: Optional[Path] = None,
     now_ts: Optional[float] = None,
+    max_spread_pct: Optional[float] = 2.5,
+    max_2m_rank: Optional[float] = None,
+    confirm_polls: int = 1,
 ) -> Dict[str, Any]:
     """Arms a persistent conditional entry order on a spot barrier."""
     sym = str(symbol or "").upper().strip()
@@ -135,6 +138,9 @@ def arm_trigger(
         "lots": int(lots),
         "max_ask_price": round(float(max_ask_price), 2) if max_ask_price is not None else None,
         "max_short_bid": round(float(max_short_bid), 2) if max_short_bid is not None else None,
+        "max_spread_pct": round(float(max_spread_pct), 2) if max_spread_pct is not None else None,
+        "max_2m_rank": round(float(max_2m_rank), 3) if max_2m_rank is not None else None,
+        "confirm_polls": max(1, int(confirm_polls)),
         "stop_loss_option": round(float(stop_loss_option), 2) if stop_loss_option is not None else None,
         "spot_stop_loss": round(float(spot_stop_loss), 2) if spot_stop_loss is not None else None,
         "target_option": round(float(target_option), 2) if target_option is not None else None,
@@ -278,25 +284,102 @@ def evaluate_triggers_against_quotes(
                 events.append({"trigger_id": tid, "symbol": sym, "event": "EXPIRED", "reason": "TTL_EXPIRED"})
                 continue
 
+            contract = str(trg.get("contract") or "").strip()
+            short_contract = str(trg.get("short_contract") or "").strip()
+            long_q = contract_quotes.get(contract) if contract else None
+            long_ask = _extract_ask(long_q)
+            long_bid = _extract_bid(long_q)
+
+            # Track rolling 2-minute option ask history for anti-exhaustion rank check.
+            if contract and long_ask > 0.0:
+                hist = [
+                    pt for pt in (trg.get("_ask_history_2m") or [])
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2 and (ts - float(pt[0])) <= 120.0
+                ]
+                hist.append([round(ts, 3), round(long_ask, 2)])
+                trg["_ask_history_2m"] = hist[-60:]
+                dirty = True
+
             spot = float(spot_ltps.get(sym) or 0.0)
             if spot <= 0.0:
                 continue
 
             if not _condition_met(spot, str(trg["spot_condition"]), float(trg["spot_trigger"])):
+                if trg.get("_barrier_confirm_count"):
+                    trg["_barrier_confirm_count"] = 0
+                    dirty = True
                 continue
 
-            # Spot barrier crossed! Verify slippage & short-leg quotes before committing.
-            contract = str(trg.get("contract") or "").strip()
-            short_contract = str(trg.get("short_contract") or "").strip()
-            long_q = contract_quotes.get(contract) if contract else None
-            long_ask = _extract_ask(long_q)
+            confirm_polls = max(1, int(trg.get("confirm_polls") or 1))
+            if confirm_polls > 1:
+                c_count = int(trg.get("_barrier_confirm_count") or 0) + 1
+                trg["_barrier_confirm_count"] = c_count
+                dirty = True
+                if c_count < confirm_polls:
+                    trg["status_reason"] = f"WAITING_BARRIER_CONFIRM:{c_count}/{confirm_polls}"
+                    events.append({
+                        "trigger_id": tid, "symbol": sym, "event": "WAITING_BARRIER_CONFIRM",
+                        "spot": spot, "confirm": f"{c_count}/{confirm_polls}",
+                    })
+                    continue
 
+            # Spot barrier crossed! Verify liquidity, ask-pull, 2m rank & slippage before committing.
             if contract and long_ask <= 0.0:
                 events.append({
                     "trigger_id": tid, "symbol": sym, "event": "SKIPPED_NO_QUOTE",
                     "spot": spot, "contract": contract,
                 })
                 continue
+
+            if contract and isinstance(long_q, dict):
+                # 1. Explicit zero ask-depth check (when depth fields are present)
+                for depth_key in ("ask_qty", "ask_qty5"):
+                    if depth_key in long_q and long_q[depth_key] is not None and int(long_q[depth_key]) <= 0:
+                        trg["status_reason"] = f"SNIPER_ASK_DEPTH_VETO:{depth_key}=0"
+                        dirty = True
+                        events.append({
+                            "trigger_id": tid, "symbol": sym, "event": "SNIPER_ASK_DEPTH_VETO",
+                            "spot": spot, "contract": contract, "depth_key": depth_key,
+                        })
+                        long_ask = -1.0
+                        break
+                if long_ask < 0.0:
+                    continue
+
+                # 2. Spread / ask-pull guard
+                max_spread_pct = trg.get("max_spread_pct")
+                if max_spread_pct is not None and long_bid > 0.0 and long_ask > 0.0:
+                    spread_pct = ((long_ask - long_bid) / long_ask) * 100.0
+                    if spread_pct > float(max_spread_pct):
+                        trg["status_reason"] = f"SNIPER_SPREAD_VETO:{spread_pct:.2f}%>{float(max_spread_pct):.2f}%"
+                        dirty = True
+                        events.append({
+                            "trigger_id": tid, "symbol": sym, "event": "SNIPER_SPREAD_VETO",
+                            "spot": spot, "spread_pct": round(spread_pct, 2),
+                            "max_spread_pct": float(max_spread_pct),
+                        })
+                        continue
+
+                # 3. 2-minute option high rank guard (anti-exhaustion)
+                max_2m_rank = trg.get("max_2m_rank")
+                if max_2m_rank is not None:
+                    hist_vals = [float(pt[1]) for pt in (trg.get("_ask_history_2m") or [])]
+                    if len(hist_vals) >= 3:
+                        low_2m = min(hist_vals)
+                        high_2m = max(hist_vals)
+                        span_2m = high_2m - low_2m
+                        if span_2m >= 0.50:
+                            rank_2m = (long_ask - low_2m) / span_2m
+                            if rank_2m > float(max_2m_rank):
+                                trg["status_reason"] = f"SNIPER_EXHAUSTION_VETO:rank2m={rank_2m:.2f}>{float(max_2m_rank):.2f}"
+                                dirty = True
+                                events.append({
+                                    "trigger_id": tid, "symbol": sym, "event": "SNIPER_EXHAUSTION_VETO",
+                                    "spot": spot, "rank_2m": round(rank_2m, 3),
+                                    "max_2m_rank": float(max_2m_rank),
+                                    "low_2m": low_2m, "high_2m": high_2m, "ask": long_ask,
+                                })
+                                continue
 
             max_ask = trg.get("max_ask_price")
             short_bid = None

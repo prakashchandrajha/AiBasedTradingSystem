@@ -455,7 +455,15 @@ def run_guardian_cycle(
         )
         for ev in trigger_events:
             ev_name = ev.get("event", "")
-            if ev_name in ("EXECUTED", "REJECTED", "EXPIRED", "ASK_SLIPPAGE_VETO"):
+            if ev_name in (
+                "EXECUTED",
+                "REJECTED",
+                "EXPIRED",
+                "ASK_SLIPPAGE_VETO",
+                "SNIPER_SPREAD_VETO",
+                "SNIPER_EXHAUSTION_VETO",
+                "SNIPER_ASK_DEPTH_VETO",
+            ):
                 level = "INFO" if ev_name == "EXECUTED" else "WARN"
                 append_alert(level, f"TRIGGER_{ev_name}", f"Trigger {ev.get('trigger_id')} ({ev.get('symbol')}): {ev_name}", ev)
 

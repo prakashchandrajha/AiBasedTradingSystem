@@ -64,15 +64,20 @@ def _load_triggers_unlocked(triggers_path: Path) -> List[Dict[str, Any]]:
 
 def _save_triggers_unlocked(triggers_path: Path, triggers: List[Dict[str, Any]]) -> None:
     triggers_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = triggers_path.with_suffix(".tmp")
+    import os
+    tmp = triggers_path.with_name(f"{triggers_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     payload = {
         "updated_at_ist": _now_ist_iso(),
         "count": len(triggers),
         "triggers": triggers,
     }
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    tmp.replace(triggers_path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        tmp.replace(triggers_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def arm_trigger(

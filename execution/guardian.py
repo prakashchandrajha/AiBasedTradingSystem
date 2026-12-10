@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -51,6 +52,7 @@ import screener_bridge  # noqa: E402
 from trader_cockpit import (  # noqa: E402
     INDEX_UNDERLYINGS,
     TraderCockpit,
+    _atomic_write_json,
     append_alert,
     compute_trading_days_to_expiry,
     evaluate_session_clock,
@@ -59,12 +61,7 @@ from trader_cockpit import (  # noqa: E402
 
 
 def _write_heartbeat(payload: Dict[str, Any], path: Optional[Path] = None) -> None:
-    target = path or HEARTBEAT_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-    tmp.replace(target)
+    _atomic_write_json(path or HEARTBEAT_PATH, payload)
 
 
 def _write_safe_mode(
@@ -74,8 +71,6 @@ def _write_safe_mode(
     path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Latches SAFE MODE on disk. Only a human or agent clears it; no loop timer does."""
-    target = path or SAFE_MODE_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
         "reason_code": str(reason_code).upper(),
         "consecutive_failures": int(failures),
@@ -83,10 +78,7 @@ def _write_safe_mode(
         "entered_at": time.time(),
         "entered_at_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
     }
-    tmp = target.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
-    tmp.replace(target)
+    _atomic_write_json(path or SAFE_MODE_PATH, payload)
     return payload
 
 
@@ -190,6 +182,15 @@ def _restart_guardian(poll_seconds: float = 4.0) -> Optional[int]:
         return None
 
 
+def _terminate_pid(pid: Optional[int]) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
 def run_watchdog(
     interval_seconds: float = 5.0,
     stale_after_seconds: float = 15.0,
@@ -197,6 +198,7 @@ def run_watchdog(
     max_rounds: Optional[int] = None,
     heartbeat_path: Optional[Path] = None,
     restart_fn: Optional[Any] = None,
+    restart_cooldown_seconds: float = 30.0,
 ) -> List[Dict[str, Any]]:
     """Outside-the-loop watchdog: restarts Guardian when its heartbeat goes stale.
 
@@ -205,25 +207,40 @@ def run_watchdog(
     """
     events: List[Dict[str, Any]] = []
     rounds = 0
+    last_restart_ts = 0.0
+    last_spawned_pid: Optional[int] = None
     while True:
-        age = heartbeat_age_seconds(path=heartbeat_path)
+        now = time.time()
+        age = heartbeat_age_seconds(path=heartbeat_path, now_ts=now)
         event: Dict[str, Any] = {
-            "ts": time.time(),
+            "ts": now,
             "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
             "heartbeat_age_s": None if age is None else round(age, 2),
         }
         if watchdog_should_restart(age, stale_after_seconds):
-            pid = (restart_fn or _restart_guardian)(poll_seconds=poll_seconds)
-            event.update({"action": "RESTART", "pid": pid})
-            try:
-                append_alert(
-                    "CRITICAL",
-                    "GUARDIAN_WATCHDOG_RESTART",
-                    f"Guardian heartbeat stale ({event['heartbeat_age_s']}s); restarted (PID {pid})",
-                    event,
-                )
-            except Exception:
-                pass
+            if last_restart_ts > 0 and (now - last_restart_ts) < float(restart_cooldown_seconds):
+                event.update({"action": "COOLDOWN", "pid": last_spawned_pid})
+            else:
+                if restart_fn is None:
+                    _terminate_pid(last_spawned_pid)
+                pid = (restart_fn or _restart_guardian)(poll_seconds=poll_seconds)
+                last_restart_ts = now
+                last_spawned_pid = pid
+                if restart_fn is None and pid:
+                    try:
+                        (RUNTIME_DIR / "guardian.pid").write_text(f"{pid}\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                event.update({"action": "RESTART", "pid": pid})
+                try:
+                    append_alert(
+                        "CRITICAL",
+                        "GUARDIAN_WATCHDOG_RESTART",
+                        f"Guardian heartbeat stale ({event['heartbeat_age_s']}s); restarted (PID {pid})",
+                        event,
+                    )
+                except Exception:
+                    pass
         else:
             event.update({"action": "OK", "pid": None})
         events.append(event)
@@ -542,6 +559,24 @@ def run_guardian_loop(
                     0,
                     json.dumps(startup_rec.get("mismatches"), default=str)[:2000],
                 )
+        except Exception:
+            pass
+
+        # Write an immediate startup heartbeat so the watchdog does not treat
+        # the first heavy briefing refresh as a dead Guardian.
+        try:
+            _write_heartbeat(
+                {
+                    "ts": time.time(),
+                    "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
+                    "phase": "STARTUP",
+                    "open_trades_checked": 0,
+                    "active_triggers_checked": 0,
+                    "exits": [],
+                    "trigger_events": [],
+                    "briefing_refreshed": False,
+                }
+            )
         except Exception:
             pass
 

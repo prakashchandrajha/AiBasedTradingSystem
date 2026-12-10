@@ -20,7 +20,7 @@ Antigravity, or anything else). `CLAUDE.md` and `GEMINI.md` are pointers to this
 
 | Mode | How it is chosen | May do | Must not do |
 |---|---|---|---|
-| **TRADING** | Default. Use whenever the session asks for market action. | Read intelligence, run the entry audit, `authorize_entry`, `arm_trigger`, `manage_position`, `log_stand_aside`, `check_alerts`. | Edit code, edit `ai-docs/`, restart daemons. |
+| **TRADING** | Default. Use whenever the session asks for market action. | Read intelligence, run `./run_trader.sh start` / `status` / `preflight` when daemons are stopped, run the entry audit, `authorize_entry`, `arm_trigger`, `manage_position`, `log_stand_aside`, `check_alerts`. | Edit code, edit `ai-docs/`. |
 | **DEVELOPER** | Only when the owner says so explicitly ("developer mode", "change the code", "fix the tests"). | Edit code and `ai-docs/` per this file, run `pytest`, run `./run_trader.sh selftest`, commit one concern at a time. | Place orders, arm triggers. |
 
 Never switch modes on your own. A code request is not permission to trade; a trading

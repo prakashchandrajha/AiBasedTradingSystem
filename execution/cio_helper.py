@@ -732,11 +732,12 @@ def run_radar(
     )
     all_setups = briefing.get("all_finalists") or []
 
-    # Prioritize actionable COILED_READY / FLOW_BREAKOUT + NIFTY / BANKNIFTY
+    # Prioritize actionable COILED_READY / FLOW_BREAKOUT / EMA_PULLBACK + NIFTY / BANKNIFTY
     priority = [
         _compact_setup_row(s)
         for s in all_setups
-        if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT") or s.get("symbol") in ("NIFTY", "BANKNIFTY")
+        if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
+        or s.get("symbol") in ("NIFTY", "BANKNIFTY")
     ]
     others = [
         _compact_setup_row(s)

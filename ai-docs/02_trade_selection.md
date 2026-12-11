@@ -50,10 +50,11 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
 - **Generals are 8, not 6:** `HDFCBANK, RELIANCE, ICICIBANK, INFY, TCS, BHARTIARTL, ITC, LT` with percent weights `11.54 / 9.12 / 7.91 / 5.82 / 3.98 / 3.85 / 3.78 / 3.65` = ≈ 49.65 % of NIFTY (the briefing label "6 Generals ~42 %" is a legacy string). The executed source is `trader_cockpit.generals_weights`; `strategy.yaml: macro_the_6_generals` now mirrors the same 8 names and weights, so either read agrees.
 
 - **Candidate Filter:**
-  - Pick `COILED_READY` (`coiled.is_compressed and not coiled.is_overextended`) or `FLOW_BREAKOUT` aligned with `six_generals` + leading sector.
+  - Pick `COILED_READY` (`coiled.is_compressed and not coiled.is_overextended`), `FLOW_BREAKOUT`, or `EMA_PULLBACK` aligned with `six_generals` + leading sector.
   - `FLOW_BREAKOUT` additionally requires `|z_vwap| <= 1.8` on the **σ scale** (`technical_lens.z_vwap`, i.e. `(spot - vwap) / max(6 × ATR_5m, 0.9 % × spot)` — *not* the coiled ATR-unit `Z_VWAP`), price on the trade side of VWAP, slope-fan open **or** `gamma_squeeze_score >= 55`, and (`bars < 12` **or** `efficiency_ratio >= 0.25` **or** `gamma_squeeze_score >= 60`).
+  - `EMA_PULLBACK` rescues clean afternoon trend continuations that are > `1.20 ATR` from `09:15` VWAP (`|chg_pct| < 3.2 %`, `vwap_aligned == true`, `ER >= 0.25`, stacked `9/20/40` EMAs with aligned `slope_20`, and spot hugging the `9/20` EMA within `1.25 ATR` of `ema_20` and `<= 0.85 ATR` beyond `ema_9`).
   - **Reject `OVEREXTENDED` — three thresholds on two different scales; never compare them:**
-    - `Z_VWAP > 1.20` where `Z_VWAP = |spot - vwap| / max(ATR_5m, 0.001 × spot)` — **ATR units**; enforced by `capital_hopper` Gate 2 (`Climax Overextension Veto`, `modules/coiled_ema/engine.py`).
+    - `Z_VWAP > 1.20` where `Z_VWAP = |spot - vwap| / max(ATR_5m, 0.001 × spot)` — **ATR units**; enforced by `capital_hopper` Gate 2 (`Climax Overextension Veto`, `modules/coiled_ema/engine.py`), overridden only when the setup qualifies as `EMA_PULLBACK` (pullback into `9/20` EMA, never a vertical blow-off).
     - `|chg_pct| >= 3.2 %` — `authorize_entry`.
     - `|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2` where `z_vwap = (spot - vwap) / max(6 × ATR_5m, 0.009 × spot)` — **σ units, ~6× finer than the ATR unit** (`technical_lens.py`); it is **reported only — `trader_cockpit`'s reject uses the coiled flag and `chg_pct`, not this one**.
     - Also reject `desk_open_symbols`, `screener.risk_bucket == "BLOCKED"`, `delivery_blocked == true` (`E-4`).

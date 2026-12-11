@@ -2849,3 +2849,82 @@ def test_sniper_trigger_anti_exhaustion_spread_depth_and_confirm_polls(tmp_path:
     assert ev5[0]["event"] == "EXECUTED"
     assert len(executed) == 1
 
+
+def test_ema_pullback_rescues_afternoon_trend_continuation_without_allowing_blowoffs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 11, 30, 13, 50, tzinfo=IST))
+
+    # 1. Bearish afternoon trend pullback: e9 < e20 < e40, slope_20 < 0, spot hugging e9/e20
+    pullback_eval = SimpleNamespace(
+        ema_9=25802.0, ema_20=25818.0, ema_40=25840.0, slope_20=-2.5, is_overextended=True
+    )
+    assert cockpit._is_ema_pullback(
+        coiled_eval=pullback_eval,
+        spot_price=25805.0,
+        bias="PE",
+        vwap_aligned=True,
+        er=0.45,
+        chg_pct=-0.85,
+        atr_5m=30.0,
+    ) is True
+
+    # 2. Vertical blow-off far away from 20-EMA -> False (remains OVEREXTENDED)
+    assert cockpit._is_ema_pullback(
+        coiled_eval=pullback_eval,
+        spot_price=25740.0,
+        bias="PE",
+        vwap_aligned=True,
+        er=0.60,
+        chg_pct=-1.2,
+        atr_5m=30.0,
+    ) is False
+
+    # 3. Choppy tape (ER < 0.25) -> False
+    assert cockpit._is_ema_pullback(
+        coiled_eval=pullback_eval,
+        spot_price=25805.0,
+        bias="PE",
+        vwap_aligned=True,
+        er=0.15,
+        chg_pct=-0.85,
+        atr_5m=30.0,
+    ) is False
+
+    # 4. End-to-end analyze_symbol_setup on synthetic afternoon trend bars with a small pullback
+    # Morning bars hover near 25920 (anchoring VWAP at 25895), then steady trend down,
+    # followed by a gentle pullback into the 9/20 EMA.
+    bars: List[Dict[str, Any]] = []
+    px = 25920.0
+    for i in range(45):
+        if i < 15:
+            px -= 1.0
+        elif i < 43:
+            px -= 5.0
+        else:
+            px += 3.0
+        bars.append({
+            "open": round(px + 2.0, 2),
+            "high": round(px + 6.0, 2),
+            "low": round(px - 6.0, 2),
+            "close": round(px, 2),
+            "volume": 50000 if i < 15 else 25000,
+        })
+    cockpit.feed.spot_ltps["NIFTY"] = px
+    snap = cockpit.feed.fetch_spot_and_option_chain("NIFTY", num_strikes=6)
+    snap.spot_price = px
+    snap.prev_close = 25950.0
+    snap.vwap_live = 25895.0
+    snap.price_history = [b["close"] for b in bars]
+    snap.high_history = [b["high"] for b in bars]
+    snap.low_history = [b["low"] for b in bars]
+    snap.volume_history = [b["volume"] for b in bars]
+    setup = cockpit.analyze_symbol_setup("NIFTY", snapshot=snap, hist_bars=bars)
+    assert setup is not None
+    assert setup["coiled_ema"]["is_overextended"] is True
+    assert setup["setup_type"] == "EMA_PULLBACK"
+
+

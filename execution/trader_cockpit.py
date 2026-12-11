@@ -1101,6 +1101,42 @@ class TraderCockpit:
                 }
         return None
 
+    @staticmethod
+    def _is_ema_pullback(
+        *,
+        coiled_eval: Optional[Any],
+        spot_price: float,
+        bias: str,
+        vwap_aligned: bool,
+        er: float,
+        chg_pct: float,
+        atr_5m: float,
+    ) -> bool:
+        """True when an intact trend (beyond 09:15 VWAP) pulls back cleanly to the 9/20 EMA."""
+        if not coiled_eval or spot_price <= 0 or not vwap_aligned:
+            return False
+        if abs(chg_pct) >= 3.2 or er < 0.25:
+            return False
+        norm_vol = max(float(atr_5m or 0.0), 0.001 * float(spot_price))
+        e9 = float(coiled_eval.ema_9)
+        e20 = float(coiled_eval.ema_20)
+        e40 = float(coiled_eval.ema_40)
+        if abs(spot_price - e20) > 1.25 * norm_vol:
+            return False
+        if bias == "CE":
+            return (
+                e9 > e20 > e40
+                and float(coiled_eval.slope_20) > 0.0
+                and (e20 - 0.35 * norm_vol) <= spot_price <= (e9 + 0.85 * norm_vol)
+            )
+        if bias == "PE":
+            return (
+                e9 < e20 < e40
+                and float(coiled_eval.slope_20) < 0.0
+                and (e9 - 0.85 * norm_vol) <= spot_price <= (e20 + 0.35 * norm_vol)
+            )
+        return False
+
     def analyze_symbol_setup(
         self,
         symbol: str,
@@ -1222,9 +1258,21 @@ class TraderCockpit:
             else False
         )
 
-        # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs OVEREXTENDED vs WATCH
+        # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs EMA_PULLBACK vs OVEREXTENDED vs WATCH
         is_coiled = bool(coiled_eval and coiled_eval.is_compressed and not coiled_eval.is_overextended)
-        is_overextended = bool((coiled_eval and coiled_eval.is_overextended) or abs(chg_pct) >= 3.2)
+        is_pullback = self._is_ema_pullback(
+            coiled_eval=coiled_eval,
+            spot_price=snap.spot_price,
+            bias=bias,
+            vwap_aligned=vwap_aligned,
+            er=er,
+            chg_pct=chg_pct,
+            atr_5m=atr_5m,
+        )
+        is_overextended = bool(
+            (coiled_eval and coiled_eval.is_overextended and not is_pullback)
+            or abs(chg_pct) >= 3.2
+        )
         fan_active = bool(coiled_eval and (coiled_eval.is_fan_opening_bullish or coiled_eval.is_fan_opening_bearish))
         if is_overextended:
             setup_type = "OVEREXTENDED"
@@ -1232,6 +1280,8 @@ class TraderCockpit:
             setup_type = "COILED_READY"
         elif abs(z_vwap_val) <= 1.8 and vwap_aligned and (fan_active or frontier.gamma_squeeze_score >= 55.0) and (len(bars) < 12 or er >= 0.25 or frontier.gamma_squeeze_score >= 60.0):
             setup_type = "FLOW_BREAKOUT"
+        elif is_pullback:
+            setup_type = "EMA_PULLBACK"
         else:
             setup_type = "WATCH"
 
@@ -1277,6 +1327,8 @@ class TraderCockpit:
             score += 20.0
         elif setup_type == "FLOW_BREAKOUT":
             score += 18.0
+        elif setup_type == "EMA_PULLBACK":
+            score += 15.0
         elif setup_type == "OVEREXTENDED":
             score -= 20.0
         if sensi and ((bias == "CE" and sensi.is_viable_ce) or (bias == "PE" and sensi.is_viable_pe)):
@@ -1609,6 +1661,7 @@ class TraderCockpit:
         setups.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
         coiled_ready = [s for s in setups if s["setup_type"] == "COILED_READY"]
         flow_breakouts = [s for s in setups if s["setup_type"] == "FLOW_BREAKOUT"]
+        ema_pullbacks = [s for s in setups if s["setup_type"] == "EMA_PULLBACK"]
 
         portfolio = self.get_portfolio_status()
         alerts = check_alerts(mark_read=False, limit=5)
@@ -1664,6 +1717,7 @@ class TraderCockpit:
             "nse_live_indices": nse_sectors.get("live_indices"),
             "coiled_ready": coiled_ready,
             "flow_breakouts": flow_breakouts,
+            "ema_pullbacks": ema_pullbacks,
             "all_finalists": setups,
             "portfolio_summary": {
                 "open_count": len(portfolio.get("open_trades") or []),
@@ -2524,7 +2578,11 @@ class TraderCockpit:
                     "NSE Live Sectors: "
                     + " | ".join(f"{m.get('index', '?')} {float(m.get('percentChange') or 0.0):+.2f}%" for m in movers)
                 )
-        for bucket_name, items in (("COILED_READY", b.get("coiled_ready") or []), ("FLOW_BREAKOUT", b.get("flow_breakouts") or [])):
+        for bucket_name, items in (
+            ("COILED_READY", b.get("coiled_ready") or []),
+            ("FLOW_BREAKOUT", b.get("flow_breakouts") or []),
+            ("EMA_PULLBACK", b.get("ema_pullbacks") or []),
+        ):
             if items:
                 lines.append(f"-- {bucket_name} --")
                 for st in items[:4]:

@@ -760,7 +760,9 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "best_ask": rec.get("premium"),
         "best_spread_pct": rec.get("spread_pct"),
         "hurdle_3x_pts": rec.get("hurdle_3x_pts"),
+        "max_affordable_lots": rec.get("max_affordable_lots"),
         "mc_ev_inr": mc.get("expected_value_inr"),
+        "mc_ev_0drift_inr": mc.get("ev_0drift_inr"),
         "mc_p_win_pct": mc.get("p_win_target"),
     }
 
@@ -802,6 +804,7 @@ def run_radar(
         "telemetry_macro": briefing.get("telemetry_macro") or {},
         "six_generals": briefing.get("six_generals") or {},
         "market_breadth": briefing.get("market_breadth") or {},
+        "money_flowing_now": briefing.get("money_flowing_now") or {},
         "sector_heatmap": briefing.get("sector_heatmap") or {},
         "candidates": rows,
     }
@@ -814,21 +817,38 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
     dm = rep["telemetry_macro"]
     gen = rep["six_generals"]
     mb = rep["market_breadth"]
+    mfn = rep.get("money_flowing_now") or {}
     secs = rep["sector_heatmap"]
-    ofi = dm.get("nifty_fut_ofi_z") if dm.get("pulse_fresh") else "STALE/OFFLINE"
+    if dm.get("pulse_fresh") and dm.get("nifty_fut_ofi_z") is not None:
+        ofi = dm.get("nifty_fut_ofi_z")
+    elif dm.get("dhan_fut_ofi_z") is not None:
+        ofi = f"{dm.get('dhan_fut_ofi_z')}(Dhan)"
+    elif dm.get("dhan_fut_depth_imb") is not None:
+        ofi = f"Imb:{dm.get('dhan_fut_depth_imb'):+.2f}(Dhan)"
+    else:
+        ofi = "OFFLINE"
+    gen_d15 = gen.get("delta_15m_pct")
+    gen_turn_s = f" d15={gen_d15:+.2f}%({gen.get('turning')})" if gen_d15 is not None else ""
     sec_str = " | ".join(f"{k}:{v['avg_chg_pct']:+}%(₹{v['turnover_cr']:.0f}Cr)" for k, v in secs.items())
     lines = [
         f"=== COMPACT RADAR ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | cache={rep.get('cache_hit')}) ===",
-        f"Macro: Nifty={dm.get('nifty_ltp')} BNF={dm.get('banknifty_ltp')} VIX={dm.get('india_vix')} | Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% VWAP:{gen.get('above_vwap_count')}) | AD={mb.get('ad_ratio')} ({mb.get('advances', 0)}/{mb.get('declines', 0)}) | PulseFresh={dm.get('pulse_fresh')} OFI={ofi}",
-        f"Sectors: {sec_str}" if sec_str else "Sectors: N/A",
+        f"Macro: Nifty={dm.get('nifty_ltp')} BNF={dm.get('banknifty_ltp')} VIX={dm.get('india_vix')} | Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% VWAP:{gen.get('above_vwap_count')}{gen_turn_s}) | AD={mb.get('ad_ratio')} ({mb.get('advances', 0)}/{mb.get('declines', 0)}) | PulseFresh={dm.get('pulse_fresh')} OFI={ofi}",
     ]
+    if mfn.get("flowing_in") or mfn.get("flowing_out"):
+        in_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_in") or []))
+        out_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_out") or []))
+        lines.append(f"FlowNow: IN=[{in_s or '-'}] | OUT=[{out_s or '-'}]")
+    lines.append(f"Sectors: {sec_str}" if sec_str else "Sectors: N/A")
     for r in rep.get("candidates") or []:
         ban_tag = " [E4_BAN]" if r.get("delivery_blocked") else ""
         vw_tag = "v" if r.get("vwap_aligned", True) else "xVW"
         er_str = f" ER={r['efficiency_ratio']}" if r.get("efficiency_ratio") is not None else ""
         rviv_str = f" RV/IV={r['rv_iv_ratio']}" if r.get("rv_iv_ratio") is not None else ""
+        ev_str = f"EV=₹{r['mc_ev_inr']}"
+        if r.get("mc_ev_0drift_inr") is not None and r.get("mc_ev_0drift_inr") != r.get("mc_ev_inr"):
+            ev_str += f"(0d:{r['mc_ev_0drift_inr']})"
         lines.append(
-            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} EV=₹{r['mc_ev_inr']}{ban_tag}"
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{ban_tag}"
         )
     return "\n".join(lines)
 

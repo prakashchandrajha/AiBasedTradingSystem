@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Tests for calibrated MC scalp support, 20k contract selection, flow acceleration, Dhan Pro prep, and sniper defaults."""
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EXECUTION_DIR = PROJECT_ROOT / "execution"
+for _p in (str(PROJECT_ROOT), str(EXECUTION_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import execution.cockpit.cio_helper as cio_helper
+import execution.cockpit.trader_cockpit as trader_cockpit
+import mcp_server
+from execution.analytics.options_analytics import OptionStrikeData
+from execution.core.trading_policy import get_trading_policy
+from execution.data.live_kite_feed import LiveMarketSnapshot
+from tests.test_ai_trader_system import _authorize, _make_test_cockpit, _patch_runtime_paths
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def test_mcuda_scalp_target_below_25pct_and_calib_json_types(tmp_path: Path) -> None:
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo, variance_profile_from_calibration_file
+
+    calib_path = tmp_path / "calib.json"
+    calib_path.write_text(
+        json.dumps(
+            {
+                "params": {
+                    "n_paths": 10000,
+                    "session_bars": 75,
+                    "eod_bar": 72,
+                    "stagnation_bars": 9,
+                    "vol_uncertainty": 0.16,
+                },
+                "vol_state": {"nu": 0.45, "phi": 0.42},
+                "spot_vol_rho": -0.03,
+                "variance_profile": [1.0 / 75.0] * 75,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = APEXConfig.from_calibration_file(calib_path, n_paths=1000, use_cuda_graph=False)
+    assert isinstance(cfg.eod_bar, int) and cfg.eod_bar == 72
+    assert isinstance(cfg.session_bars, int) and cfg.session_bars == 75
+    assert isinstance(cfg.stagnation_bars, int) and cfg.stagnation_bars == 9
+
+    vp = variance_profile_from_calibration_file(calib_path, n_bars=cfg.session_bars)
+    eng = EnhancedAPEXOptionMonteCarlo(cfg, variance_profile=vp, device="cpu")
+    res = eng.simulate(
+        spot=25400.0,
+        strike=25400.0,
+        option_type="CE",
+        days_to_expiry=2.0,
+        entry_premium=138.0,
+        lot_size=65,
+        lots=2,
+        target_pct=0.14,
+        stop_loss_pct=0.20,
+        entry_bar=10,
+        seed=7,
+    )
+    assert "expected_value_inr" in res
+    assert float(res["p_win_target"]) > 0.0
+
+
+def test_authorize_entry_respects_scalp_target_without_30pct_clamp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 11, 0, tzinfo=IST)
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=20000.0,
+        max_position_deployment_inr=20000.0,
+        max_single_trade_risk_inr=2500.0,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
+
+    seen_calls: List[Dict[str, Any]] = []
+
+    class _FakeSim:
+        class cfg:
+            eod_bar = 72
+
+        def simulate(self, **kwargs: Any) -> Dict[str, Any]:
+            seen_calls.append(kwargs)
+            return {
+                "expected_value_inr": 145.0,
+                "p_win_target": 0.62,
+                "p_loss_hard_stop": 0.28,
+                "p_intrabar_wick_stop": 0.05,
+                "cvar5_inr": -1800.0,
+                "profit_factor": 1.45,
+                "gpu_execution_ms": 2.5,
+            }
+
+    cockpit._mc_engine = _FakeSim()
+    cockpit._mc_engines = {75: _FakeSim(), 78: _FakeSim()}
+    cockpit.feed.spot_ltps["NIFTY"] = 25400.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25400CE"] = {"bid": 137.5, "ask": 138.0, "ltp": 138.0, "mark": 138.0}
+
+    # +14.5% scalp target (158 vs 138): must NOT be clamped to 0.30!
+    res = _authorize(
+        cockpit,
+        "NIFTY",
+        "CE",
+        contract="NIFTY26DEC25400CE",
+        lots=1,
+        stop_loss_option=120.0,
+        target_option=158.0,
+        now_ist=market_dt,
+    )
+    assert res["status"] == "OPENED_TRADE", res
+    assert seen_calls and seen_calls[0]["target_pct"] < 0.20
+    assert abs(seen_calls[0]["target_pct"] - 0.145) < 0.01
+    assert res["monte_carlo"]["target_pct_used"] < 0.20
+
+
+def test_contract_selector_prioritizes_20k_affordable_liquid_contracts(tmp_path: Path) -> None:
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=20000.0,
+        max_position_deployment_inr=20000.0,
+    )
+    cockpit = _make_test_cockpit(tmp_path, policy=pol)
+    chain = [
+        # Deep ITM: unaffordable on 20k budget (360 * 65 = ₹23,400)
+        OptionStrikeData(
+            strike=25100.0, call_oi=100000, put_oi=100000,
+            call_ltp=360.0, call_bid=359.5, call_ask=360.0,
+            call_delta=0.82, put_ltp=20.0, put_bid=19.8, put_ask=20.2, put_delta=-0.18,
+        ),
+        # ATM liquid contract: affordable (140 * 65 = ₹9,100 -> max_affordable_lots = 2!)
+        OptionStrikeData(
+            strike=25400.0, call_oi=200000, put_oi=200000,
+            call_ltp=140.0, call_bid=139.6, call_ask=140.0,
+            call_delta=0.52, put_ltp=130.0, put_bid=129.6, put_ask=130.0, put_delta=-0.48,
+        ),
+        # Far OTM cheap lotto (delta 0.18, tiny premium with higher % spread+friction drag)
+        OptionStrikeData(
+            strike=25550.0, call_oi=300000, put_oi=100000,
+            call_ltp=18.0, call_bid=17.5, call_ask=18.0,
+            call_delta=0.18, put_ltp=240.0, put_bid=239.0, put_ask=240.0, put_delta=-0.82,
+        ),
+    ]
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25400.0,
+        vwap_live=25390.0,
+        prev_close=25350.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=chain,
+        contract_map={
+            (25100.0, "CE"): "NIFTY26DEC25100CE",
+            (25400.0, "CE"): "NIFTY26DEC25400CE",
+            (25550.0, "CE"): "NIFTY26DEC25550CE",
+        },
+        price_history=[25400.0] * 10,
+        volume_history=[10000] * 10,
+        fetched_at=time.time(),
+    )
+    ranked = cockpit._extract_contract_candidates(
+        snap=snap, direction="CE", spot=25400.0, lot_size=65, atr_5m=20.0, dte_days=2.0
+    )
+    assert ranked
+    assert ranked[0]["tradingsymbol"] == "NIFTY26DEC25400CE"
+    assert ranked[0]["max_affordable_lots"] == 2
+    assert ranked[0]["within_super_budget"] is True
+
+
+def test_flow_history_acceleration_computes_5m_15m_deltas_and_fut_z_ofi(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    base_ts = 1798000000.0
+    for idx in range(7):
+        res = trader_cockpit._update_flow_history_and_deltas(
+            now_ts=base_ts + idx * 180.0,  # 0m, 3m, 6m, 9m, 12m, 15m, 18m
+            date_ist="2026-12-24",
+            gen_weighted_avg=-0.40 + idx * 0.10,  # reversing up strongly (+0.50 in 15m)
+            ad_ratio=0.55 + idx * 0.08,
+            sector_avgs={"BANKING": -0.30 + idx * 0.12, "IT": 0.10 - idx * 0.08},
+            nifty_ltp=25350.0 + idx * 15.0,
+            fut_imb=-0.10 + idx * 0.08,
+        )
+    assert res["gen_turning"] == "ACCELERATING_BULL"
+    assert res["gen_delta_15m"] is not None and res["gen_delta_15m"] > 0.30
+    assert res["sector_delta_15m"]["BANKING"] > 0.40
+    assert res["sector_delta_15m"]["IT"] < -0.25
+    assert res["dhan_fut_ofi_z"] is not None and res["dhan_fut_ofi_z"] > 1.0
+
+
+def test_morning_prep_captures_dhan_pro_movers_and_news_failsafe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 12, 24, 9, 5, tzinfo=IST))
+
+    class _FakeDhanPro:
+        def fetch_market_movers(self, *, category: str = "", **_k: Any) -> List[Dict[str, Any]]:
+            if category == "PRICE_GAINERS":
+                return [{"tradingSymbol": "BEL", "changePercent": 3.4, "ltp": 310.0, "tradedValue": 5e8}]
+            return [{"tradingSymbol": "INFY", "changePercent": -2.1, "ltp": 1580.0, "tradedValue": 4e8}]
+
+        def fetch_news_headlines(self, **_k: Any) -> List[Dict[str, Any]]:
+            return [{"category": "COMPANIES", "stockName": "BEL", "newsObject": {"title": "BEL wins ₹1,200 Cr defense order", "overallSentiment": "positive"}}]
+
+    cockpit.dhan_feed = _FakeDhanPro()  # type: ignore[assignment]
+    prep = cockpit.build_morning_prep(force_refresh_nse=False)
+    assert prep["dhan_pro"]["market_movers"]["gainers"][0]["symbol"] == "BEL"
+    assert prep["dhan_pro"]["news_headlines"][0]["stock"] == "BEL"
+    assert "Dhan FNO Movers:" in prep["formatted_text"]
+    assert "Dhan News:" in prep["formatted_text"]
+
+
+def test_mcp_arm_trigger_defaults_confirm_polls_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("execution.trade.armed_triggers.DEFAULT_TRIGGERS_PATH", tmp_path / "triggers.json")
+    raw = mcp_server.arm_trigger(
+        symbol="NIFTY",
+        direction="CE",
+        spot_condition="GTE",
+        spot_trigger=25450.0,
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        stop_loss_option=110.0,
+        spot_stop_loss=25380.0,
+        target_option=170.0,
+        thesis="Test sniper confirm_polls=2 default",
+    )
+    data = json.loads(raw)
+    assert data["status"] == "ARMED"
+    assert data["trigger"]["confirm_polls"] == 2

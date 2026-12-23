@@ -80,6 +80,169 @@ NSE_MOVERS_CACHE_PATH = RUNTIME_DIR / "nse_movers_cache.json"
 ALERTS_LOG_PATH = RUNTIME_DIR / "alerts.jsonl"
 ALERTS_CURSOR_PATH = RUNTIME_DIR / "alerts_cursor.json"
 MC_CALIBRATION_PATH = RUNTIME_DIR / "calib.json"
+_DEPTH_DECAY_WEIGHTS = (0.40, 0.25, 0.15, 0.12, 0.08)
+
+
+def _compute_depth_imbalance(depth_snap: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Computes decay-weighted L2 bid/ask imbalance in [-1, +1] from 20-level or 5-level depth."""
+    if not isinstance(depth_snap, dict):
+        return None
+    if depth_snap.get("imbalance") is not None and not (depth_snap.get("bids") or depth_snap.get("asks")):
+        try:
+            return round(max(-1.0, min(1.0, float(depth_snap["imbalance"]))), 4)
+        except (TypeError, ValueError):
+            return None
+    bids = list(depth_snap.get("bids") or [])
+    asks = list(depth_snap.get("asks") or [])
+    if not bids and not asks:
+        return None
+    w_bid = 0.0
+    w_ask = 0.0
+    for idx, wt in enumerate(_DEPTH_DECAY_WEIGHTS):
+        if idx < len(bids):
+            w_bid += wt * float(bids[idx].get("quantity") or bids[idx].get("qty") or 0.0)
+        if idx < len(asks):
+            w_ask += wt * float(asks[idx].get("quantity") or asks[idx].get("qty") or 0.0)
+    denom = w_bid + w_ask
+    if denom <= 0.0:
+        return None
+    return round(max(-1.0, min(1.0, (w_bid - w_ask) / denom)), 4)
+
+
+def _update_flow_history_and_deltas(
+    *,
+    now_ts: float,
+    date_ist: str,
+    gen_weighted_avg: float,
+    ad_ratio: float,
+    sector_avgs: Dict[str, float],
+    nifty_ltp: float,
+    fut_imb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Persists circular intraday snapshots in RUNTIME_DIR/flow_history.json and computes 5m/15m deltas."""
+    hist_path = RUNTIME_DIR / "flow_history.json"
+    raw = _read_json_safe(hist_path) or {}
+    rows: List[Dict[str, Any]] = []
+    if raw.get("date_ist") == date_ist and isinstance(raw.get("rows"), list):
+        rows = [r for r in raw["rows"] if isinstance(r, dict) and r.get("ts")]
+
+    cur_row: Dict[str, Any] = {
+        "ts": round(float(now_ts), 2),
+        "gen": round(float(gen_weighted_avg), 4),
+        "ad": round(float(ad_ratio), 4),
+        "nifty": round(float(nifty_ltp or 0.0), 2),
+        "sectors": {k: round(float(v), 4) for k, v in sector_avgs.items()},
+    }
+    if fut_imb is not None:
+        cur_row["fut_imb"] = round(float(fut_imb), 4)
+
+    # Keep only snapshots at least 20s apart (or update latest if < 20s) and prune > 3 hours
+    cutoff = float(now_ts) - 10800.0
+    rows = [r for r in rows if float(r.get("ts") or 0.0) >= cutoff]
+    if rows and abs(float(now_ts) - float(rows[-1]["ts"])) < 20.0:
+        rows[-1] = cur_row
+    else:
+        rows.append(cur_row)
+    rows = rows[-240:]
+    try:
+        _atomic_write_json(hist_path, {"date_ist": date_ist, "rows": rows})
+    except Exception:
+        pass
+
+    def _nearest(target_age_s: float, max_tol_s: float) -> Optional[Dict[str, Any]]:
+        best: Optional[Dict[str, Any]] = None
+        best_diff = max_tol_s
+        for r in rows[:-1]:
+            age = float(now_ts) - float(r.get("ts") or 0.0)
+            diff = abs(age - target_age_s)
+            if age >= 60.0 and diff <= best_diff:
+                best_diff = diff
+                best = r
+        return best
+
+    ref_5m = _nearest(300.0, 240.0)
+    ref_15m = _nearest(900.0, 480.0)
+    if ref_5m is None and len(rows) >= 2 and (float(now_ts) - float(rows[0]["ts"])) >= 45.0:
+        ref_5m = rows[0]
+
+    def _deltas(ref: Optional[Dict[str, Any]]) -> Tuple[Optional[float], Optional[float], Dict[str, float]]:
+        if ref is None:
+            return None, None, {}
+        gd = round(float(gen_weighted_avg) - float(ref.get("gen") or 0.0), 3)
+        ad_d = round(float(ad_ratio) - float(ref.get("ad") or 1.0), 3)
+        sec_ref = ref.get("sectors") if isinstance(ref.get("sectors"), dict) else {}
+        sd: Dict[str, float] = {}
+        for sec, cur_v in sector_avgs.items():
+            if sec in sec_ref:
+                sd[sec] = round(float(cur_v) - float(sec_ref[sec]), 3)
+        return gd, ad_d, sd
+
+    g5, ad5, sec5 = _deltas(ref_5m)
+    g15, ad15, sec15 = _deltas(ref_15m)
+    g_ref = g15 if g15 is not None else g5
+    ad_ref = ad15 if ad15 is not None else ad5
+    if g_ref is not None and g_ref >= 0.08 and (ad_ref is None or ad_ref >= 0.0):
+        gen_turning = "ACCELERATING_BULL"
+    elif g_ref is not None and g_ref <= -0.08 and (ad_ref is None or ad_ref <= 0.0):
+        gen_turning = "ACCELERATING_BEAR"
+    else:
+        gen_turning = "FLAT"
+
+    # Compute rolling Z_OFI over buffered futures depth imbalance samples
+    fut_samples = [float(r["fut_imb"]) for r in rows[-30:] if r.get("fut_imb") is not None]
+    dhan_fut_ofi_z: Optional[float] = None
+    if fut_imb is not None and len(fut_samples) >= 5:
+        mean_f = sum(fut_samples) / len(fut_samples)
+        var_f = sum((x - mean_f) ** 2 for x in fut_samples) / max(1, len(fut_samples) - 1)
+        std_f = math.sqrt(max(1e-4, var_f))
+        dhan_fut_ofi_z = round(max(-4.0, min(4.0, (float(fut_imb) - mean_f) / std_f)), 2)
+
+    return {
+        "history_samples": len(rows),
+        "gen_delta_5m": g5,
+        "gen_delta_15m": g15,
+        "gen_turning": gen_turning,
+        "ad_delta_5m": ad5,
+        "ad_delta_15m": ad15,
+        "sector_delta_5m": sec5,
+        "sector_delta_15m": sec15,
+        "dhan_fut_ofi_z": dhan_fut_ofi_z,
+    }
+
+
+def _compute_flow_alpha_drift(
+    *,
+    direction: str,
+    spot_price: float,
+    vwap: float,
+    gen_weighted_avg: float = 0.0,
+    gen_delta_15m: float = 0.0,
+    ad_ratio: float = 1.0,
+    fut_depth_imb: float = 0.0,
+    l1_imb: float = 0.0,
+) -> float:
+    """Computes bounded per-5m-bar Sharpe tilt alpha_drift in [-0.045, +0.045] only when aligned."""
+    if spot_price <= 0.0 or vwap <= 0.0:
+        return 0.0
+    is_ce = str(direction).upper() == "CE"
+    # Positive drift pushes spot UP (helps CE, hurts PE); negative pushes spot DOWN (helps PE).
+    spot_above = spot_price > vwap
+    tilt = 0.0
+    if is_ce and spot_above:
+        if gen_weighted_avg >= 0.15 or gen_delta_15m >= 0.08:
+            tilt += 0.015
+        if ad_ratio >= 1.15:
+            tilt += 0.010
+        if fut_depth_imb >= 0.12 or l1_imb >= 0.18:
+            tilt += 0.015
+    elif (not is_ce) and (not spot_above):
+        if gen_weighted_avg <= -0.15 or gen_delta_15m <= -0.08:
+            tilt -= 0.015
+        if 0.0 < ad_ratio <= 0.85:
+            tilt -= 0.010
+        if fut_depth_imb <= -0.12 or l1_imb <= -0.18:
+            tilt -= 0.015
+    return round(max(-0.045, min(0.045, tilt)), 4)
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -624,6 +787,7 @@ class TraderCockpit:
         realized_vol_annual: Optional[float] = None,
         target_pct: float = 0.35,
         stop_loss_pct: float = 0.18,
+        alpha_drift: float = 0.0,
     ) -> Dict[str, Any]:
         sim = self._get_mc_engine()
         if sim is None:
@@ -645,7 +809,7 @@ class TraderCockpit:
         cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
         entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
 
-        res = sim.simulate(
+        base_kw = dict(
             spot=spot_px,
             strike=strike,
             option_type="CE" if str(direction).upper() == "CE" else "PE",
@@ -663,9 +827,14 @@ class TraderCockpit:
             stop_loss_pct=float(stop_loss_pct),
             entry_bar=entry_bar,
         )
+        drift = max(-0.045, min(0.045, float(alpha_drift or 0.0)))
+        res0 = sim.simulate(**base_kw, alpha_drift=0.0)
+        res = sim.simulate(**base_kw, alpha_drift=drift) if abs(drift) >= 0.002 else res0
         return {
             "status": "OK",
             "expected_value_inr": round(float(res["expected_value_inr"]), 2),
+            "ev_0drift_inr": round(float(res0["expected_value_inr"]), 2),
+            "alpha_drift_used": round(drift, 4),
             "p_win_target": round(float(res["p_win_target"]) * 100, 1),
             "p_breakeven_scratch": round(float(res["p_breakeven_scratch"]) * 100, 1),
             "p_loss_hard_stop": round(float(res["p_loss_hard_stop"]) * 100, 1),
@@ -898,6 +1067,53 @@ class TraderCockpit:
                 telemetry_macro["india_vix"] = kite_vix
                 telemetry_macro["india_vix_source"] = "LIVE_KITE_FALLBACK"
         screener_age_h = screener_bridge.screener_intel_age_hours(screener)
+        dhan_movers: Dict[str, Any] = {}
+        dhan_news: List[Dict[str, Any]] = []
+        if self.dhan_feed is not None:
+            try:
+                gainers = self.dhan_feed.fetch_market_movers(
+                    category="PRICE_GAINERS", universe="FNO_STOCKS", limit=6
+                )
+                losers = self.dhan_feed.fetch_market_movers(
+                    category="PRICE_LOSERS", universe="FNO_STOCKS", limit=6
+                )
+                dhan_movers = {
+                    "gainers": [
+                        {
+                            "symbol": m.get("tradingSymbol"),
+                            "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
+                            "ltp": m.get("ltp"),
+                            "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
+                        }
+                        for m in gainers[:6]
+                    ],
+                    "losers": [
+                        {
+                            "symbol": m.get("tradingSymbol"),
+                            "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
+                            "ltp": m.get("ltp"),
+                            "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
+                        }
+                        for m in losers[:6]
+                    ],
+                }
+            except Exception:
+                dhan_movers = {}
+            try:
+                raw_news = self.dhan_feed.fetch_news_headlines(limit=6)
+                for item in raw_news[:6]:
+                    no = item.get("newsObject") if isinstance(item.get("newsObject"), dict) else {}
+                    title = str(no.get("title") or "").strip()
+                    if title:
+                        dhan_news.append({
+                            "title": title,
+                            "sentiment": no.get("overallSentiment"),
+                            "stock": item.get("stockName"),
+                            "category": item.get("category"),
+                        })
+            except Exception:
+                dhan_news = []
+
         prep = {
             "status": "OK",
             "generated_at_ist": datetime.now(IST).isoformat(),
@@ -929,6 +1145,10 @@ class TraderCockpit:
                 "call_auction": call_auction,
                 "market_mood": market_mood,
                 "sector_movers": sector_movers,
+            },
+            "dhan_pro": {
+                "market_movers": dhan_movers,
+                "news_headlines": dhan_news,
             },
             "screener": {
                 "source_path": screener.get("source_path"),
@@ -1011,6 +1231,9 @@ class TraderCockpit:
                     pass
 
             ticket_1lot = round(ref_px * lot_size, 2)
+            max_cap = float(getattr(self.policy, "max_position_deployment_inr", self.policy.tier_1_super_setup_budget_inr) or self.policy.tier_1_super_setup_budget_inr)
+            max_affordable_lots = int(max_cap // max(1.0, ticket_1lot)) if ticket_1lot > 0 else 0
+            friction_pct = round((float(fric.total_friction) / max(1.0, ticket_1lot)) * 100.0, 2)
             moneyness = "ATM" if abs(row.strike - atm_strike) < 1e-6 else ("ITM" if ((d_upper == "CE" and row.strike < atm_strike) or (d_upper == "PE" and row.strike > atm_strike)) else "OTM")
 
             candidates.append({
@@ -1032,8 +1255,10 @@ class TraderCockpit:
                 "iv": round(solved_iv, 4),
                 "delta": round(delta, 3),
                 "ticket_1lot_inr": ticket_1lot,
+                "max_affordable_lots": max_affordable_lots,
                 "within_super_budget": ticket_1lot <= self.policy.tier_1_super_setup_budget_inr,
                 "friction_1lot_inr": fric.total_friction,
+                "friction_pct": friction_pct,
                 "breakeven_pts": fric.friction_per_share,
                 "hurdle_3x_pts": fric.hurdle_3x_pts,
                 "spot_atr_ratio": round(atr_5m * abs(delta) / max(0.05, fric.friction_per_share), 2),
@@ -1055,8 +1280,22 @@ class TraderCockpit:
             except Exception:
                 pass
 
-        # Suggest vertical hedge leg (1-2 strikes further OTM) if debit reduction helps
-        candidates.sort(key=lambda c: (not c.get("telemetry_recommended", False), c["spread_pct"], abs(c["strike"] - atm_strike)))
+        # Capital-efficient ranking: affordable inside budget first, healthy delta band [0.35..0.75],
+        # lowest spread+friction drag, closest to ATM.
+        def _rank_key(c: Dict[str, Any]) -> Tuple[Any, ...]:
+            abs_d = abs(float(c.get("delta") or 0.0))
+            in_liquid_delta = 0.35 <= abs_d <= 0.75
+            affordable = bool(c.get("within_super_budget"))
+            total_drag = float(c.get("spread_pct") or 0.0) + float(c.get("friction_pct") or 0.0)
+            return (
+                not affordable,
+                not in_liquid_delta,
+                not c.get("telemetry_recommended", False) and total_drag > 3.0,
+                round(total_drag, 2),
+                abs(float(c["strike"]) - atm_strike),
+            )
+
+        candidates.sort(key=_rank_key)
         return candidates[:4]
 
     def _suggest_vertical_spread(
@@ -1160,6 +1399,7 @@ class TraderCockpit:
         breadth_row: Optional[Dict[str, Any]] = None,
         screener_intel: Optional[Dict[str, Any]] = None,
         _snapshot_out: Optional[Dict[str, LiveMarketSnapshot]] = None,
+        macro_flow_ctx: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Runs Coiled EMA + TechnicalLens + Sensibull + Nuvama/GEX + Telemetry selection on a single symbol."""
         sym = str(symbol or "").upper().strip()
@@ -1385,6 +1625,18 @@ class TraderCockpit:
         if primary_list:
             top_c = primary_list[0]
             try:
+                mfc = macro_flow_ctx or {}
+                b_row = breadth_row or {}
+                flow_drift = _compute_flow_alpha_drift(
+                    direction=bias,
+                    spot_price=float(snap.spot_price),
+                    vwap=float(vwap_ref or 0.0),
+                    gen_weighted_avg=float(mfc.get("gen_weighted_avg") or 0.0),
+                    gen_delta_15m=float(mfc.get("gen_delta_15m") or 0.0),
+                    ad_ratio=float(mfc.get("ad_ratio") or 1.0),
+                    fut_depth_imb=float(mfc.get("fut_depth_imb") or 0.0),
+                    l1_imb=float(b_row.get("spot_l1_imb") or 0.0),
+                )
                 mc_summary = self._run_option_monte_carlo(
                     snap=snap,
                     contract_info=top_c,
@@ -1395,6 +1647,7 @@ class TraderCockpit:
                     atr_5m=atr_5m,
                     t_days=eff_dte,
                     realized_vol_annual=tech.realized_vol_annual if len(snap.price_history) >= 20 else None,
+                    alpha_drift=flow_drift,
                 )
             except Exception as e:
                 mc_summary = {"status": "ERROR", "error": str(e)}
@@ -1525,21 +1778,24 @@ class TraderCockpit:
             imb = float(row.get("spot_l1_imb") or 0.0)
             vwap_dist = abs(ltp - vwap) / max(0.05, ltp)
 
-            # Ignore dead illiquid tails or already-exhausted +3.8% moves
-            if ltp <= 0 or turnover < 2.0 or abs(chg) > 3.8:
+            # Ignore dead illiquid tails or already-exhausted +3.5% moves
+            if ltp <= 0 or turnover < 2.0 or abs(chg) > 3.5:
                 continue
 
             stage1 = min(18.0, turnover * 0.18) + min(14.0, math.log1p(max(0.0, turnover - 100.0)) * 2.2)
-            # Directional flow vs genuine high-turnover pre-move coil (avoid rewarding dead VWAP-hugger chop)
-            if 0.40 <= abs(chg) <= 2.60:
+            # Favor early/mid directional ignition or pre-move high-turnover coil; penalize late >2% chase
+            if 0.15 <= abs(chg) <= 1.60:
                 vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
                 stage1 += 24.0 if vwap_side_ok else 6.0
                 if chg * imb > 0:
-                    stage1 += min(10.0, abs(imb) * 18.0)
-            elif abs(chg) < 0.40 and vwap_dist <= 0.005 and turnover >= 5.0:
-                stage1 += 14.0
-                if abs(imb) >= 0.20:
-                    stage1 += min(8.0, abs(imb) * 14.0)
+                    stage1 += min(12.0, abs(imb) * 20.0)
+            elif abs(chg) > 2.0:
+                vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
+                stage1 += (10.0 if vwap_side_ok else 2.0) - min(18.0, (abs(chg) - 2.0) * 10.0)
+            elif abs(chg) < 0.15 and vwap_dist <= 0.005 and turnover >= 5.0:
+                stage1 += 18.0
+                if abs(imb) >= 0.18:
+                    stage1 += min(10.0, abs(imb) * 16.0)
 
             if sym in varuma_set:
                 stage1 += 18.0
@@ -1658,25 +1914,83 @@ class TraderCockpit:
         else:
             gen_regime = "NEUTRAL_CHOP"
 
-        # Sector Heatmap
+        # Sector Heatmap (+ dynamic 5m/15m inflow/outflow acceleration)
         sector_defs = {
             "BANKING": ["HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK"],
             "IT": ["INFY", "TCS", "HCLTECH", "TECHM", "WIPRO"],
             "AUTO": ["TATAMOTORS", "MARUTI", "M&M", "BAJAJ-AUTO"],
             "METALS": ["TATASTEEL", "JSWSTEEL", "HINDALCO"],
             "ENERGY": ["RELIANCE", "ONGC", "BPCL", "NTPC"],
+            "PHARMA": ["SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB"],
+            "FINANCE": ["BAJFINANCE", "JIOFIN", "PFC", "RECLTD", "IRFC"],
         }
-        sector_summary = {}
+        sector_summary: Dict[str, Dict[str, Any]] = {}
+        sector_avgs: Dict[str, float] = {}
         for sec_name, sec_syms in sector_defs.items():
             sec_moves = [by_sym[s]["chg_pct"] for s in sec_syms if s in by_sym and "chg_pct" in by_sym[s]]
             sec_turnover = sum(float(by_sym[s].get("turnover_cr", 0.0) or 0.0) for s in sec_syms if s in by_sym)
             if sec_moves:
                 avg_move = round(sum(sec_moves) / len(sec_moves), 2)
+                sector_avgs[sec_name] = avg_move
                 sector_summary[sec_name] = {
                     "avg_chg_pct": avg_move,
                     "turnover_cr": round(sec_turnover, 2),
                     "bias": "BULLISH" if avg_move >= 0.25 else ("BEARISH" if avg_move <= -0.25 else "NEUTRAL"),
                 }
+
+        nifty_spot_cur = float(
+            pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp") or 0.0
+        )
+        fut_depth_imb: Optional[float] = None
+        if (
+            self.dhan_feed is not None
+            and clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED")
+            and hasattr(self.dhan_feed, "fetch_depth_20_snapshot")
+            and hasattr(self.dhan_feed, "resolve_index_future_id")
+        ):
+            try:
+                fut_info = self.dhan_feed.resolve_index_future_id("NIFTY")
+                if fut_info:
+                    d20 = self.dhan_feed.fetch_depth_20_snapshot("NIFTY_FUT", timeout_s=0.8, cache_ttl_s=4.0)
+                    fut_depth_imb = _compute_depth_imbalance(d20)
+            except Exception:
+                fut_depth_imb = None
+
+        flow_acc = _update_flow_history_and_deltas(
+            now_ts=time.time(),
+            date_ist=str(clock.get("date_ist") or datetime.now(IST).date().isoformat()),
+            gen_weighted_avg=gen_weighted_avg,
+            ad_ratio=float(breadth.get("ad_ratio") or 1.0),
+            sector_avgs=sector_avgs,
+            nifty_ltp=nifty_spot_cur,
+            fut_imb=fut_depth_imb,
+        )
+        sec5_map = flow_acc.get("sector_delta_5m") or {}
+        sec15_map = flow_acc.get("sector_delta_15m") or {}
+        for sec_name, sec_d in sector_summary.items():
+            d5 = sec5_map.get(sec_name)
+            d15 = sec15_map.get(sec_name)
+            d_ref = d15 if d15 is not None else d5
+            sec_d["delta_5m_pct"] = d5
+            sec_d["delta_15m_pct"] = d15
+            if d_ref is not None and d_ref >= 0.08:
+                sec_d["money_flowing_now"] = "INFLOW"
+            elif d_ref is not None and d_ref <= -0.08:
+                sec_d["money_flowing_now"] = "OUTFLOW"
+            else:
+                sec_d["money_flowing_now"] = "FLAT"
+
+        flowing_ranked = sorted(
+            [
+                {"sector": k, "delta_15m_pct": v.get("delta_15m_pct"), "delta_5m_pct": v.get("delta_5m_pct"), "avg_chg_pct": v["avg_chg_pct"], "turnover_cr": v["turnover_cr"]}
+                for k, v in sector_summary.items()
+                if (v.get("delta_15m_pct") is not None or v.get("delta_5m_pct") is not None)
+            ],
+            key=lambda x: float(x["delta_15m_pct"] if x["delta_15m_pct"] is not None else (x["delta_5m_pct"] or 0.0)),
+            reverse=True,
+        )
+        flowing_in_now = [x for x in flowing_ranked if float((x["delta_15m_pct"] if x["delta_15m_pct"] is not None else x["delta_5m_pct"]) or 0.0) > 0.03][:3]
+        flowing_out_now = [x for x in reversed(flowing_ranked) if float((x["delta_15m_pct"] if x["delta_15m_pct"] is not None else x["delta_5m_pct"]) or 0.0) < -0.03][:3]
 
         finalists = self._select_stage1_finalists(
             breadth=breadth,
@@ -1695,6 +2009,12 @@ class TraderCockpit:
                 if idx_sym not in seen_syms and idx_sym not in set(pulse.open_symbols):
                     symbols_to_inspect.append((idx_sym, None))
 
+        macro_flow_ctx = {
+            "gen_weighted_avg": gen_weighted_avg,
+            "gen_delta_15m": flow_acc.get("gen_delta_15m") or flow_acc.get("gen_delta_5m") or 0.0,
+            "ad_ratio": float(breadth.get("ad_ratio") or 1.0),
+            "fut_depth_imb": fut_depth_imb or 0.0,
+        }
         setups: List[Dict[str, Any]] = []
         snap_map: Dict[str, LiveMarketSnapshot] = {}
         for sym, b_row in symbols_to_inspect:
@@ -1703,6 +2023,7 @@ class TraderCockpit:
                 breadth_row=b_row,
                 screener_intel=screener_intel,
                 _snapshot_out=snap_map,
+                macro_flow_ctx=macro_flow_ctx,
             )
             if res:
                 setups.append(res)
@@ -1724,6 +2045,7 @@ class TraderCockpit:
             if hasattr(self.bridge, "get_recent_alerts")
             else []
         )
+        eff_ofi_z = nifty_tide.get("fut_ofi_z") if (pulse.is_fresh and nifty_tide.get("fut_ofi_z") is not None) else flow_acc.get("dhan_fut_ofi_z")
 
         briefing = {
             "status": "OK",
@@ -1732,7 +2054,7 @@ class TraderCockpit:
             "generated_at_ist": datetime.now(IST).isoformat(),
             "session": clock,
             "telemetry_macro": {
-                "nifty_ltp": pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp", 0.0),
+                "nifty_ltp": nifty_spot_cur,
                 "banknifty_ltp": pulse.banknifty_ltp or ((breadth.get("indices") or {}).get("NIFTY BANK") or {}).get("ltp", 0.0),
                 "india_vix": pulse.india_vix or ((breadth.get("indices") or {}).get("INDIA VIX") or {}).get("ltp", 0.0),
                 "macro_regime": pulse.macro_regime,
@@ -1740,7 +2062,9 @@ class TraderCockpit:
                 "is_vix_viable": pulse.is_vix_viable,
                 "pulse_fresh": pulse.is_fresh,
                 "open_symbols": pulse.open_symbols,
-                "nifty_fut_ofi_z": nifty_tide.get("fut_ofi_z"),
+                "nifty_fut_ofi_z": eff_ofi_z,
+                "dhan_fut_depth_imb": fut_depth_imb,
+                "dhan_fut_ofi_z": flow_acc.get("dhan_fut_ofi_z"),
                 "nifty_aggressor_imb_z": nifty_tide.get("aggressor_imb_z"),
                 "nifty_basis": nifty_tide.get("basis"),
                 "nifty_vwap_bps": nifty_tide.get("vwap_bps"),
@@ -1754,13 +2078,23 @@ class TraderCockpit:
                 "advances": breadth.get("advances", 0),
                 "declines": breadth.get("declines", 0),
                 "ad_ratio": breadth.get("ad_ratio", 1.0),
+                "ad_delta_5m": flow_acc.get("ad_delta_5m"),
+                "ad_delta_15m": flow_acc.get("ad_delta_15m"),
                 "scanned_count": len(breadth.get("stock_moves") or []),
             },
             "six_generals": {
                 "regime": gen_regime,
                 "weighted_avg_chg_pct": gen_weighted_avg,
+                "delta_5m_pct": flow_acc.get("gen_delta_5m"),
+                "delta_15m_pct": flow_acc.get("gen_delta_15m"),
+                "turning": flow_acc.get("gen_turning"),
                 "above_vwap_count": f"{gen_above_vwap}/{len(gen_details)}",
                 "generals": gen_details,
+            },
+            "money_flowing_now": {
+                "flowing_in": flowing_in_now,
+                "flowing_out": flowing_out_now,
+                "history_samples": flow_acc.get("history_samples", 0),
             },
             "sector_heatmap": sector_summary,
             "nse_sector_snapshot": nse_sectors.get("index_movers"),
@@ -2256,12 +2590,26 @@ class TraderCockpit:
                 if strike_val <= 0.0:
                     strike_val = sim_spot
                 sim_vwap = vwap_val if vwap_val > 0.0 else sim_spot
-                tgt_pct = round(max(0.30, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
+                tgt_pct = round(max(0.05, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
                 sl_pct = round(min(0.90, max(0.05, (exec_px - sl_px) / max(0.1, exec_px))), 3)
                 cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
                 entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
 
-                mc_res = sim.simulate(
+                cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+                b_gen = cached_b.get("six_generals") or {}
+                b_mb = cached_b.get("market_breadth") or {}
+                b_dm = cached_b.get("telemetry_macro") or {}
+                auth_drift = _compute_flow_alpha_drift(
+                    direction=d_upper,
+                    spot_price=sim_spot,
+                    vwap=sim_vwap,
+                    gen_weighted_avg=float(b_gen.get("weighted_avg_chg_pct") or 0.0),
+                    gen_delta_15m=float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
+                    ad_ratio=float(b_mb.get("ad_ratio") or 1.0),
+                    fut_depth_imb=float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+                )
+
+                base_kw = dict(
                     spot=sim_spot,
                     strike=strike_val,
                     option_type=d_upper,
@@ -2275,8 +2623,13 @@ class TraderCockpit:
                     stop_loss_pct=sl_pct,
                     entry_bar=entry_bar,
                 )
+                mc0 = sim.simulate(**base_kw, alpha_drift=0.0)
+                mc_res = sim.simulate(**base_kw, alpha_drift=auth_drift) if abs(auth_drift) >= 0.002 else mc0
                 mc_eval = {
                     "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
+                    "ev_0drift_inr": round(float(mc0["expected_value_inr"]), 2),
+                    "alpha_drift_used": round(auth_drift, 4),
+                    "target_pct_used": tgt_pct,
                     "p_win_target": round(float(mc_res["p_win_target"]) * 100, 1),
                     "p_loss_hard_stop": round(float(mc_res["p_loss_hard_stop"]) * 100, 1),
                     "p_intrabar_wick_stop": round(float(mc_res["p_intrabar_wick_stop"]) * 100, 1),
@@ -2630,6 +2983,15 @@ class TraderCockpit:
             f"Top Varuma Candidates ({len(cands)}): " + ", ".join(f"{c['symbol']}({c.get('direction')},{c.get('conviction_score')})" for c in cands[:6]),
             f"Screener Top ({len(prep.get('screener', {}).get('top_candidates') or [])}): " + ", ".join(str(x.get('symbol')) for x in (prep.get('screener', {}).get('top_candidates') or [])[:6]),
         ]
+        dp = prep.get("dhan_pro") or {}
+        mv = dp.get("market_movers") or {}
+        if mv.get("gainers") or mv.get("losers"):
+            g_s = ", ".join(f"{x.get('symbol')}({x.get('chg_pct'):+}%)" for x in (mv.get("gainers") or [])[:4])
+            l_s = ", ".join(f"{x.get('symbol')}({x.get('chg_pct'):+}%)" for x in (mv.get("losers") or [])[:4])
+            lines.append(f"Dhan FNO Movers: Up=[{g_s}] | Down=[{l_s}]")
+        news = dp.get("news_headlines") or []
+        if news:
+            lines.append("Dhan News: " + " | ".join(str(n.get("title"))[:70] for n in news[:3]))
         return "\n".join(lines)
 
     @staticmethod
@@ -2638,16 +3000,29 @@ class TraderCockpit:
         dm = b["telemetry_macro"]
         mb = b["market_breadth"]
         ps = b["portfolio_summary"]
+        ad_d15 = mb.get("ad_delta_15m")
+        ad_tag = f" d15={ad_d15:+.2f}" if ad_d15 is not None else ""
+        ofi_val = dm.get("nifty_fut_ofi_z")
+        fut_imb = dm.get("dhan_fut_depth_imb")
+        ofi_s = f" | FutOFI={ofi_val}" if ofi_val is not None else ""
+        fimb_s = f" FutImb={fut_imb:+.2f}" if fut_imb is not None else ""
         lines = [
             f"=== TRADER BRIEFING ({s['hhmm_ist']} IST | {s['phase']} | EOD={s['eod_square_off_hhmm']}) ===",
-            f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']})",
+            f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']}{ad_tag}){ofi_s}{fimb_s}",
             f"Book: Open={ps['open_count']} | Unrealized=₹{ps['unrealized_pnl']} | Today Realized=₹{ps['today_realized_pnl']} | Triggers={ps['active_triggers']} | Alerts={ps['unread_alerts']}",
         ]
         gen = b.get("six_generals") or {}
         if gen.get("regime"):
+            d15 = gen.get("delta_15m_pct")
+            d15_s = f", d15m={d15:+.2f}% {gen.get('turning', '')}" if d15 is not None else ""
             lines.append(
-                f"6 Generals (~42% NIFTY): {gen.get('regime')} ({gen.get('weighted_avg_chg_pct', 0.0):+0.2f}% | VWAP: {gen.get('above_vwap_count')})"
+                f"6 Generals (~42% NIFTY): {gen.get('regime')} ({gen.get('weighted_avg_chg_pct', 0.0):+0.2f}% | VWAP: {gen.get('above_vwap_count')}{d15_s})"
             )
+        mfn = b.get("money_flowing_now") or {}
+        if mfn.get("flowing_in") or mfn.get("flowing_out"):
+            in_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_in") or []))
+            out_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_out") or []))
+            lines.append(f"FlowingNow: IN=[{in_s or '-'}] | OUT=[{out_s or '-'}]")
         sec = b.get("sector_heatmap") or {}
         if sec:
             sec_strs = [f"{k}: {v['bias']} ({v['avg_chg_pct']:+}%, ₹{v['turnover_cr']}Cr)" for k, v in sec.items()]

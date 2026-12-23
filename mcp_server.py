@@ -20,30 +20,32 @@ from typing import Any, Callable, Dict, Optional
 from fastmcp import FastMCP
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-EXECUTION_DIR = PROJECT_ROOT / "execution"
 REPO_ROOT = PROJECT_ROOT.parent
 
-for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
+for _p in (str(REPO_ROOT), str(PROJECT_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import armed_triggers  # noqa: E402
-import cio_helper  # noqa: E402
-import screener_bridge  # noqa: E402
-import session_context  # noqa: E402
-from trader_cockpit import TraderCockpit, check_alerts as _check_alerts_impl, get_cockpit  # noqa: E402
+import execution.trade.armed_triggers as armed_triggers  # noqa: E402
+import execution.cockpit.cio_helper as cio_helper  # noqa: E402
+import execution.data.screener_bridge as screener_bridge  # noqa: E402
+import execution.cockpit.session_context as session_context  # noqa: E402
+from execution.cockpit.trader_cockpit import TraderCockpit, check_alerts as _check_alerts_impl, get_cockpit  # noqa: E402
 
 _TRADER_INSTRUCTIONS = (
     "You are the Sole AI Trader and Master Decision-Maker for Indian F&O (Nifty, BankNifty, "
-    "and liquid F&O stocks). The Python backend (Cockpit + Guardian + Desk + Varuma + Coiled EMA + "
-    "Sensibull + Nuvama/GEX + NSE MCP + Screener :8776) is strictly your execution hand: it NEVER "
-    "takes autonomous entries or profit-taking exits. Follow the modular playbooks per phase: "
-    "`ai-docs/01_pre_market.md` (boot/morning prep), `ai-docs/02_trade_selection.md` (money flow, "
-    "setup audit, SL calibration, entry), and `ai-docs/03_trade_management.md` (active trades: "
-    "Scenario 1/2/3, patience vs exit, trailing guardrails). Use fast compact shortcuts "
-    "(`get_compact_radar`, `audit_sl_sizing`, `get_trade_pulse`, `get_eod_review`) in-session to "
-    "avoid heavy JSON overhead, `inspect_symbol` for deep chain/walls/GEX/friction, and "
-    "`authorize_entry` / `arm_trigger` / `manage_position` / `log_stand_aside` for all execution."
+    "and liquid F&O stocks). ONE GOAL: find where money is flowing now and where it will flow "
+    "in the next seconds or minutes — which sector, which name. The Python backend (Cockpit + "
+    "Guardian + Telemetry + Varuma + Coiled EMA + Sensibull + Nuvama/GEX + NSE MCP + Screener "
+    ":8776) is strictly your execution hand: it NEVER takes autonomous entries or profit-taking "
+    "exits. Do the internet jobs yourself (news, sector catalyst, global cues, why a name moved) "
+    "per `ai-docs/AGENT_DO_THIS.md`; do not wait for code to do them. Follow the playbooks per "
+    "phase: `ai-docs/01_pre_market.md` (boot/morning prep), `ai-docs/02_trade_selection.md` "
+    "(money flow, setup audit, SL calibration, entry), and `ai-docs/03_trade_management.md` "
+    "(active trades: Scenario 1/2/3, patience vs exit, trailing guardrails). Use fast compact "
+    "shortcuts (`get_compact_radar`, `audit_sl_sizing`, `get_trade_pulse`, `get_eod_review`) "
+    "in-session to avoid heavy JSON overhead, `inspect_symbol` for deep chain/walls/GEX/friction, "
+    "and `authorize_entry` / `arm_trigger` / `manage_position` / `log_stand_aside` for all execution."
 )
 
 mcp = FastMCP(name="ai-trader", instructions=_TRADER_INSTRUCTIONS)
@@ -89,7 +91,7 @@ def get_trading_authority() -> str:
 
 @mcp.tool
 def get_morning_prep(force_refresh_nse: bool = False) -> str:
-    """Fetches Desk morning_intel + daily_regime, Varuma pre-market delivery leaders, NSE Open Bell, and Screener cache."""
+    """Fetches Telemetry morning_intel + daily_regime, Varuma pre-market delivery leaders, NSE Open Bell, and Screener cache."""
     return _run_silent(_active_cockpit().build_morning_prep, force_refresh_nse=force_refresh_nse)
 
 
@@ -147,7 +149,7 @@ def authorize_entry(
 ) -> str:
     """
     Executes a Master-authorized single-leg or vertical debit-spread option trade.
-    Validates session clock, drawdown halt, Desk collision, E-4 delivery ban, live ask/spread, and risk cap.
+    Validates session clock, drawdown halt, Telemetry collision, E-4 delivery ban, live ask/spread, and risk cap.
     """
     return _run_silent(
         _active_cockpit().authorize_entry,
@@ -178,11 +180,13 @@ def arm_trigger(
     max_ask_price: Optional[float] = None,
     max_short_bid: Optional[float] = None,
     ttl_minutes: float = 45.0,
+    confirm_polls: int = 2,
     thesis: str = "",
 ) -> str:
     """
     Arms a persistent Guardian spot-barrier trigger ('GTE' or 'LTE'). Fires via authorize_entry
-    ONLY when spot crosses spot_trigger within max_ask_price / max_short_bid bounds before TTL expires.
+    ONLY when spot holds beyond spot_trigger across `confirm_polls` consecutive polls (default 2 = ~8s)
+    within max_ask_price / max_short_bid bounds before TTL expires.
     """
     return _run_silent(
         armed_triggers.arm_trigger,
@@ -199,6 +203,7 @@ def arm_trigger(
         spot_stop_loss=spot_stop_loss,
         target_option=target_option,
         ttl_minutes=ttl_minutes,
+        confirm_polls=confirm_polls,
         thesis=thesis,
     )
 

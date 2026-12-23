@@ -918,38 +918,41 @@ class DhanFeed:
             return list(hit[1])
 
         today_ist = dt.datetime.now(IST).date()
-        from_date = (today_ist - dt.timedelta(days=max(1, int(days)))).isoformat()
-        to_date = today_ist.isoformat()
+        start_date = today_ist - dt.timedelta(days=max(1, int(days)))
         instrument = "INDEX" if seg == "IDX_I" else "EQUITY"
-        resp = self._request(
-            "POST",
-            "/charts/intraday",
-            {
-                "securityId": sec_id,
-                "exchangeSegment": seg,
-                "instrument": instrument,
-                "interval": 5,
-                "oi": False,
-                "fromDate": from_date,
-                "toDate": to_date,
-            },
-        )
-        data = self._unwrap_data_dict(resp)
-        closes = data.get("close") or []
-        opens = data.get("open") or []
-        highs = data.get("high") or []
-        lows = data.get("low") or []
-        vols = data.get("volume") or []
-        tss = data.get("timestamp") or []
-        n = min(len(closes), len(tss))
-        bars: List[Dict[str, Any]] = []
-        for i in range(n):
-            c = float(closes[i] or 0.0)
-            if c <= 0:
-                continue
-            ts_iso = dt.datetime.fromtimestamp(float(tss[i]), IST).isoformat()
-            bars.append(
+
+        bars_by_ts: Dict[float, Dict[str, Any]] = {}
+        cur_end = today_ist
+        while cur_end > start_date:
+            cur_start = max(start_date, cur_end - dt.timedelta(days=80))
+            resp = self._request(
+                "POST",
+                "/charts/intraday",
                 {
+                    "securityId": sec_id,
+                    "exchangeSegment": seg,
+                    "instrument": instrument,
+                    "interval": 5,
+                    "oi": False,
+                    "fromDate": cur_start.isoformat(),
+                    "toDate": cur_end.isoformat(),
+                },
+            )
+            data = self._unwrap_data_dict(resp)
+            closes = data.get("close") or []
+            opens = data.get("open") or []
+            highs = data.get("high") or []
+            lows = data.get("low") or []
+            vols = data.get("volume") or []
+            tss = data.get("timestamp") or []
+            n = min(len(closes), len(tss))
+            for i in range(n):
+                c = float(closes[i] or 0.0)
+                ts_val = float(tss[i] or 0.0)
+                if c <= 0 or ts_val <= 0:
+                    continue
+                ts_iso = dt.datetime.fromtimestamp(ts_val, IST).isoformat()
+                bars_by_ts[ts_val] = {
                     "date": ts_iso,
                     "open": float(opens[i] if i < len(opens) and opens[i] else c),
                     "high": float(highs[i] if i < len(highs) and highs[i] else c),
@@ -957,10 +960,71 @@ class DhanFeed:
                     "close": c,
                     "volume": int(vols[i] if i < len(vols) and vols[i] else 0),
                 }
-            )
+            if cur_start <= start_date:
+                break
+            cur_end = cur_start - dt.timedelta(days=1)
+
+        bars = [bars_by_ts[k] for k in sorted(bars_by_ts.keys())]
         if bars:
             self._bars_cache[ck] = (now, bars)
         return bars
+
+    def fetch_market_movers(
+        self,
+        *,
+        exchange_segment: str = "NSE_EQ",
+        instrument: str = "EQUITY",
+        category: str = "OI_GAINERS",
+        universe: str = "FNO_STOCKS",
+        limit: int = 15,
+        expiry: Optional[str] = None,
+        cache_ttl_s: float = 45.0,
+    ) -> List[Dict[str, Any]]:
+        """Fetch Dhan Pro Market Movers (/v2/data/marketmovers), fail-safe empty list."""
+        if not self.is_configured():
+            return []
+        payload: Dict[str, Any] = {
+            "exchangeSegment": str(exchange_segment).upper(),
+            "instrument": [str(instrument).upper()] if isinstance(instrument, str) else list(instrument),
+            "category": str(category).upper(),
+            "limit": max(1, min(100, int(limit))),
+        }
+        if universe and str(instrument).upper() == "EQUITY":
+            payload["universe"] = str(universe).upper()
+        if expiry:
+            payload["expiry"] = str(expiry)
+        resp = self._request("POST", "/data/marketmovers", payload)
+        if not resp.get("ok"):
+            return []
+        body = resp.get("body") or {}
+        rows = body.get("data") if isinstance(body, dict) else []
+        return list(rows) if isinstance(rows, list) else []
+
+    def fetch_news_headlines(
+        self,
+        *,
+        categories: Sequence[str] = ("EQUITY_MARKETS", "INDIAN_ECONOMY", "GLOBAL_ECONOMY", "COMPANIES"),
+        limit: int = 10,
+        stock_security_ids: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch latest Dhan Pro News Headlines (/v2/data/newsheadline), fail-safe empty list."""
+        if not self.is_configured():
+            return []
+        sessions = self._iter_sessions()
+        cid = str(sessions[0]["client_id"]) if sessions else ""
+        payload: Dict[str, Any] = {
+            "dhanClientId": cid,
+            "categories": [str(c).upper() for c in (categories or ("ALL",))],
+            "limit": max(1, min(50, int(limit))),
+            "stockList": list(stock_security_ids or []),
+        }
+        resp = self._request("POST", "/data/newsheadline", payload)
+        if not resp.get("ok"):
+            return []
+        body = resp.get("body") or {}
+        data = self._unwrap_data_dict(resp) if isinstance(body, dict) else {}
+        latest = data.get("latestNews") or data.get("nextNews") or []
+        return list(latest) if isinstance(latest, list) else []
 
     def fetch_spot_and_option_chain_readonly(
         self,

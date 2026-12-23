@@ -17,7 +17,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 
 ## 5. Rules
 - **HARD** a code you cannot find here is a hard stop: report it, do not improvise.
-- **HARD** `execution/doc_drift.py --check` fails `selftest` if a code is missing here.
+- **HARD** `execution/tools/doc_drift.py --check` fails `selftest` if a code is missing here.
 - **NEVER** retry a rejected order more than once without reading its code.
 - **HARD** the table also carries emitted *labels* (`PRE_MARKET`, `IN_TRADE`, `LIVE_EXCHANGE`,
   `CATCH_UP`): they are reasons and tags, never a veto, and their row says so.
@@ -55,7 +55,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `CORRUPT_SAFE_MODE_FILE` | The SAFE MODE latch is unreadable. | Treat as latched; a human inspects and clears. |
 | `CROWDED_WITHOUT_WALL` | Position is crowded but no wall to trade against. | Stand aside; no entry without a wall. |
 | `DAILY_DRAWDOWN_HARD_HALT` | Combined realised + unrealised PnL hit the daily loss limit. | Stand aside for the day; no new entry, exits only. |
-| `DESK_COLLISION` | The symbol is open in Trader 2's book (collision firewall). | Do not trade it; pick another candidate. |
+| `TELEMETRY_COLLISION` | The symbol is open in Trader 2's book (collision firewall). | Do not trade it; pick another candidate. |
 | `DUPLICATE_OPEN_UNDERLYING` | That underlying already has an open trade. | Manage the open one; no second position. |
 | `EMPTY_UNIVERSE` | The scan returned no symbols. | Report the feed; do not fabricate candidates. |
 | `EXCEEDS_DEMAT_BUDGET` | Deploying this ticket would exceed the Demat budget. | Smaller lots or stand aside; never borrow the reserve. |
@@ -67,6 +67,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `FLOW_NO_LONGER_ARRIVING` | Flow has stopped. | If in trade: re-validate or exit; if flat: stand aside. |
 | `FLOW_STILL` | Institutional flow has not started. | Wait; do not force a breakout. |
 | `GRADUATED_TRAIL_VETO` | One trail step would close more of the gap than the cap allows. | Move the stop in smaller steps. |
+| `GUARDIAN_AUTO_TRAIL` | Deterministic upward stop-loss trail reason prefix emitted by Guardian. | None; protective stop moved up through broker validation. |
+| `GUARDIAN_AUTO_TRAIL_SL` | Alert: Guardian locked breakeven+friction or profit-tier protective stop upward. | Monitor runner; never widen or lower the raised stop. |
 | `GUARDIAN_HEARTBEAT_STALE` | The Guardian heartbeat is missing or older than 15 s. | Reduce-only until the heartbeat is fresh. |
 | `GUARDIAN_OPT_SL` | Guardian closed the option at its hard stop. | Accept the loss; no re-entry for 10–15 min. |
 | `GUARDIAN_SPOT_SL` | Guardian closed on the spot stop. | Accept the loss; re-audit before any retry. |
@@ -106,6 +108,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `MAX_CONCURRENT_POSITIONS` | The concurrent-position cap is reached. | No new entry; manage what is open. |
 | `MC_ENGINE_NOT_AVAILABLE` | The Monte Carlo engine is unavailable. | Treat EV as unknown; never invent a number. |
 | `MICROSTRUCTURE_ENTRY_VETO` | A trail would land inside the exact-entry dead-zone. | Keep the current stop; re-audit the spread. |
+| `MISSING_EXIT_QUOTE_FALLBACK` | Live quote dropped on exit/EOD; Guardian valued exit using last cached mark (or entry fallback). | Inspect alert and reconcile final broker fill before next entry. |
 | `MISSING_SYMBOL` | No symbol supplied. | Fix the call. |
 | `MISSING_SYMBOL_OR_CONTRACT` | Symbol or contract missing. | Fix the call. |
 | `NON_POSITIVE_INPUT` | A price or size input is not positive. | Re-read the live quote; never guess. |
@@ -173,6 +176,11 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `ZERO_DTE_ENTRY_CUTOFF` | A new 0-DTE index entry after 14:30 on expiry day. | No new 0-DTE entry; be flat by 14:55. |
 | `ZERO_PRICE_FOR` | A zero price came back for the contract. | Re-read the quote; no order. |
 | `ZERO_SHORT_BID_FOR` | A zero bid came back for the hedge leg. | No spread; re-read the quote. |
+| `BAD_SIDE` | Entry-placement tag: the side was not `CE` or `PE`; no distance was measured. | Journal tag only, it rejects nothing. Pass `CE`/`PE`. |
+| `EXTREME_IS_CURRENT_BAR` | Entry-placement tag: the leg extreme was set on the newest bar, so the push has not stopped. | Journal tag only, it rejects nothing. Read `entry_placement` in `02`; wait for the next bar. |
+| `NO_HISTORY` | Entry-placement tag: fewer than 2 bars of history, so the placement is `UNKNOWN`. | Journal tag only, it rejects nothing. Do not read a placement from a cold window. |
+| `NO_PRICE_OR_ATR` | Entry-placement tag: spot or ATR was missing, so the placement is `UNKNOWN`. | Journal tag only, it rejects nothing. Re-poll the snapshot. |
+| `ENTRY_PLACEMENT_LATE` | The entry sits past its leg extreme (`VETO_ENABLED` only, default off). | No entry at that price; wait for the next extreme or the retest. |
 
 ## 7. Output
 Every code above is written to `execution/runtime/alerts.jsonl` and/or the decision
@@ -188,8 +196,8 @@ The code is understood, the mandatory next step is taken, and the outcome is jou
 The phase doc named by `get_session_context`, or `08_safe_mode.md` for a latched fault.
 
 ## 11. Related
-`execution/doc_drift.py`, `execution/trader_cockpit.py`, `execution/guardian.py`,
-`execution/reconciler.py`.
+`execution/tools/doc_drift.py`, `execution/cockpit/trader_cockpit.py`, `execution/trade/guardian.py`,
+`execution/core/reconciler.py`.
 
 ---
 
@@ -209,7 +217,7 @@ debit spread into an undefined-risk position.
 ### THE RULES
 
 1. **Long (hedge) leg first. NEVER the short leg first**, for any structure. The long leg is
-   placed at `execution/broker_execution.py` (`LiveKiteExecutionBroker.execute_entry`), step 1.
+   placed at `execution/trade/broker_execution.py` (`LiveKiteExecutionBroker.execute_entry`), step 1.
 2. **Second leg is a marketable limit** inside the existing LPP clamp — never a market order.
    It may be re-priced at most `spread_legging_chase_steps` times **within**
    `spread_legging_window_seconds` in total. The chase steps **one ₹0.05 tick lower per attempt**;
@@ -263,5 +271,5 @@ debit spread into an undefined-risk position.
 ## Other failure modes
 
 Partial fills on single-leg entries, broker API outages, order rejections and duplicate commands
-are recorded in `ai-docs/audit/VERIFICATION.md` (Q39–Q48). Partial fills and rejection bursts are
+are recorded in `ai-docs/audit/OPEN_QUESTIONS.md`. Partial fills and rejection bursts are
 **open**: `ORDER_REJECTION_STREAK` is queued until broker rejections are alerted.

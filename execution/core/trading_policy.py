@@ -72,8 +72,8 @@ class TradingPolicy:
     guardian_auto_trail_friction_bps: float = 35.0
     guardian_auto_trail_chandelier: bool = True
     guardian_profit_lock_tiers: Tuple[Tuple[float, float], ...] = (
-        (0.12, 0.03),
-        (0.20, 0.08),
+        (0.15, 0.04),
+        (0.22, 0.10),
         (0.30, 0.18),
         (0.40, 0.28),
     )

@@ -102,8 +102,8 @@ active_trade_management:
     friction_cushion_bps: 35.0         # Extra ~0.35% above entry on breakeven lock to cover STT+brokerage
     chandelier_trail_enabled: true     # Also tighten upward under chandelier_max_sl when profit tiers advance
     profit_lock_tiers:
-      - [0.12, 0.03]   # +12% mark -> lock at least +3% above entry
-      - [0.20, 0.08]   # +20% mark -> lock at least +8%
+      - [0.15, 0.04]   # +15% mark -> lock at least +4% above entry (clears noise + friction)
+      - [0.22, 0.10]   # +22% mark -> lock at least +10% above entry
       - [0.30, 0.18]   # +30% mark -> lock at least +18%
       - [0.40, 0.28]   # +40% mark -> lock at least +28%
   scale_and_trail_engine:

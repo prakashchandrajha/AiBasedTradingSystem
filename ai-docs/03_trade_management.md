@@ -87,7 +87,7 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 
 `get_portfolio()` also returns:
 
-- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the daily limit (`daily_drawdown_hard_halt_pct` = `₹3,333.40` on `₹20,000` budget in `execution/strategy.yaml`). This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
+- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the daily limit (`daily_drawdown_hard_halt_pct` = `₹2,500.00` on `₹20,000` budget in `execution/strategy.yaml`). This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
 - **`portfolio_greeks`** — `net_delta`, `net_delta_inr_per_1pct`, `net_vega_inr_per_vol_pt`, `net_theta_inr_per_day`, and a `bias` (`LONG_DELTA` / `SHORT_DELTA` / `FLAT`), short hedge legs netted off.
   - Three "different" positions in the same direction are **one bet**. Check `net_delta_inr_per_1pct` before adding a fourth idea that is really the same idea; check `net_vega` before holding several long-premium positions into an IV-crush window; check `net_theta` to see the hourly rent the book pays for existing.
 

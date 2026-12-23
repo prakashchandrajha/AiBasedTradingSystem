@@ -1,7 +1,7 @@
 # 02 — TRADE SELECTION & ENTRY CALIBRATION
 
-**Universe:** **Indices** (`NIFTY`, `BANKNIFTY` in briefing; `FINNIFTY`, `MIDCPNIFTY` via `inspect_symbol`) + **~218 liquid NSE F&O stocks** (`NFO-OPT`).  
-**Instruments:** Long `CE`, Long `PE`, or Vertical Debit Spread (`short_contract`). Short selling / naked writing is blocked.
+**Universe:** **NSE-only Indices** (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`; **BSE `SENSEX` / `BFO` is NOT traded**) + **~218 liquid NSE F&O stocks** (`NFO-OPT`). During stock `E4_BAN` (`<= 4` trading days to stock expiry), `authorize_entry` blocks stock entries on nearest expiry — `NIFTY` (#1) and `BANKNIFTY` (#2) become the active instruments.  
+**Instruments:** Long `CE`, Long `PE`, or Vertical Debit Spread (`short_contract` — currently disabled via `spread_entry_enabled: false`). Short selling / naked writing is blocked.
 
 ---
 
@@ -44,15 +44,15 @@ or minutes — which sector, which name. The radar gives the numbers. You supply
 with your own web search and `nse_query` per `AGENT_DO_THIS.md`; never wait for code to
 classify a sector or read news.
 
-Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (130 KB JSON). Verify freshness, then check flow:
+Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (130 KB JSON). Verify freshness, then check flow (`FlowNow`, `5m`/`15m` flow deltas `d5`/`d15`, `OFI`/`Imb`, Pro `marketmovers`, `mc_ev_0drift_inr`):
 
 | Signal Field | Bullish (`CE`) | Bearish (`PE`) | Neutral / Skip |
 | :--- | :--- | :--- | :--- |
 | **`six_generals`** (`regime`, `above_vwap_count` as `n/8`) | `STRONG_INSTITUTIONAL_BULLISH` (`weighted_avg_chg_pct >= +0.35` **and** `>= 5` of 8 above VWAP) else `MILD_BULLISH_BIAS` (any `> 0`) | `STRONG_INSTITUTIONAL_BEARISH` (`<= -0.35` **and** `<= 3` above VWAP) else `MILD_BEARISH_BIAS` (`< 0`) | `NEUTRAL_CHOP` (exactly `0.00`) |
 | **`market_breadth.ad_ratio`** | `>= 1.3` | `<= 0.7` | `0.8 – 1.2` |
-| **`telemetry_macro`** *(only if `pulse_fresh == true`)* | `10.5 <= VIX <= 28`, positive `nifty_fut_ofi_z` / `aggressor_imb_z` | `10.5 <= VIX <= 28`, negative `nifty_fut_ofi_z` / `aggressor_imb_z` | `VIX < 10.5` or `ofi_z ~ 0` |
-| **If `pulse_fresh == false`** | Ignore stale `macro_regime` / `ofi_z`; lean on live `six_generals`, `ad_ratio`, `sector_heatmap`, `spot_l1_imb`. | Same — rely on Kite live quotes & NSE MCP. | — |
-| **`sector_heatmap` & `nse_sector_snapshot`** | Strong `% chg` + high `₹ Cr` turnover in leading sector | Weak `% chg` + distribution turnover | Chop across sectors |
+| **Flow & Orderflow (`d5`/`d15`, `OFI`, `Imb`)** | `FlowNow` rising (`d5 > 0`, `d15 > 0`), `10.5 <= VIX <= 28`, positive `nifty_fut_ofi_z` (or Dhan Futures L2 `OFI`/`Imb`) | `FlowNow` rising on short side or dropping (`d5 < 0`, `d15 < 0`), `10.5 <= VIX <= 28`, negative `ofi_z` / `OFI` | `VIX < 10.5`, `d15 ~ 0`, or `ofi_z ~ 0` |
+| **If `pulse_fresh == false`** | Ignore stale local `macro_regime`; lean on live `six_generals`, `ad_ratio`, `d5`/`d15`, Dhan Futures L2 `OFI`, `spot_l1_imb`, and NSE MCP. | Same — rely on Kite, Dhan Pro & NSE MCP. | — |
+| **`sector_heatmap` & `nse_sector_snapshot`** | Strong `% chg` + high `₹ Cr` turnover in leading sector (and Pro `marketmovers`) | Weak `% chg` + distribution turnover | Chop across sectors |
 
 - **Generals are 8, not 6:** `HDFCBANK, RELIANCE, ICICIBANK, INFY, TCS, BHARTIARTL, ITC, LT` with percent weights `11.54 / 9.12 / 7.91 / 5.82 / 3.98 / 3.85 / 3.78 / 3.65` = ≈ 49.65 % of NIFTY (the briefing label "6 Generals ~42 %" is a legacy string). The executed source is `trader_cockpit.generals_weights`; `strategy.yaml: macro_the_6_generals` now mirrors the same 8 names and weights, so either read agrees.
 
@@ -65,7 +65,7 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
     - `|chg_pct| >= 3.2 %` — `authorize_entry`.
     - `|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2` where `z_vwap = (spot - vwap) / max(6 × ATR_5m, 0.009 × spot)` — **σ units, ~6× finer than the ATR unit** (`technical_lens.py`); it is **reported only — `trader_cockpit`'s reject uses the coiled flag and `chg_pct`, not this one**.
     - Also reject `telemetry_open_symbols`, `screener.risk_bucket == "BLOCKED"`, `delivery_blocked == true` (`E-4`).
-  - **Sizing Discipline:** Stock 1-lot tickets above `tier_1_super_setup_budget_inr` or `max_single_trade_risk_inr` -> convert to **Vertical Debit Spread** (`short_contract`) or skip. *(In `LIVE` venue, entry is SEBI hedge-first: BUY the long leg, then SELL the short leg (reverse on exit) — so ensure margin headroom for the long leg first. If the short leg is rejected the broker immediately unwinds the long leg; if that unwind also fails it persists a naked-guarded trade (`OPENED_PARTIAL_NAKED_GUARDED`) for `stop_loss` cover. Never assume a spread is either fully on or fully off — check the status.)*
+  - **Sizing Discipline (`₹20,000` Live Budget):** Use `max_affordable_lots` and `friction_pct` from `inspect_symbol` so the ticket stays within `tier_1_super_setup_budget_inr` (`₹20,000`) and risk stays within `max_single_trade_risk_inr` (`₹2,500`, `max_concurrent_positions: 2`). Note `spread_entry_enabled` is currently **`false`** in `execution/strategy.yaml` — only single-leg `CE`/`PE` entries are permitted until spread legging is verified; skip setups whose single-leg risk exceeds `₹2,500`. *(When `spread_entry_enabled` is enabled later in `LIVE`, entry is SEBI hedge-first: BUY long leg, then SELL short leg.)*
 
 - **Entry Placement (where in the leg am I buying?) — `entry_placement.py`, LOG ONLY:**
   - `analyze_symbol_setup` now returns `entry_placement` with `verdict` (`AT_EXTREME` / `LATE` / `UNKNOWN`), `d_atr` (distance from the 30-min leg extreme, in ATR units), `max_distance_atr`, `bars_since_extreme`, `premium_at_extreme` and `overpay_pct`.
@@ -147,7 +147,7 @@ in the thesis TARGET line.
 
 ## 4. EXECUTION ACTION
 
-- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; `confirm_polls=2` requires two consecutive 4s confirmation polls to filter single-tick wicks). For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
+- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). On a `₹20k` book, fast scalp velocity target is typically `+₹1,500–₹2,000` into the next OI wall unless runner momentum holds. For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
 - **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(...)`.
 - **No clean edge / `LONG_GAMMA_PINNING` / Caution band:** `log_stand_aside(symbol=..., reason=...)`.
 

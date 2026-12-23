@@ -4,8 +4,8 @@
 Faults · any time; this doc outranks every phase doc while a fault is latched.
 
 ## Read first
-`AGENTS.md`, `ai-docs/04_execution_failures.md`, `execution/guardian.py`,
-`execution/reconciler.py`, `execution/safe_mode_control.py`.
+`AGENTS.md`, `ai-docs/04_execution_failures.md`, `execution/trade/guardian.py`,
+`execution/core/reconciler.py`, `execution/core/safe_mode_control.py`.
 
 ## Objective
 When a component dies, reduce risk and say so — never add new risk, never clear a latch
@@ -27,7 +27,7 @@ Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside 
 - **HARD** while the cooldown runs the router returns `NO_ENTRIES` with
   `SAFE_MODE_EXIT_COOLDOWN:<minutes>m`, and `authorize_entry` rejects with the same
   reason. Exits and `manage_position` stay open.
-- **NEVER** clear it automatically, on a timer, or "because the desk looks fine now".
+- **NEVER** clear it automatically, on a timer, or "because the telemetry looks fine now".
 - **NEVER** widen a stop, or add a position, while a component is unhealthy.
 
 ## Decision table
@@ -43,17 +43,18 @@ Forbidden: `authorize_entry`, `arm_trigger`, and clearing SAFE MODE from inside 
 ## Failure table
 | Failure | Detection | Automatic system action | Agent must do | How to exit |
 |---|---|---|---|---|
-| Desk daemon down | `desk_pulse_fresh == false` | Evidence pillar neutralised; no veto on its own | Lean on Kite + NSE MCP; smaller size or stand aside | Desk restarts → fresh pulse |
+| Local pulse unavailable | `pulse_fresh == false` | Evidence pillar neutralised; no veto on its own | Lean on Kite + NSE MCP; smaller size or stand aside | Kite feed returns → fresh pulse |
 | Screener extension down | `:8776` health probe fails | Uses cached intel; marks it stale | Do not treat cached intel as live; note the age | Extension reconnects |
 | NSE MCP down | `nse_query` errors | Kite facts still served; pre-open facts cached | Do not invent auction/OI facts; skip auction-dependent setups | NSE answers again |
 | Kite down | quote/position calls fail | Entries and exits fail closed, alerts appended | Stop new entries; report; do not guess prices | Kite answers and reconcile passes |
+| Dhan session or F&O inactive | `DHAN_FNO_SEGMENT_INACTIVE`, `DHAN_SESSION_INVALID` (`preflight` or `dhan_execution.py`) | Live entry blocked fail-closed; `17070` exit LPP falls back to marketable limit | Renew via `scripts/dhan_login.py` or stay `PAPER` until active | `preflight` confirms `fno_active=True` |
 | Guardian dead | heartbeat missing or > 15 s | Watchdog restarts it | Assume stops were unenforced in the gap; reconcile | Heartbeat fresh + reconcile passes |
 | Watchdog dead, Guardian alive | watchdog PID missing, heartbeat < 15 s | `WATCHDOG_DEAD` → `NO_ENTRIES`; nothing restarts Guardian, so exits still pass | Say so; treat the next Guardian crash as unenforced | Start both (`./run_trader.sh start`) | Both PIDs live |
 | Watchdog dead, heartbeat stale | watchdog PID missing, age > 15 s | `WATCHDOG_DEAD` + `GUARDIAN_HEARTBEAT_STALE` → `REDUCE_ONLY` | Assume stops were unenforced in the gap; reconcile | Both PIDs live and fresh |
 | Heartbeat stale | age > 15 s | Watchdog restart path | Reduce-only until fresh | Fresh heartbeat |
-| Price disagreement | Kite vs NSE/Desk skew > `price_source_max_skew_pct` | NOT IMPLEMENTED (QUEUED): no gate is built, `PRICE_SOURCE_DISAGREEMENT` is never emitted | Re-check both feeds; no order at a disputed price | Feeds agree |
+| Price disagreement | Kite vs NSE skew > `price_source_max_skew_pct` | NOT IMPLEMENTED (QUEUED): no gate is built, `PRICE_SOURCE_DISAGREEMENT` is never emitted | Re-check both feeds; no order at a disputed price | Feeds agree |
 | Reconciliation mismatch | ledger vs broker book differ | `RECONCILIATION_REQUIRED` blocks entries | Reconcile with the broker; do not clear it to trade | Books match |
-| Agent disconnect | no session update in the journal | NOT IMPLEMENTED (QUEUED): no disconnect detector is built; Guardian's own stop enforcement is real | On return: `06_agent_handover.md` in order | Handover done |
+| Agent disconnect | no session update in the journal | NOT IMPLEMENTED (QUEUED): no disconnect detector is built; Guardian's own stop enforcement is real | On return: `00_START_HERE.md` (Handover) in order | Handover done |
 | Rejection burst | 3 rejections in 10 min (queued) | NOT IMPLEMENTED (QUEUED): the `ORDER_REJECTION_STREAK` latch is not built | Stop retrying; fix the order policy | Human clear + cooldown |
 
 ## Output
@@ -73,8 +74,8 @@ Every component healthy, the book reconciled, the latch cleared by a human with 
 reason, and the 30-minute cooldown elapsed.
 
 ## Handover
-`06_agent_handover.md` for the full re-entry sequence, then the router's doc.
+`00_START_HERE.md` (Handover) for the full re-entry sequence, then the router's doc.
 
 ## Related
-`execution/guardian.py`, `execution/reconciler.py`, `execution/safe_mode_control.py`,
+`execution/trade/guardian.py`, `execution/core/reconciler.py`, `execution/core/safe_mode_control.py`,
 `run_trader.sh` (`start`, `stop`, `status`, `clear-safe-mode`).

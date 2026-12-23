@@ -1,66 +1,136 @@
-# 00 — START HERE (phase router)
+# 00 — START HERE (one page for the agent)
 
-Read `AGENTS.md` first. Then call MCP **`get_session_context()`** and open the doc it
-names. Do not pick a doc from the clock yourself: the router knows the safe-mode,
+Read `AGENTS.md` first. Then call MCP **`get_session_context()`** and open the one phase
+doc it names. Do not pick a doc from the clock yourself: the router knows the safe-mode,
 heartbeat, reconciliation and cooldown state the clock does not.
 
-## Phase router table
+## One goal
 
-| Phase | IST window | State trigger | Doc | Allowed | Forbidden | Exit when |
-|---|---|---|---|---|---|---|
-| Safe mode / fault | any | SAFE MODE latched, reconciliation required, heartbeats stale (> 15 s), watchdog dead (`NO_ENTRIES`, or `REDUCE_ONLY` if the heartbeat is stale too) | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger` | latch cleared by a human + 30-min cooldown elapsed |
-| Post-clear cooldown | any, flat | `cooldown_remaining_minutes > 0` after a SAFE MODE clear | `08_safe_mode.md` (`NO_ENTRIES`) | `get_session_context`, `manage_position` (EXIT), `check_alerts` | `authorize_entry`, `arm_trigger` | cooldown elapsed (30 min) |
-| Post-market | 15:15 → 08:30 | flat, market closed / weekend | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger` | next session pre-market |
-| Pre-market | 08:30 → 09:25 | entries not allowed yet, incl. opening quarantine | `01_pre_market.md` | `get_session_context`, `get_morning_prep`, `get_trading_authority`, `get_compact_radar`, `cancel_trigger` | `authorize_entry`, `arm_trigger` | 09:25 or an explicit open |
-| In-trade | 09:25 → 15:15 | ≥ 1 open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` | flat |
-| Closing | 14:40 → 15:15, 14:55 on expiry | open position, entries not allowed | `03_trade_management.md` (EXIT_ONLY) | `manage_position` (EXIT), `check_alerts` | `authorize_entry`, `arm_trigger` | flat |
-| Selection | 09:25 → 14:40 | flat, entries allowed | `02_trade_selection.md` | `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`, `arm_trigger`, `authorize_entry`, `log_stand_aside` | — | entry opened or stand-aside logged |
+**Where is money flowing now, and where will it flow in the next seconds or minutes?**
+Which sector, which name. Every report, scan and trade serves this one question.
+
+The project is your helper: it supplies live numbers, risk limits and safety. You do the
+internet jobs yourself (news, sector catalyst, global cues, why a stock moved). Read
+`ai-docs/AGENT_DO_THIS.md` for the split of work and the flow call format.
+
+## Phase map — what to do, when
+
+| Phase | IST window / trigger | Doc | You may do | You must not do |
+|---|---|---|---|---|
+| Pre-market | 08:30 → 09:25, or before the open | `01_pre_market.md` | `get_session_context`, `get_trading_authority`, `get_morning_prep`, `get_compact_radar`, `cancel_trigger`, `preflight` | `authorize_entry`, `arm_trigger`, `manage_position` |
+| Before trade / selection | 09:25 → 14:40, flat, entries allowed | `02_trade_selection.md` | `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`, `arm_trigger`, `authorize_entry`, `log_stand_aside` | Any entry without a written thesis |
+| In trade | 09:25 → 15:15, at least one open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` |
+| Closing | 14:40 → 15:15; 14:55 on expiry | `03_trade_management.md` (`EXIT_ONLY`) | `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger` |
+| Post-market | 15:15 → 08:30, flat | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger`, `manage_position` |
+| Safe mode / fault | any time | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger`, clearing the latch |
 
 The router returns `doc`, `mode` (`NORMAL` / `MANAGE_ONLY` / `EXIT_ONLY` /
 `REDUCE_ONLY`), `allowed_actions`, `forbidden_actions`, `reason`. Honour them.
+The router's `forbidden_actions` always win.
 
-## Doc index
+## Failure codes
 
-| Doc | Purpose |
-|---|---|
-| `01_pre_market.md` | Boot, system checks, pre-market institutional intel, session clock. |
-| `02_trade_selection.md` | Money flow, setup audit, SL calibration, entry or stand aside. |
-| `03_trade_management.md` | Hold / trail / partial / exit, position math, thesis invalidation. |
-| `04_execution_failures.md` | Every failure mode and every reason code → mandatory next step. |
-| `05_portfolio_risk.md` | Book risk, portfolio greeks, correlated bets, drawdown ladder. |
-| `06_agent_handover.md` | Joining mid-session: what to do, in order. |
-| `07_post_trade_review.md` | Session review, friction, hold times, filter quality. |
-| `08_safe_mode.md` | Every failure → detection, system action, agent action, exit. |
-| `09_live_deployment.md` | The only path from PAPER to LIVE, and its blockers. |
-| `10_decision_schema.md` | The written-thesis template, accepted and rejected examples. |
-| `11_tool_map.md` | Every MCP tool: what it does, what it costs, when to use it. |
-| `12_glossary.md` | Terms, reason codes, file names, units. |
-| `LESSONS.md` | Dated mistakes and the rule that prevents a repeat. |
-| `audit/OPEN_QUESTIONS.md` | Decisions and still-open questions. |
+Read `04_execution_failures.md` **before any order, trigger or management call**. Every
+code the code emits is in its reason-code table. A code missing there is a hard stop:
+report it, do not improvise. `./run_trader.sh selftest` fails on doc drift.
 
-## Read budget — which doc, when, and never in bulk
+## Handover — joining a live session
 
-One phase doc per phase: the one `get_session_context()` returns. The table above and the
-index below are **lookup**, not a reading list — never open the 12 phase docs in one pass.
+0. Check the clocks: `./run_trader.sh status` and the last line of
+   `execution/runtime/session_clock.log`. Fix a stopped clock before trading
+   (`AGENT_DO_THIS.md` §5).
+1. `get_session_context` — which doc, which mode, what is forbidden.
+2. Read today's journal `ai-docs/journal/YYYY-MM-DD.md`.
+3. `get_portfolio` + `check_alerts` — reconcile ledger and broker book.
+4. Re-validate every open thesis with `inspect_symbol` and `get_trade_pulse`.
+5. Only then `manage_position`.
+6. New entries only through `02_trade_selection.md`.
 
-| Situation | Open exactly this | Do **not** open |
+Write one line to today's journal: `HANDOVER: took over at HH:MM, N positions,
+thesis re-validated / invalidated per trade`.
+If the thesis is missing from the journal, treat the position as unowned: re-derive it or
+exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms entries.
+
+## Tool map — cheapest tool for the question
+
+| Question | Use | Never |
 |---|---|---|
-| Any order, trigger, rejection or fault code | `04_execution_failures.md` (always, first) | — |
-| A word, code or unit is unclear | `12_glossary.md` | the phase doc again |
-| About to repeat something already done | `LESSONS.md` | guessing from memory |
-| Considering a 2nd / 3rd position | `05_portfolio_risk.md` | sizing from the first trade's numbers |
-| Brought in mid-session | `06_agent_handover.md` | replaying pre-market docs |
-| Writing the entry thesis or a stand-aside | `10_decision_schema.md` | free-form prose |
-| A tool's cost or behaviour is unknown | `11_tool_map.md` | trial-and-error calls |
-| Owner asks about PAPER → LIVE | `09_live_deployment.md` | anything else |
-| Desk/connector seam question | `audit/desk_seam.md` | re-deriving the pin design |
-| End of day | `07_post_trade_review.md` → `audit/OPEN_QUESTIONS.md` | editing old journal entries |
+| Which doc now? | `get_session_context` | Guess from the clock |
+| Can I enter? | `authorize_entry` | A direct order path |
+| What is open? | `get_portfolio` | The session's memory |
+| Is the stop still right? | `get_trade_pulse`, `audit_sl_sizing` | Editing the stop by hand |
+| Full picture? | `get_briefing` once | Looping it in a fast session |
+| Money flow + candidates | `get_compact_radar` | `get_briefing` every cycle |
+| One candidate deep audit | `inspect_symbol` | A second full briefing |
+| Fundamental context | `query_screener` | NSE for data Kite already gives |
+| Wait for a level | `arm_trigger` | Naked watching without a trigger |
+| Log a no-trade | `log_stand_aside` | Silence |
 
-The other two docs are reference and are read *by section*, never whole: `audit/*.md` and
-`ai-docs/journal/<date>.md`.
+| Tool | What it does | Cost | Use when |
+|---|---|---|---|
+| `get_session_context` | Phase doc, mode, allowed/forbidden actions, safe mode, heartbeats, flags, cooldown, clocks | Tiny | Start of session and after any phase change |
+| `get_trading_authority` | Authority contract, venue, budget and caps, session clock, Guardian rules | Small | Pre-market and before sizing |
+| `get_morning_prep` | Local telemetry pulse + regime, Varuma delivery leaders, NSE open bell, Screener cache, Dhan news | Medium (NSE on force) | 09:00–09:14, once |
+| `get_briefing` | Breadth + top-N deep synthesis | Heavy (≈130 KB) | Once for a full picture |
+| `get_compact_radar` | ~20-line money flow (`FlowNow`, `d5`/`d15`, Dhan `OFI`/`Imb`, Pro movers, `mc_ev_0drift_inr`) | Light | Every selection cycle |
+| `inspect_symbol` | Full chain, walls, GEX, friction, MC proxy for one symbol | Medium | Deep audit of one candidate |
+| `query_screener` | Screener cache, company page or screen | Medium | Fundamental context |
+| Web search (your own tool) | Sector news, catalyst, global cues, why a name moved, FII/DII (StockEdge) | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
+| `audit_sl_sizing` | ATR-synced option SL, risk cap, spread alternative | Light | Before every entry |
+| `authorize_entry` | The only entry path: every gate, then routing | Medium | A ready entry |
+| `arm_trigger` | Persistent spot barrier that fires `authorize_entry` | Light | Waiting for a level |
+| `cancel_trigger` | Cancels armed triggers | Light | 14:40, or a regime flip |
+| `list_triggers` | Lists armed triggers | Light | Before arming or cancelling |
+| `manage_position` | `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, `EXIT` | Medium | Every open position |
+| `get_trade_pulse` | Compact in-trade monitoring + position math | Light | Every 2–4 min in trade |
+| `get_portfolio` | MTM, book risk, portfolio greeks, decisions | Medium | Before any new risk |
+| `check_alerts` | Guardian/execution alerts | Light | After any fill, stop or fault |
+| `log_stand_aside` | Journals an explicit no-trade decision | Tiny | Whenever you skip |
+| `nse_query` | Official NSE MCP passthrough | Medium | Only facts nothing else supplies |
+| `get_eod_review` | Post-market review | Medium | After 15:15 |
+
+## Terms — short glossary
+
+| Term | Meaning |
+|---|---|
+| **0-DTE** | A contract expiring today; fastest gamma, and the 14:55 flat rule. |
+| **ATR cushion** | Move the mark must make before a trail/breakeven is allowed (`atr_trail_multiple`). |
+| **arm (trigger)** | Persist a spot barrier that later fires `authorize_entry`; it has a TTL. |
+| **book risk** | Sum of every open trade's remaining loss at its **current** stop. |
+| **CAS** | SEBI's 2026 close-auction settlement change; moves the square-off clock. |
+| **combined daily P&L** | Realised today + unrealised at the executable bid; the halt uses this. |
+| **cooldown** | 30-minute entry block after two losses, and after a SAFE MODE clear. |
+| **Local telemetry** | Macro regime, VIX and open symbols from our own Kite feed and ledger. |
+| **E-4 / E-5** | Physical-delivery protection for stock options: no entries inside 4 days, exit by 15:10 at 5. |
+| **friction** | STT + NSE + stamp + brokerage + GST for the round trip, in ₹. |
+| **generals (8)** | HDFCBANK, RELIANCE, ICICIBANK, INFY, TCS, BHARTIARTL, ITC, LT. |
+| **IVR** | Implied-volatility percentile (`regime_router`). Returns `IVR_UNKNOWN` until ≥60 sessions are cached via `./run_trader.sh dhan-iv-backfill` (`dhan_feed.py`). |
+| **legging** | Placing the two legs of a spread; long leg first, hedge leg chased ≤2 times in ≤10 s. |
+| **LPP** | NSE's limit price protection band; marketable limits stay inside it. |
+| **mark** | The price a decision uses: bid for holds/exits, ask for entries. |
+| **MWPL** | Market-wide position limit; blocked at 85 % (`fut_eq_mwpl_ban_buffer`). |
+| **NRML** | Overnight product; required for F&O and hedge margin. |
+| **RECONCILIATION_REQUIRED** | Latch: ledger and broker book disagree; no new entries. |
+| **SAFE MODE** | Latch: a component is unhealthy; every new entry and trigger is rejected. |
+| **SL-L / SL-M** | Exchange stop-limit / stop-market. `SL-L` is used, `SL-M` is blocked for index options. |
+| **thesis** | The written decision schema in `02_trade_selection.md`: setup, evidence, invalidation, target, hold. |
+| **ticket** | Premium × quantity for one trade, in ₹. |
+| **VWAP** | Volume-weighted average price; the flow reference. |
+| **NSE-only universe** | Indices (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`) + ~218 NFO stocks; BSE `SENSEX` is **not** traded. |
+
+Every code the code emits is listed in `ai-docs/04_execution_failures.md` with its meaning
+and the mandatory next step.
+
+## Read budget
+
+One phase doc per phase: the one `get_session_context()` returns. Never open all docs in
+one pass. Use the phase map above, `04_execution_failures.md` for a code, and this page
+for handover, tools and terms.
 
 ## Non-negotiables
 
-- PAPER only. `authorize_entry` is the only entry path.
-- `ai-docs/04_execution_failures.md` is read before any order call.
-- A reason code missing from that doc fails `./run_trader.sh selftest`.
+- Venue follows `execution/strategy.yaml: target_venue` (`PAPER` unless flipped to `LIVE` by the owner after `08:45 IST` preflight). Never read raw `.env` credentials.
+- `authorize_entry` is the only entry path. `arm_trigger` is the only waiting path.
+- Never widen or lower a stop. Never add to a losing position. Never move risk numbers.
+- `ai-docs/04_execution_failures.md` is read before any order or trigger call.
+- Journal every decision: `get_session_context` first, then `log_stand_aside` or the order call.

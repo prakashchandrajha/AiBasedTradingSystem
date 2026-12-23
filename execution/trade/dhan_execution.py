@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""Live DhanHQ v2 Real-Money Execution Broker (Trading API + SEBI SL-L + Reconciler)."""
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from execution.core.trading_policy import TradingPolicy, get_trading_policy
+from execution.data.dhan_feed import DhanFeed
+from execution.data.live_kite_feed import LiveKiteFeed
+from execution.trade.broker_execution import (
+    BaseExecutionBroker,
+    ComplianceGuard,
+    LiveKiteExecutionBroker,
+    resolve_trade_mark_from_quotes,
+    round_nse_tick,
+)
+from execution.trade.paper_ledger import AIPaperLedger
+
+
+_DHAN_SUCCESS_STATUSES = {"TRADED", "FILLED", "COMPLETE", "PART_TRADED"}
+_DHAN_TERMINAL_FAIL_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED"}
+_DHAN_ACTIVE_STATUSES = {"PENDING", "TRANSIT", "PART_TRADED"}
+_MONTH_ABBR = ("", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _dhan_const(client: Any, attr: str, default: str) -> str:
+    val = getattr(client, attr, None) if client is not None else None
+    return str(val) if val else default
+
+
+def _extract_data_dict(resp: Any) -> Dict[str, Any]:
+    if not isinstance(resp, dict):
+        return {}
+    data = resp.get("data")
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0]
+    return resp
+
+
+def _is_dhan_ok(resp: Any) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    status = str(resp.get("status") or "").strip().lower()
+    return status in ("success", "ok", "") and "errorCode" not in _extract_data_dict(resp)
+
+
+def _format_meta_as_kite_symbol(meta: Dict[str, Any]) -> str:
+    """Formats Dhan scrip metadata back to canonical NSE F&O symbol."""
+    underlying = str(meta.get("underlying") or "").upper()
+    opt_type = str(meta.get("option_type") or "").upper()
+    exp = str(meta.get("expiry") or "")
+    strike = meta.get("strike")
+    if underlying and exp and opt_type in ("CE", "PE") and strike is not None:
+        parts = exp.split("-")
+        if len(parts) == 3:
+            yy = parts[0][-2:]
+            mm = int(parts[1])
+            dd = int(parts[2])
+            strike_str = str(int(strike)) if float(strike).is_integer() else f"{float(strike):g}"
+            # Weekly/date code fallback (standard NSE weekly/monthly symbol)
+            if 1 <= mm <= 12:
+                mon = _MONTH_ABBR[mm]
+                if underlying in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") and dd <= 24:
+                    m_code = str(mm) if mm <= 9 else {10: "O", 11: "N", 12: "D"}[mm]
+                    return f"{underlying}{yy}{m_code}{dd:02d}{strike_str}{opt_type}"
+                return f"{underlying}{yy}{mon}{strike_str}{opt_type}"
+    return str(meta.get("trading_symbol") or underlying).upper()
+
+
+class LiveDhanExecutionBroker(BaseExecutionBroker):
+    """
+    Live Real-Money Execution Broker via DhanHQ v2 API (`dhanhq`).
+
+    Invariants (shared PAPER/LIVE parity):
+    - Fail-closed pre-flight check that `activeSegment` includes Derivatives (`D`).
+    - Places LPP-clamped Marketable Limit orders (never naked entry MARKET orders).
+    - Immediately places a resting SEBI-compliant `SL-L` catastrophe stop on single-leg entries,
+      modifies it monotonically on `TRAIL_SL` and `PARTIAL_BOOK`, and checks/cancels it before exit
+      to prevent double-sell shorting.
+    - Uses `correlationId` lookup + cancel-race inspection on ambiguous timeouts.
+    - Implements `get_open_positions()` so `reconciler.py` compares SQLite against live Dhan `/v2/positions`.
+    """
+
+    is_paper_broker: bool = False
+
+    def __init__(
+        self,
+        ledger: Optional[AIPaperLedger] = None,
+        feed: Optional[LiveKiteFeed] = None,
+        dhan_feed: Optional[DhanFeed] = None,
+        policy: Optional[TradingPolicy] = None,
+        compliance: Optional[ComplianceGuard] = None,
+        dhan_client: Optional[Any] = None,
+        poll_attempts: int = 12,
+        poll_interval_seconds: float = 0.15,
+    ) -> None:
+        self.ledger = ledger or AIPaperLedger()
+        self.feed = feed or LiveKiteFeed()
+        self.dhan_feed = dhan_feed or DhanFeed()
+        self.policy = policy or get_trading_policy()
+        self.compliance = compliance or ComplianceGuard(
+            max_ops_per_sec=float(getattr(self.policy, "max_ops_per_sec", 8.0))
+        )
+        self._explicit_dhan = dhan_client
+        self._cached_creds: Optional[Tuple[str, str]] = None
+        self._cached_client: Optional[Any] = None
+        self.poll_attempts = max(1, int(poll_attempts))
+        self.poll_interval_seconds = max(0.0, float(poll_interval_seconds))
+
+    def get_mode(self) -> str:
+        return "LIVE"
+
+    def _get_dhan(self) -> Any:
+        if self._explicit_dhan is not None:
+            return self._explicit_dhan
+
+        prof = self.dhan_feed.fetch_profile(cache_ttl_s=15.0)
+        if not prof:
+            raise RuntimeError("DHAN_SESSION_INVALID: /v2/profile unavailable or token rejected")
+        if not bool(prof.get("fno_active")):
+            raise RuntimeError(
+                f"DHAN_FNO_SEGMENT_INACTIVE: activeSegment={prof.get('active_segment_raw')!r} lacks Derivatives (D)"
+            )
+
+        sessions = self.dhan_feed._iter_sessions()
+        if not sessions:
+            raise RuntimeError("DHAN_SESSION_MISSING: no client_id/access_token available")
+        cid = str(sessions[0]["client_id"])
+        tok = str(sessions[0]["access_token"])
+        if self._cached_client is not None and self._cached_creds == (cid, tok):
+            return self._cached_client
+
+        from dhanhq import DhanContext, dhanhq  # type: ignore
+
+        ctx = DhanContext(cid, tok)
+        client = dhanhq(ctx)
+        self._cached_creds = (cid, tok)
+        self._cached_client = client
+        return client
+
+    def _resolve_product(self, dhan: Any) -> str:
+        pref = str(getattr(self.policy, "exchange_product", "NRML") or "NRML").upper()
+        if pref == "NRML":
+            return _dhan_const(dhan, "MARGIN", "MARGIN")
+        return _dhan_const(dhan, "INTRA", "INTRA")
+
+    @staticmethod
+    def _extract_order_id(resp: Any) -> str:
+        data = _extract_data_dict(resp)
+        oid = data.get("orderId") or data.get("order_id") or ""
+        return str(oid).strip()
+
+    @staticmethod
+    def _extract_order_status(info: Any) -> str:
+        data = _extract_data_dict(info)
+        return str(data.get("orderStatus") or data.get("status") or "UNKNOWN").upper().strip()
+
+    @staticmethod
+    def _extract_fill_price(info: Any, fallback: float) -> float:
+        data = _extract_data_dict(info)
+        for key in ("averageTradedPrice", "tradedPrice", "average_price", "price"):
+            try:
+                px = float(data.get(key) or 0.0)
+                if px > 0.0:
+                    return round(px, 2)
+            except (TypeError, ValueError):
+                continue
+        return round(float(fallback), 2)
+
+    @staticmethod
+    def _extract_filled_qty(info: Any, default_qty: int) -> int:
+        data = _extract_data_dict(info)
+        for key in ("filledQty", "tradedQty", "filled_quantity"):
+            if key in data and data.get(key) is not None:
+                try:
+                    return max(0, int(data.get(key) or 0))
+                except (TypeError, ValueError):
+                    pass
+        st = str(data.get("orderStatus") or data.get("status") or "").upper()
+        if st in _DHAN_SUCCESS_STATUSES:
+            try:
+                q = int(data.get("quantity") or default_qty)
+                return max(0, q)
+            except (TypeError, ValueError):
+                return default_qty
+        return 0
+
+    def _query_order(self, dhan: Any, order_id: str, corr_tag: str) -> Dict[str, Any]:
+        if order_id and hasattr(dhan, "get_order_by_id"):
+            try:
+                resp = dhan.get_order_by_id(order_id)
+                data = _extract_data_dict(resp)
+                if data:
+                    return data
+            except Exception:
+                pass
+        if corr_tag and hasattr(dhan, "get_order_by_correlationID"):
+            try:
+                resp = dhan.get_order_by_correlationID(corr_tag)
+                data = _extract_data_dict(resp)
+                if data:
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _poll_order(
+        self, dhan: Any, order_id: str, corr_tag: str, expected_qty: int
+    ) -> Tuple[str, Dict[str, Any]]:
+        latest: Dict[str, Any] = {}
+        status = "UNKNOWN"
+        for idx in range(self.poll_attempts):
+            latest = self._query_order(dhan, order_id, corr_tag)
+            status = self._extract_order_status(latest)
+            if status in _DHAN_SUCCESS_STATUSES or status in _DHAN_TERMINAL_FAIL_STATUSES:
+                return status, latest
+            if idx + 1 < self.poll_attempts and self.poll_interval_seconds > 0:
+                time.sleep(self.poll_interval_seconds)
+        return status, latest
+
+    def _cancel_and_recheck(
+        self, dhan: Any, order_id: str, corr_tag: str, expected_qty: int
+    ) -> Tuple[str, Dict[str, Any]]:
+        if order_id and hasattr(dhan, "cancel_order"):
+            try:
+                self.compliance.acquire()
+                dhan.cancel_order(order_id)
+            except Exception:
+                pass
+        info = self._query_order(dhan, order_id, corr_tag)
+        return self._extract_order_status(info), info
+
+    def _clamp_dhan_exit_qty(
+        self, dhan: Any, sec_id: str, desired_qty: int, expected_side: str = "LONG"
+    ) -> int:
+        if not hasattr(dhan, "get_positions"):
+            return desired_qty
+        try:
+            resp = dhan.get_positions()
+            rows = resp.get("data") if isinstance(resp, dict) else resp
+            if not isinstance(rows, list):
+                return desired_qty
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("securityId") or "").strip() == str(sec_id):
+                    nq = int(row.get("netQty") or 0)
+                    if expected_side == "LONG":
+                        return max(0, min(desired_qty, nq)) if nq > 0 else 0
+                    return max(0, min(desired_qty, abs(nq))) if nq < 0 else 0
+            # Explicit position list returned, symbol not held (netQty == 0)
+            return 0
+        except Exception:
+            return desired_qty
+
+    def _place_protected_limit(
+        self,
+        dhan: Any,
+        tradingsymbol: str,
+        trans_type: str,
+        quantity: int,
+        ref_price: float = 0.0,
+        slippage_pct: float = 0.02,
+        allow_market_exit_recovery: bool = True,
+        validity: str = "DAY",
+    ) -> Tuple[str, float, int]:
+        """Places LPP-clamped marketable Limit order (with MARKET exit recovery on Error 17070)."""
+        sec_id, exch_seg = self.dhan_feed.resolve_contract(tradingsymbol)
+        product = self._resolve_product(dhan)
+        txn = _dhan_const(dhan, trans_type.upper(), trans_type.upper())
+        seg = _dhan_const(dhan, exch_seg, exch_seg)
+        val = _dhan_const(dhan, validity.upper(), validity.upper())
+
+        has_limit = float(ref_price or 0.0) > 0.0
+        if has_limit:
+            raw_lim = (
+                round_nse_tick(ref_price * (1.0 + slippage_pct))
+                if txn == _dhan_const(dhan, "BUY", "BUY")
+                else round_nse_tick(max(0.05, ref_price * (1.0 - slippage_pct)))
+            )
+            limit_px = self.compliance.clamp_limit_price(raw_lim, ref_price, trans_type)
+            otype = _dhan_const(dhan, "LIMIT", "LIMIT")
+        else:
+            limit_px = 0.0
+            otype = _dhan_const(dhan, "MARKET", "MARKET")
+
+        corr_tag = f"AI{uuid.uuid4().hex[:14].upper()}"
+        self.compliance.acquire()
+        resp = dhan.place_order(
+            security_id=sec_id,
+            exchange_segment=seg,
+            transaction_type=txn,
+            quantity=int(quantity),
+            order_type=otype,
+            product_type=product,
+            price=float(limit_px),
+            trigger_price=0.0,
+            validity=val,
+            tag=corr_tag,
+        )
+
+        # Retry SELL exit as MARKET if broker rejected LPP band (Error 17070 / 2231)
+        if not _is_dhan_ok(resp):
+            err_msg = str(_extract_data_dict(resp).get("errorMessage") or resp)
+            if (
+                has_limit
+                and trans_type.upper() == "SELL"
+                and allow_market_exit_recovery
+                and self.compliance.is_lpp_rejection(err_msg)
+            ):
+                self.compliance.lpp_recoveries += 1
+                corr_tag = f"AI{uuid.uuid4().hex[:14].upper()}"
+                self.compliance.acquire()
+                resp = dhan.place_order(
+                    security_id=sec_id,
+                    exchange_segment=seg,
+                    transaction_type=txn,
+                    quantity=int(quantity),
+                    order_type=_dhan_const(dhan, "MARKET", "MARKET"),
+                    product_type=product,
+                    price=0.0,
+                    trigger_price=0.0,
+                    validity="DAY",
+                    tag=corr_tag,
+                )
+            if not _is_dhan_ok(resp):
+                # Recover via correlationId before declaring rejection in case of ambiguous gateway ack
+                info = self._query_order(dhan, "", corr_tag)
+                st = self._extract_order_status(info)
+                if st in _DHAN_SUCCESS_STATUSES:
+                    oid = self._extract_order_id(info) or corr_tag
+                    return (
+                        oid,
+                        self._extract_fill_price(info, ref_price),
+                        self._extract_filled_qty(info, int(quantity)) or int(quantity),
+                    )
+                raise RuntimeError(f"Dhan order rejected for {tradingsymbol}: {resp}")
+
+        order_id = self._extract_order_id(resp)
+        st, info = self._poll_order(dhan, order_id, corr_tag, int(quantity))
+        resolved_oid = order_id or self._extract_order_id(info) or corr_tag
+        filled_qty = self._extract_filled_qty(info, int(quantity))
+
+        if st in _DHAN_SUCCESS_STATUSES and filled_qty > 0:
+            return resolved_oid, self._extract_fill_price(info, ref_price), filled_qty
+
+        if st in _DHAN_TERMINAL_FAIL_STATUSES:
+            if filled_qty > 0:
+                return resolved_oid, self._extract_fill_price(info, ref_price), filled_qty
+            reason = _extract_data_dict(info).get("omsErrorDescription") or st
+            raise RuntimeError(f"Dhan order {resolved_oid} {st}: {reason}")
+
+        # Still pending/unknown after poll window: cancel safely and verify cancel didn't race a fill
+        final_st, final_info = self._cancel_and_recheck(dhan, order_id, corr_tag, int(quantity))
+        final_filled = self._extract_filled_qty(final_info, int(quantity))
+        if final_st in _DHAN_SUCCESS_STATUSES or final_filled > 0:
+            return resolved_oid, self._extract_fill_price(final_info, ref_price), final_filled or int(quantity)
+        raise RuntimeError(f"Dhan order {resolved_oid} timed out unfilled (status={final_st})")
+
+    def _place_catastrophe_sl_l(
+        self,
+        dhan: Any,
+        tradingsymbol: str,
+        quantity: int,
+        trigger_price: float,
+    ) -> Optional[str]:
+        """Places a SEBI-compliant resting SELL SL-L order protecting against process/feed failure."""
+        if quantity <= 0 or trigger_price <= 0:
+            return None
+        try:
+            sec_id, exch_seg = self.dhan_feed.resolve_contract(tradingsymbol)
+            trig = round_nse_tick(float(trigger_price))
+            lim = round_nse_tick(max(0.05, trig * 0.90))
+            if trig > 0.05 and lim >= trig:
+                lim = round_nse_tick(trig - 0.05)
+            sl_tag = f"SL{uuid.uuid4().hex[:14].upper()}"
+            self.compliance.acquire()
+            resp = dhan.place_order(
+                security_id=sec_id,
+                exchange_segment=_dhan_const(dhan, exch_seg, exch_seg),
+                transaction_type=_dhan_const(dhan, "SELL", "SELL"),
+                quantity=int(quantity),
+                order_type=_dhan_const(dhan, "SL", "SL"),
+                product_type=self._resolve_product(dhan),
+                price=float(lim),
+                trigger_price=float(trig),
+                validity=_dhan_const(dhan, "DAY", "DAY"),
+                tag=sl_tag,
+            )
+            if _is_dhan_ok(resp):
+                return self._extract_order_id(resp) or None
+        except Exception:
+            pass
+        return None
+
+    def _modify_catastrophe_sl_l(
+        self,
+        dhan: Any,
+        sl_order_id: str,
+        quantity: int,
+        new_trigger_price: float,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Modifies resting SL-L order; returns ('ALREADY_TRADED', info) if it already filled."""
+        if not sl_order_id:
+            return "NO_ORDER", None
+        info = self._query_order(dhan, sl_order_id, "")
+        if self._extract_order_status(info) in _DHAN_SUCCESS_STATUSES:
+            return "ALREADY_TRADED", info
+        trig = round_nse_tick(float(new_trigger_price))
+        lim = round_nse_tick(max(0.05, trig * 0.90))
+        if trig > 0.05 and lim >= trig:
+            lim = round_nse_tick(trig - 0.05)
+        try:
+            self.compliance.acquire()
+            resp = dhan.modify_order(
+                order_id=str(sl_order_id),
+                order_type=_dhan_const(dhan, "SL", "SL"),
+                leg_name="ENTRY_LEG",
+                quantity=int(quantity),
+                price=float(lim),
+                trigger_price=float(trig),
+                disclosed_quantity=0,
+                validity=_dhan_const(dhan, "DAY", "DAY"),
+            )
+            return ("MODIFIED", _extract_data_dict(resp)) if _is_dhan_ok(resp) else ("FAILED", _extract_data_dict(resp))
+        except Exception as exc:
+            return "FAILED", {"error": str(exc)}
+
+    def _cancel_sl_before_exit(
+        self, dhan: Any, sl_order_id: Optional[str], fallback_px: float
+    ) -> Tuple[bool, Optional[str], float]:
+        """Checks/cancels resting SL-L before market exit. Returns (already_traded, oid, fill_px)."""
+        if not sl_order_id:
+            return False, None, fallback_px
+        info = self._query_order(dhan, sl_order_id, "")
+        if self._extract_order_status(info) in _DHAN_SUCCESS_STATUSES:
+            return True, str(sl_order_id), self._extract_fill_price(info, fallback_px)
+        if hasattr(dhan, "cancel_order"):
+            try:
+                self.compliance.acquire()
+                dhan.cancel_order(str(sl_order_id))
+            except Exception:
+                pass
+        # Re-verify after cancel in case execution raced with cancel
+        post = self._query_order(dhan, sl_order_id, "")
+        if self._extract_order_status(post) in _DHAN_SUCCESS_STATUSES:
+            return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
+        return False, None, fallback_px
+
+    def _place_second_leg_with_chase(
+        self,
+        dhan: Any,
+        short_tsym: str,
+        contract: str,
+        qty: int,
+        ref_price: float,
+        long_fill_px: float,
+    ) -> Dict[str, Any]:
+        max_steps = max(0, int(getattr(self.policy, "spread_legging_chase_steps", 2)))
+        window_s = max(1.0, float(getattr(self.policy, "spread_legging_window_seconds", 10.0)))
+        deadline = time.monotonic() + window_s
+
+        filled_so_far = 0
+        weighted_px_num = 0.0
+        last_oid = ""
+
+        for step in range(max_steps + 1):
+            remaining = int(qty) - filled_so_far
+            if remaining <= 0:
+                break
+            rem_budget = max(0.0, deadline - time.monotonic())
+            if step > 0 and rem_budget <= 0.05:
+                break
+            slip = 0.02 + step * 0.01
+            try:
+                oid, fpx, fqty = self._place_protected_limit(
+                    dhan,
+                    short_tsym,
+                    "SELL",
+                    remaining,
+                    ref_price=ref_price,
+                    slippage_pct=slip,
+                    allow_market_exit_recovery=False,
+                )
+                last_oid = oid
+                filled_so_far += fqty
+                weighted_px_num += fpx * fqty
+            except Exception:
+                if time.monotonic() >= deadline:
+                    break
+
+        if filled_so_far >= int(qty):
+            return {"status": "OK", "order_id": last_oid, "fill_px": round(weighted_px_num / max(1, filled_so_far), 2)}
+
+        if filled_so_far > 0:
+            unmatched = int(qty) - filled_so_far
+            try:
+                self._place_protected_limit(dhan, contract, "SELL", unmatched, ref_price=long_fill_px)
+            except Exception as exc:
+                LiveKiteExecutionBroker._write_reconciliation_required(
+                    "LEG2_PARTIAL_UNWIND_FAILED",
+                    {"contract": contract, "short": short_tsym, "unmatched_qty": unmatched, "error": str(exc)},
+                )
+                return {"status": "LEG2_RECONCILIATION_REQUIRED", "venue": "LIVE", "error": str(exc)}
+            return {
+                "status": "LEG2_PARTIAL_UNWOUND",
+                "venue": "LIVE",
+                "filled_qty": filled_so_far,
+                "unwound_qty": unmatched,
+            }
+
+        try:
+            self._place_protected_limit(dhan, contract, "SELL", int(qty), ref_price=long_fill_px)
+        except Exception as exc:
+            LiveKiteExecutionBroker._write_reconciliation_required(
+                "LEG2_UNWIND_FAILED",
+                {"contract": contract, "short": short_tsym, "qty": int(qty), "error": str(exc)},
+            )
+            return {"status": "LEG2_RECONCILIATION_REQUIRED", "venue": "LIVE", "error": str(exc)}
+        return {"status": "LEG2_REJECTED_UNWOUND", "venue": "LIVE"}
+
+    def get_open_positions(self) -> List[Dict[str, Any]]:
+        """Reads live Dhan `/v2/positions` and maps securityIds back to ledger symbols for reconciler.py."""
+        dhan = self._get_dhan()
+        if not hasattr(dhan, "get_positions"):
+            return []
+        resp = dhan.get_positions()
+        rows = resp.get("data") if isinstance(resp, dict) else resp
+        if not isinstance(rows, list):
+            return []
+
+        # Map open ledger securityIds first so weekly/monthly naming conventions match 1:1
+        secid_to_ledger_sym: Dict[str, str] = {}
+        try:
+            for t in self.ledger.get_open_trades():
+                for key in ("symbol", "short_contract"):
+                    sym = str(t.get(key) or "").upper().strip()
+                    if not sym:
+                        continue
+                    try:
+                        sid, _ = self.dhan_feed.resolve_contract(sym)
+                        secid_to_ledger_sym[str(sid)] = sym
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            nq = int(row.get("netQty") or 0)
+            if nq == 0:
+                continue
+            sid = str(row.get("securityId") or "").strip()
+            sym = secid_to_ledger_sym.get(sid)
+            if not sym and sid:
+                meta = self.dhan_feed.resolve_secid_meta(sid)
+                if meta:
+                    sym = _format_meta_as_kite_symbol(meta)
+            if not sym:
+                sym = str(row.get("tradingSymbol") or sid).upper().strip()
+            out.append(
+                {
+                    "symbol": sym,
+                    "quantity": nq,
+                    "security_id": sid,
+                    "product": str(row.get("productType") or ""),
+                }
+            )
+        return out
+
+    def execute_entry(
+        self,
+        symbol: str,
+        direction: str,
+        contract: str,
+        lots: int,
+        lot_size: int,
+        exec_px: float,
+        sl: float,
+        target: float,
+        thesis: str,
+        clock: Dict[str, Any],
+        max_risk: float,
+        ticket: float,
+        spot_stop_loss: Optional[float] = None,
+        short_contract: Optional[str] = None,
+        short_exec_px: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        try:
+            dhan = self._get_dhan()
+        except Exception as exc:
+            return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
+
+        qty = int(lots) * int(lot_size)
+        d_norm = str(direction or "").upper().strip()
+        trans_type = "SELL" if d_norm.startswith("SELL") or d_norm == "SHORT" else "BUY"
+        sl_order_id: Optional[str] = None
+
+        if short_contract:
+            short_ref = float(short_exec_px or 0.0)
+            long_ref = round(exec_px + short_ref, 2) if short_ref > 0 else exec_px
+            try:
+                long_oid, long_px, filled_long_qty = self._place_protected_limit(
+                    dhan, contract, "BUY", qty, ref_price=long_ref
+                )
+            except Exception as exc:
+                return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
+
+            leg2 = self._place_second_leg_with_chase(
+                dhan,
+                short_tsym=short_contract,
+                contract=contract,
+                qty=filled_long_qty,
+                ref_price=short_ref,
+                long_fill_px=long_px,
+            )
+            if leg2.get("status") != "OK":
+                return leg2
+            short_oid = leg2["order_id"]
+            short_px = leg2["fill_px"]
+            net_entry = round(max(0.05, long_px - short_px), 2)
+            order_tag = f"{long_oid}/{short_oid}"
+            actual_qty = filled_long_qty
+            actual_lots = max(1, actual_qty // max(1, int(lot_size)))
+        else:
+            try:
+                order_tag, net_entry, actual_qty = self._place_protected_limit(
+                    dhan, contract, trans_type, qty, ref_price=exec_px
+                )
+            except Exception as exc:
+                return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
+            short_px = None
+            actual_lots = max(1, actual_qty // max(1, int(lot_size)))
+            if trans_type == "BUY":
+                sl_order_id = self._place_catastrophe_sl_l(dhan, contract, actual_qty, sl)
+
+        tid = self.ledger.open_trade(
+            underlying=symbol,
+            symbol=contract,
+            direction=direction,
+            entry_price=net_entry,
+            stop_loss=round(sl, 2),
+            target=round(target, 2),
+            lots=actual_lots,
+            lot_size=lot_size,
+            thesis=thesis,
+            source_tag=f"LIVE_EXCHANGE:{order_tag}",
+            spot_stop_loss=spot_stop_loss,
+            short_contract=short_contract,
+            short_entry_price=round(short_px, 2) if short_px is not None else None,
+            entry_ts=(clock or {}).get("now_ist"),
+            exchange_sl_order_id=sl_order_id,
+        )
+        self.ledger.log_cio_decision(
+            action="ENTER",
+            trade_id=tid,
+            underlying=symbol,
+            contract=contract,
+            regime=clock.get("expiry_regime", "NORMAL_DAY"),
+            reasoning=thesis,
+            context={
+                "venue": "LIVE",
+                "broker": "dhan",
+                "exchange_order_id": order_tag,
+                "exchange_sl_order_id": sl_order_id,
+                "entry": net_entry,
+                "sl": round(sl, 2),
+                "target": round(target, 2),
+                "spot_stop_loss": spot_stop_loss,
+                "short_contract": short_contract,
+                "short_entry_price": short_px,
+                "lots": actual_lots,
+                "qty": actual_qty,
+                "risk_inr": round(max_risk, 2),
+            },
+        )
+        out: Dict[str, Any] = {
+            "status": "OPENED_TRADE",
+            "venue": "LIVE",
+            "exchange_order_id": order_tag,
+            "exchange_sl_order_id": sl_order_id,
+            "trade_id": tid,
+            "contract": contract,
+            "entry_price": net_entry,
+            "sl": round(sl, 2),
+            "target": round(target, 2),
+            "lots": actual_lots,
+            "quantity": actual_qty,
+            "ticket_inr": round(net_entry * actual_qty, 2),
+            "max_risk_inr": round(max_risk, 2),
+        }
+        if short_contract:
+            out["short_contract"] = short_contract
+            out["short_entry_price"] = round(short_px, 2) if short_px is not None else None
+        if spot_stop_loss is not None:
+            out["spot_stop_loss"] = spot_stop_loss
+        return out
+
+    def _exit_live_position(
+        self,
+        dhan: Any,
+        trade: Dict[str, Any],
+        exit_qty: int,
+        net_mark: float,
+        short_mark: Optional[float],
+        is_partial: bool,
+    ) -> Tuple[Optional[str], float, Optional[float], Optional[str]]:
+        trade_id = int(trade["trade_id"])
+        contract = str(trade["symbol"])
+        short_sym = trade.get("short_contract")
+        sl_oid = trade.get("exchange_sl_order_id")
+
+        if short_sym:
+            short_ref = float(short_mark if short_mark is not None else (trade.get("short_entry_price") or 0.0))
+            long_ref = round(net_mark + short_ref, 2) if short_ref > 0 else net_mark
+            sec_short, _ = self.dhan_feed.resolve_contract(str(short_sym))
+            sec_long, _ = self.dhan_feed.resolve_contract(contract)
+            short_qty = self._clamp_dhan_exit_qty(dhan, sec_short, exit_qty, expected_side="SHORT")
+            long_qty = self._clamp_dhan_exit_qty(dhan, sec_long, exit_qty, expected_side="LONG")
+            if short_qty <= 0 and long_qty <= 0:
+                return None, net_mark, short_mark, "ANTI_SHORT_LOCK:ZERO_LIVE_POSITION"
+
+            short_oid = "SKIPPED_ZERO"
+            actual_short_ex = short_ref
+            if short_qty > 0:
+                try:
+                    short_oid, filled_s, _ = self._place_protected_limit(
+                        dhan, str(short_sym), "BUY", short_qty, ref_price=short_ref
+                    )
+                    actual_short_ex = filled_s
+                except Exception as exc:
+                    return None, net_mark, short_mark, str(exc)
+
+            long_oid = "SKIPPED_ZERO"
+            actual_long_ex = long_ref
+            if long_qty > 0:
+                try:
+                    long_oid, filled_l, _ = self._place_protected_limit(
+                        dhan, contract, "SELL", long_qty, ref_price=long_ref
+                    )
+                    actual_long_ex = filled_l
+                except Exception as exc:
+                    if not is_partial and long_qty == int(trade["quantity"]):
+                        old_short_in = float(trade.get("short_entry_price") or 0.0)
+                        long_in = round(float(trade["entry_price"]) + old_short_in, 2)
+                        spread_stop_dist = max(0.05, float(trade["entry_price"]) - float(trade["stop_loss"]))
+                        self.ledger.detach_short_leg(
+                            trade_id,
+                            new_entry_price=long_in,
+                            new_stop_loss=round(max(0.05, long_in - spread_stop_dist), 2),
+                        )
+                    return None, net_mark, actual_short_ex, f"LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE:{exc}"
+            return f"{short_oid}/{long_oid}", max(0.05, round(actual_long_ex - actual_short_ex, 2)), round(actual_short_ex, 2), None
+
+        # Single-leg: check/cancel resting SL-L FIRST so we NEVER double-sell short if exchange SL already filled
+        if not is_partial and sl_oid:
+            already_traded, sl_fill_oid, sl_fill_px = self._cancel_sl_before_exit(dhan, str(sl_oid), net_mark)
+            if already_traded:
+                self.ledger.update_exchange_sl_order_id(trade_id, None)
+                return str(sl_fill_oid), round(sl_fill_px, 2), None, None
+
+        sec_long, _ = self.dhan_feed.resolve_contract(contract)
+        clamped_qty = self._clamp_dhan_exit_qty(dhan, sec_long, exit_qty, expected_side="LONG")
+        if clamped_qty <= 0:
+            return None, net_mark, None, "ANTI_SHORT_LOCK:ZERO_LIVE_LONG_POSITION"
+        if is_partial and sl_oid:
+            rem_qty = max(0, int(trade["quantity"]) - int(clamped_qty))
+            if rem_qty > 0:
+                st_mod, _ = self._modify_catastrophe_sl_l(dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]))
+                if st_mod == "ALREADY_TRADED":
+                    return str(sl_oid), net_mark, None, "EXCHANGE_SL_ALREADY_TRADED"
+
+        try:
+            oid, filled_px, _ = self._place_protected_limit(dhan, contract, "SELL", clamped_qty, ref_price=net_mark)
+        except Exception as exc:
+            return None, net_mark, None, str(exc)
+        if not is_partial:
+            self.ledger.update_exchange_sl_order_id(trade_id, None)
+        return oid, round(filled_px or net_mark, 2), None, None
+
+    def execute_exit(
+        self,
+        trade: Dict[str, Any],
+        mark: float,
+        action: str,
+        reason: str,
+        regime: str,
+        exit_lots: Optional[int] = None,
+        new_sl: Optional[float] = None,
+        short_mark: Optional[float] = None,
+        new_spot_sl: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        trade_id = int(trade["trade_id"])
+        contract = str(trade["symbol"])
+        act = str(action or "").upper()
+
+        if act == "TRAIL_SL":
+            res = self._validate_and_execute_trail(
+                trade=trade,
+                mark=mark,
+                reason=reason,
+                regime=regime,
+                venue_label="LIVE",
+                new_sl=new_sl,
+                new_spot_sl=new_spot_sl,
+            )
+            if res.get("status") == "SL_UPDATED" and res.get("new_sl") is not None:
+                sl_oid = trade.get("exchange_sl_order_id")
+                if sl_oid:
+                    try:
+                        dhan = self._get_dhan()
+                        st_mod, mod_info = self._modify_catastrophe_sl_l(
+                            dhan, str(sl_oid), int(trade["quantity"]), float(res["new_sl"])
+                        )
+                        if st_mod == "ALREADY_TRADED" and mod_info is not None:
+                            fill_px = self._extract_fill_price(mod_info, float(res["new_sl"]))
+                            self.ledger.close_trade(trade_id, fill_px, f"LIVE_EXCHANGE_EXIT:{sl_oid}")
+                            return {"status": "CLOSED", "venue": "LIVE", "exchange_order_id": sl_oid, "exit_price": fill_px}
+                        res["exchange_sl_status"] = st_mod
+                    except Exception as exc:
+                        res["exchange_sl_status"] = f"MODIFY_ERR:{exc}"
+            return res
+
+        try:
+            dhan = self._get_dhan()
+        except Exception as exc:
+            return {"status": "LIVE_EXIT_REJECTED", "venue": "LIVE", "error": str(exc)}
+
+        if act in ("BOOK_PROFIT", "EXIT"):
+            qty = int(trade["quantity"])
+            order_id, fill_net, fill_short, err = self._exit_live_position(
+                dhan, trade, qty, mark, short_mark, is_partial=False
+            )
+            if err:
+                return {"status": "LIVE_EXIT_REJECTED", "venue": "LIVE", "error": err}
+            reason_prefix = (
+                reason
+                if reason.startswith(("GUARDIAN_", "HARD_EOD_", "HARD_E5_", "STOP_LOSS_"))
+                else "LIVE_EXCHANGE_EXIT"
+            )
+            res = self.ledger.close_trade(
+                trade_id, fill_net, exit_reason=f"{reason_prefix}:{order_id}", short_exit_price=fill_short
+            )
+            if res:
+                self.ledger.log_cio_decision(
+                    action=act,
+                    trade_id=trade_id,
+                    underlying=trade["underlying"],
+                    contract=contract,
+                    regime=regime,
+                    reasoning=reason,
+                    context={**res, "venue": "LIVE", "broker": "dhan", "exchange_order_id": order_id},
+                )
+            return (
+                {"status": "CLOSED", "venue": "LIVE", "reason": reason, "exchange_order_id": order_id, **res}
+                if res
+                else {"status": "ERROR", "reason": "CLOSE_FAILED"}
+            )
+
+        if act == "PARTIAL_BOOK":
+            open_lots = int(trade["lots"])
+            book_lots = exit_lots if (exit_lots and 0 < exit_lots < open_lots) else max(1, open_lots // 2)
+            lot_size = max(1, int(trade["quantity"]) // max(1, open_lots))
+            order_id, fill_net, fill_short, err = self._exit_live_position(
+                dhan, trade, book_lots * lot_size, mark, short_mark, is_partial=True
+            )
+            if err:
+                return {"status": "LIVE_PARTIAL_REJECTED", "venue": "LIVE", "error": err}
+            res = self.ledger.partial_close_trade(
+                trade_id, book_lots, fill_net, exit_reason=f"LIVE_EXCHANGE_PARTIAL:{order_id}", short_exit_price=fill_short
+            )
+            if res:
+                self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
+                if new_sl is not None and trade.get("exchange_sl_order_id"):
+                    rem_qty = int(trade["quantity"]) - book_lots * lot_size
+                    if rem_qty > 0:
+                        self._modify_catastrophe_sl_l(
+                            dhan, str(trade["exchange_sl_order_id"]), rem_qty, float(res.get("runner_new_sl") or trade["stop_loss"])
+                        )
+                self.ledger.log_cio_decision(
+                    action=act,
+                    trade_id=trade_id,
+                    underlying=trade["underlying"],
+                    contract=contract,
+                    regime=regime,
+                    reasoning=reason,
+                    context={**res, "venue": "LIVE", "broker": "dhan", "exchange_order_id": order_id},
+                )
+            return (
+                {"status": "PARTIAL_BOOKED", "venue": "LIVE", "reason": reason, "exchange_order_id": order_id, **res}
+                if res
+                else {"status": "ERROR", "reason": "PARTIAL_BOOK_FAILED"}
+            )
+
+        return {"status": "ERROR", "reason": f"UNSUPPORTED_ACTION:{act}"}
+
+    def square_off_all(
+        self,
+        open_trades: List[Dict[str, Any]],
+        live_quotes: Dict[str, Any],
+        reason: str,
+        last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+    ) -> Dict[str, Any]:
+        dhan = self._get_dhan()
+        closed_count = 0
+        failed_count = 0
+        total_realized_net = 0.0
+        total_friction = 0.0
+
+        for t in open_trades:
+            tid = int(t["trade_id"])
+            sym = str(t["symbol"])
+            qty = int(t["quantity"])
+            net_mark, short_mark = resolve_trade_mark_from_quotes(t, live_quotes, last_known_marks=last_known_marks)
+            order_id, fill_net, fill_short, err = self._exit_live_position(
+                dhan, t, qty, net_mark, short_mark, is_partial=False
+            )
+            if err:
+                print(f"🛑 [DHAN LIVE EOD ERROR] Could not square off #{tid} ({sym}): {err}. Keeping OPEN.")
+                failed_count += 1
+                continue
+            res = self.ledger.close_trade(tid, fill_net, f"{reason}:{order_id}", short_exit_price=fill_short)
+            total_friction += res.get("friction", 0.0)
+            total_realized_net += res.get("net_pnl", 0.0)
+            closed_count += 1
+
+        return {
+            "status": "ALL_SQUARED_OFF" if failed_count == 0 else "PARTIAL_SQUAREOFF_RETRY_NEEDED",
+            "venue": "LIVE",
+            "broker": "dhan",
+            "closed_count": closed_count,
+            "failed_count": failed_count,
+            "total_realized_net": total_realized_net,
+            "total_friction": total_friction,
+        }

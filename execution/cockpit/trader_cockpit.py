@@ -501,7 +501,9 @@ class TraderCockpit:
         self.ledger = ledger or AIPaperLedger()
         self.feed = feed or LiveKiteFeed(bridge=self.bridge)
         self.dhan_feed = dhan_feed if dhan_feed is not None else (DhanFeed() if feed is None else None)
-        self.broker = broker or get_execution_broker(policy=self.policy, ledger=self.ledger, feed=self.feed)
+        self.broker = broker or get_execution_broker(
+            policy=self.policy, ledger=self.ledger, feed=self.feed, dhan_feed=self.dhan_feed
+        )
         self.telemetry_engine = telemetry_engine or LocalTelemetryEngine(feed=self.feed, ledger=self.ledger)
         # The local bridge reads its pulse and open positions from these two providers.
         if hasattr(self.bridge, "pulse_provider"):

@@ -55,11 +55,15 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `CORRUPT_SAFE_MODE_FILE` | The SAFE MODE latch is unreadable. | Treat as latched; a human inspects and clears. |
 | `CROWDED_WITHOUT_WALL` | Position is crowded but no wall to trade against. | Stand aside; no entry without a wall. |
 | `DAILY_DRAWDOWN_HARD_HALT` | Combined realised + unrealised PnL hit the daily loss limit. | Stand aside for the day; no new entry, exits only. |
+| `DHAN_FNO_SEGMENT_INACTIVE` | Dhan `/v2/profile` activeSegment does not include Derivatives (`D`). | Activate F&O on Dhan or switch back to PAPER; fail closed. |
+| `DHAN_SESSION_INVALID` | Dhan `/v2/profile` rejected the token or failed. | Refresh `.dhan_session` via `scripts/dhan_login.py` and verify preflight. |
+| `DHAN_SESSION_MISSING` | No live Dhan client_id/access_token session available on disk/env. | Run `scripts/dhan_login.py` before switching to LIVE. |
 | `TELEMETRY_COLLISION` | The symbol is open in Trader 2's book (collision firewall). | Do not trade it; pick another candidate. |
 | `DUPLICATE_OPEN_UNDERLYING` | That underlying already has an open trade. | Manage the open one; no second position. |
 | `EMPTY_UNIVERSE` | The scan returned no symbols. | Report the feed; do not fabricate candidates. |
 | `EXCEEDS_DEMAT_BUDGET` | Deploying this ticket would exceed the Demat budget. | Smaller lots or stand aside; never borrow the reserve. |
 | `EXCEEDS_MAX_TRADE_RISK` | Ticket risk at the stop exceeds `max_single_trade_risk_inr`. | Smaller lots or a tighter (never looser) stop. |
+| `EXCHANGE_SL_ALREADY_TRADED` | Dhan resting `SL-L` already traded before a partial/manual exit arrived. | Reconcile filled SL price and close local ledger without double-selling. |
 | `EXPIRY_DAY_FLAT_1455` | Expiry day: entries closed, the 14:55 flat is running. | Manage exits only; be flat by 14:55. |
 | `EXTENSION_CAPTURE_ERROR` | The Screener extension capture failed. | Use the cached intel and say it is stale. |
 | `FIRST_POLL_OF_SESSION` | The first tape poll; no baseline yet. | Normal; wait for the next poll. |
@@ -111,6 +115,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `MISSING_EXIT_QUOTE_FALLBACK` | Live quote dropped on exit/EOD; Guardian valued exit using last cached mark (or entry fallback). | Inspect alert and reconcile final broker fill before next entry. |
 | `MISSING_SYMBOL` | No symbol supplied. | Fix the call. |
 | `MISSING_SYMBOL_OR_CONTRACT` | Symbol or contract missing. | Fix the call. |
+| `MODIFY_ERR` | Modifying the resting Dhan `SL-L` order raised/failed. | Previous stop trigger remains on exchange; reconcile via order book. |
 | `NON_POSITIVE_INPUT` | A price or size input is not positive. | Re-read the live quote; never guess. |
 | `NO_ACCELERATION_YET` | No flow acceleration yet. | Wait; do not force an entry. |
 | `NO_ATR` | No ATR history. | Do not size a stop; fetch bars first. |
@@ -133,6 +138,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `PARTIAL_BOOK_FAILED` | The partial book did not execute. | The full position is still open: retry once, then alert. |
 | `PARTIAL_PROFIT_BOOK_CIO` | A profit-taking partial was executed. | Trail the remainder; do not re-add. |
 | `PARTIAL_SQUAREOFF_RETRY_NEEDED` | A partial square-off needs a retry. | Retry once; the remainder stays open. |
+| `PART_TRADED` | Dhan reported a partially filled active order leg. | Track actual filled quantity and unwind/cancel any unmatched leg. |
 | `PE_SPOT_SL` | A PE spot stop input was rejected by the broker. | Re-derive the stop from a completed bar. |
 | `POLL_AGE` | The tape pulse is older than `MAX_POLL_AGE_S`. | Treat the pulse as stale; wait for a fresh one. |
 | `POSITIONS_CONSISTENT` | Ledger and broker agree. | Proceed; in PAPER this proves local consistency only. |

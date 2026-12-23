@@ -575,11 +575,56 @@ class BaseExecutionBroker(ABC):
                 res["runner_new_spot_sl"] = spot_upd
 
 
+def _simulate_depth_walk_px(
+    quote_row: Optional[Dict[str, Any]],
+    side: str,
+    quantity: int,
+    fallback_px: float,
+) -> float:
+    """Computes book-walked fill VWAP when 5/20-level order depth is available."""
+    if not isinstance(quote_row, dict) or quantity <= 0:
+        return round(float(fallback_px), 2)
+    is_buy = str(side or "").upper().startswith("BUY")
+    levels: List[Dict[str, Any]] = []
+    depth = quote_row.get("depth")
+    if isinstance(depth, dict):
+        levels = list(depth.get("sell" if is_buy else "buy") or [])
+    if not levels:
+        levels = list(quote_row.get("asks" if is_buy else "bids") or [])
+    valid = [
+        (float(lv.get("price") or lv.get("px") or 0.0), int(lv.get("quantity") or lv.get("qty") or 0))
+        for lv in levels
+        if isinstance(lv, dict)
+        and float(lv.get("price") or lv.get("px") or 0.0) > 0
+        and int(lv.get("quantity") or lv.get("qty") or 0) > 0
+    ]
+    if not valid or len(valid) <= 1 or quantity <= valid[0][1]:
+        return round(float(fallback_px), 2)
+    rem = int(quantity)
+    cost = 0.0
+    filled = 0
+    last_px = valid[-1][0]
+    for px, q in valid:
+        take = min(rem, q)
+        cost += take * px
+        filled += take
+        rem -= take
+        last_px = px
+        if rem <= 0:
+            break
+    if rem > 0:
+        cost += rem * last_px
+        filled += rem
+    return round_nse_tick(cost / max(1, filled))
+
+
 class PaperExecutionBroker(BaseExecutionBroker):
     """
     Paper Trading Broker Implementation.
-    Fills at genuine live market quotes, tracking PnL and statutory taxes in SQLite.
+    Fills at genuine live market quotes (walking L2/20-level depth when attached), tracking PnL and statutory taxes in SQLite.
     """
+
+    is_paper_broker: bool = True
 
     def __init__(
         self,
@@ -613,7 +658,23 @@ class PaperExecutionBroker(BaseExecutionBroker):
         short_exec_px: Optional[float] = None,
     ) -> Dict[str, Any]:
         qty = lots * lot_size
+        fill_px = float(exec_px)
         short_entry = round(float(short_exec_px), 2) if (short_contract and short_exec_px is not None) else None
+        if hasattr(self.feed, "fetch_contract_quotes"):
+            try:
+                syms = [contract] + ([short_contract] if short_contract else [])
+                qmap = self.feed.fetch_contract_quotes(syms) or {}
+                if short_contract and short_entry is not None:
+                    long_base = float(exec_px) + short_entry
+                    long_fill = _simulate_depth_walk_px(qmap.get(contract), "BUY", qty, long_base)
+                    short_fill = _simulate_depth_walk_px(qmap.get(short_contract), "SELL", qty, short_entry)
+                    fill_px = max(0.05, round(long_fill - short_fill, 2))
+                    short_entry = round(short_fill, 2)
+                else:
+                    fill_px = _simulate_depth_walk_px(qmap.get(contract), "BUY", qty, exec_px)
+            except Exception:
+                fill_px = float(exec_px)
+        exec_px = fill_px
         tid = self.ledger.open_trade(
             underlying=symbol,
             symbol=contract,
@@ -1487,10 +1548,12 @@ def get_execution_broker(
     ledger: Optional[AIPaperLedger] = None,
     feed: Optional[LiveKiteFeed] = None,
     force_paper: bool = False,
+    dhan_feed: Optional[Any] = None,
 ) -> BaseExecutionBroker:
     """
     Factory creating the configured execution broker (Spring Boot @Profile equivalent).
-    Reads policy.target_venue ('PAPER' or 'LIVE'). Always returns PAPER if force_paper=True.
+    Reads policy.target_venue ('PAPER' or 'LIVE') and policy.live_broker ('dhan' or 'kite').
+    Always returns PAPER if force_paper=True.
     """
     if force_paper:
         return PaperExecutionBroker(ledger=ledger, feed=feed, policy=policy)
@@ -1498,5 +1561,15 @@ def get_execution_broker(
     target_venue = getattr(active_policy, "target_venue", "PAPER").upper()
 
     if target_venue == "LIVE":
+        live_broker = str(getattr(active_policy, "live_broker", "dhan") or "dhan").strip().lower()
+        if live_broker == "dhan":
+            from execution.trade.dhan_execution import LiveDhanExecutionBroker
+
+            return LiveDhanExecutionBroker(
+                ledger=ledger,
+                feed=feed,
+                dhan_feed=dhan_feed,
+                policy=active_policy,
+            )
         return LiveKiteExecutionBroker(ledger=ledger, feed=feed, policy=active_policy)
     return PaperExecutionBroker(ledger=ledger, feed=feed, policy=active_policy)

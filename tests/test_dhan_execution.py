@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Tests for LiveDhanExecutionBroker, resting SL-L lifecycle, reconciler, and Paper depth walk."""
+from __future__ import annotations
+
+import dataclasses
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest.mock import MagicMock
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EXECUTION_DIR = PROJECT_ROOT / "execution"
+for _p in (str(PROJECT_ROOT), str(EXECUTION_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import execution.core.reconciler as reconciler
+from execution.core.trading_policy import get_trading_policy
+from execution.data.dhan_feed import DhanFeed
+from execution.trade.broker_execution import (
+    LiveKiteExecutionBroker,
+    PaperExecutionBroker,
+    get_execution_broker,
+)
+from execution.trade.dhan_execution import LiveDhanExecutionBroker
+from execution.trade.paper_ledger import AIPaperLedger
+
+
+def _sample_scrip_rows() -> List[Dict[str, str]]:
+    return [
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "51234",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-25450-CE",
+            "SEM_CUSTOM_SYMBOL": "NIFTY 29 DEC 25450 CALL",
+            "SEM_EXPIRY_DATE": "2026-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "25450.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_LOT_UNITS": "65",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "59999",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-25600-CE",
+            "SEM_CUSTOM_SYMBOL": "NIFTY 29 DEC 25600 CALL",
+            "SEM_EXPIRY_DATE": "2026-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "25600.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_LOT_UNITS": "65",
+        },
+    ]
+
+
+def _make_mock_dhan() -> MagicMock:
+    client = MagicMock()
+    client.BUY = "BUY"
+    client.SELL = "SELL"
+    client.LIMIT = "LIMIT"
+    client.MARKET = "MARKET"
+    client.SL = "SL"
+    client.MARGIN = "MARGIN"
+    client.INTRA = "INTRA"
+    client.DAY = "DAY"
+    client.NSE_FNO = "NSE_FNO"
+    client.BSE_FNO = "BSE_FNO"
+    return client
+
+
+def _test_clock() -> Dict[str, Any]:
+    return {"expiry_regime": "NORMAL_DAY", "now_ist": "2026-12-24T10:15:00+05:30"}
+
+
+def test_get_execution_broker_routes_dhan_vs_kite_and_fno_guard(tmp_path: Path) -> None:
+    pol_dhan = dataclasses.replace(get_trading_policy(), target_venue="LIVE", live_broker="dhan")
+    b_dhan = get_execution_broker(policy=pol_dhan, ledger=AIPaperLedger(tmp_path / "l1.db"))
+    assert isinstance(b_dhan, LiveDhanExecutionBroker)
+
+    pol_kite = dataclasses.replace(get_trading_policy(), target_venue="LIVE", live_broker="kite")
+    b_kite = get_execution_broker(policy=pol_kite, ledger=AIPaperLedger(tmp_path / "l2.db"))
+    assert isinstance(b_kite, LiveKiteExecutionBroker)
+
+    b_paper = get_execution_broker(policy=pol_dhan, ledger=AIPaperLedger(tmp_path / "l3.db"), force_paper=True)
+    assert isinstance(b_paper, PaperExecutionBroker)
+
+    # Inactive Derivatives segment fails closed before touching order endpoints
+    inactive_feed = DhanFeed(
+        client_id="111",
+        access_token="tok",
+        scrip_rows=_sample_scrip_rows(),
+        http_client=lambda *_a, **_k: {"ok": True, "status": 200, "body": {"activeSegment": "E, "}},
+    )
+    broker_inactive = LiveDhanExecutionBroker(
+        ledger=AIPaperLedger(tmp_path / "l4.db"),
+        dhan_feed=inactive_feed,
+        policy=pol_dhan,
+    )
+    res = broker_inactive.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=138.0,
+        sl=110.0,
+        target=190.0,
+        thesis="Test inactive FNO",
+        clock=_test_clock(),
+        max_risk=1820.0,
+        ticket=8970.0,
+    )
+    assert res["status"] == "LIVE_ORDER_REJECTED"
+    assert "DHAN_FNO_SEGMENT_INACTIVE" in res["error"]
+
+
+def test_dhan_entry_catastrophe_sll_trail_and_exit_cancels_sl(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-IN-1"}},
+        {"status": "success", "data": {"orderId": "SL-1"}},
+        {"status": "success", "data": {"orderId": "ORD-OUT-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 138.5, "filledQty": 130}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},   # TRAIL_SL check
+        {"status": "success", "data": {"orderStatus": "PENDING"}},   # pre-exit SL check
+        {"status": "success", "data": {"orderStatus": "CANCELLED"}}, # post-cancel SL check
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 172.0, "filledQty": 130}},
+    ]
+    dhan.modify_order.return_value = {"status": "success", "data": {"orderId": "SL-1"}}
+    dhan.cancel_order.return_value = {"status": "success"}
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 130, "productType": "MARGIN"}],
+    }
+
+    ledger = AIPaperLedger(tmp_path / "dhan.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=2,
+        lot_size=65,
+        exec_px=138.0,
+        sl=110.0,
+        target=190.0,
+        thesis="CE breakout test",
+        clock=_test_clock(),
+        max_risk=3640.0,
+        ticket=17940.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    assert ent["entry_price"] == 138.5
+    assert ent["exchange_sl_order_id"] == "SL-1"
+    # Second place_order must be the resting SEBI SL-L (SELL SL with limit <= trigger)
+    sl_kwargs = dhan.place_order.call_args_list[1].kwargs
+    assert sl_kwargs["transaction_type"] == "SELL"
+    assert sl_kwargs["order_type"] == "SL"
+    assert sl_kwargs["product_type"] == "MARGIN"
+    assert sl_kwargs["trigger_price"] == 110.0
+    assert 0 < sl_kwargs["price"] < 110.0
+
+    trade = ledger.get_open_trades()[0]
+    assert trade["exchange_sl_order_id"] == "SL-1"
+
+    trail_res = broker.execute_exit(
+        trade=trade,
+        mark=175.0,
+        action="TRAIL_SL",
+        reason="FORCE: lock profit",
+        regime="NORMAL_DAY",
+        new_sl=145.0,
+    )
+    assert trail_res["status"] == "SL_UPDATED"
+    assert trail_res["exchange_sl_status"] == "MODIFIED"
+    mod_kw = dhan.modify_order.call_args.kwargs
+    assert mod_kw["order_id"] == "SL-1"
+    assert mod_kw["trigger_price"] == 145.0
+    assert mod_kw["quantity"] == 130
+
+    trade = ledger.get_open_trades()[0]
+    exit_res = broker.execute_exit(
+        trade=trade, mark=172.0, action="BOOK_PROFIT", reason="Target reached", regime="NORMAL_DAY"
+    )
+    assert exit_res["status"] == "CLOSED"
+    assert float(exit_res["exit_price"]) == 172.0
+    dhan.cancel_order.assert_called_once_with("SL-1")
+    assert ledger.get_open_trades() == []
+
+
+def test_dhan_exit_never_double_sells_when_catastrophe_sl_already_traded(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-IN-2"}},
+        {"status": "success", "data": {"orderId": "SL-2"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 120.0, "filledQty": 65}},
+        # Resting SL already filled at exchange before Guardian tries EXIT!
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 107.5, "filledQty": 65}},
+    ]
+
+    ledger = AIPaperLedger(tmp_path / "sl_raced.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+    broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=120.0,
+        sl=108.0,
+        target=160.0,
+        thesis="Test SL filled race",
+        clock=_test_clock(),
+        max_risk=780.0,
+        ticket=7800.0,
+    )
+    calls_before_exit = dhan.place_order.call_count
+    trade = ledger.get_open_trades()[0]
+    exit_res = broker.execute_exit(
+        trade=trade, mark=107.5, action="EXIT", reason="STOP_LOSS_HARD_OPTION_SL", regime="NORMAL_DAY"
+    )
+    assert exit_res["status"] == "CLOSED"
+    assert float(exit_res["exit_price"]) == 107.5
+    # CRITICAL: zero duplicate SELL order submitted when resting SL-L already traded
+    assert dhan.place_order.call_count == calls_before_exit
+    dhan.cancel_order.assert_not_called()
+
+
+def test_dhan_ambiguous_entry_recovers_via_correlation_id_without_double_buy(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    # Ambiguous empty gateway response after order accepted at exchange
+    dhan.place_order.side_effect = [
+        {},
+        {"status": "success", "data": {"orderId": "SL-CORR-1"}},
+    ]
+    dhan.get_order_by_correlationID.return_value = {
+        "status": "success",
+        "data": {"orderId": "ORD-RECOVERED", "orderStatus": "TRADED", "averageTradedPrice": 135.2, "filledQty": 65},
+    }
+
+    ledger = AIPaperLedger(tmp_path / "corr.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=2, poll_interval_seconds=0.0
+    )
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=135.0,
+        sl=110.0,
+        target=180.0,
+        thesis="Test correlationId lookup",
+        clock=_test_clock(),
+        max_risk=1625.0,
+        ticket=8775.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    assert ent["exchange_order_id"] == "ORD-RECOVERED"
+    assert ent["entry_price"] == 135.2
+    # Only 1 entry call + 1 SL-L call (never double-bought entry)
+    assert dhan.place_order.call_count == 2
+
+
+def test_dhan_lpp_17070_recovery_and_live_reconciler(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-3"}},
+        {"status": "success", "data": {"orderId": "SL-3"}},
+        {"status": "failure", "data": {"errorMessage": "Error 17070 LPP price band exceeded"}},
+        {"status": "success", "data": {"orderId": "ORD-MKT-3"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 140.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED"}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 122.0, "filledQty": 65}},
+    ]
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+
+    ledger = AIPaperLedger(tmp_path / "lpp_rec.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=2, poll_interval_seconds=0.0
+    )
+    broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=140.0,
+        sl=115.0,
+        target=190.0,
+        thesis="Test reconciler + LPP exit",
+        clock=_test_clock(),
+        max_risk=1625.0,
+        ticket=9100.0,
+    )
+
+    class _CockpitStub:
+        def __init__(self, b: Any, l: Any) -> None:
+            self.broker = b
+            self.ledger = l
+
+    # Live reconciler must hit BROKER_FEED (never PAPER_LEDGER_DERIVED!) and agree when Dhan netQty==65
+    rec_ok = reconciler.reconcile_positions(_CockpitStub(broker, ledger))
+    assert rec_ok["source"] == "BROKER_FEED"
+    assert rec_ok["status"] == "CONSISTENT"
+
+    # Orphan mismatch if Dhan holds an extra unknown option position
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [
+            {"securityId": "51234", "netQty": 65, "productType": "MARGIN"},
+            {"securityId": "59999", "netQty": 65, "productType": "MARGIN"},
+        ],
+    }
+    rec_bad = reconciler.reconcile_positions(_CockpitStub(broker, ledger))
+    assert rec_bad["status"] == "MISMATCH"
+    assert any(m["contract"] == "NIFTY26DEC25600CE" for m in rec_bad["mismatches"])
+
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+    sq = broker.square_off_all(ledger.get_open_trades(), {"NIFTY26DEC25450CE": {"mark": 122.0}}, reason="HARD_EOD_1525")
+    assert sq["status"] == "ALL_SQUARED_OFF"
+    assert broker.compliance.lpp_recoveries == 1
+    assert dhan.place_order.call_args_list[3].kwargs["order_type"] == "MARKET"
+
+
+def test_paper_broker_depth_walk_slippage_on_multi_level_asks(tmp_path: Path) -> None:
+    class _DepthFeed:
+        def fetch_contract_quotes(self, syms: List[str]) -> Dict[str, Any]:
+            return {
+                "NIFTY26DEC25450CE": {
+                    "ask": 138.0,
+                    "asks": [
+                        {"price": 138.0, "quantity": 65},
+                        {"price": 139.0, "quantity": 65},
+                    ],
+                }
+            }
+
+    ledger = AIPaperLedger(tmp_path / "depth_walk.db")
+    broker = PaperExecutionBroker(ledger=ledger, feed=_DepthFeed())  # type: ignore[arg-type]
+    res = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=2,
+        lot_size=65,
+        exec_px=138.0,
+        sl=110.0,
+        target=180.0,
+        thesis="Depth walk slippage test",
+        clock=_test_clock(),
+        max_risk=3640.0,
+        ticket=17940.0,
+    )
+    assert res["status"] == "OPENED_TRADE"
+    # Buying 130 qty across (65 @ 138.0 + 65 @ 139.0) walks average fill to 138.50!
+    assert float(res["entry_price"]) == 138.5

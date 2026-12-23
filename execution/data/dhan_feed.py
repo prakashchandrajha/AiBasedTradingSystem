@@ -284,6 +284,7 @@ class DhanFeed:
         self._index_futures: Dict[str, Tuple[str, str, str]] = {}
         self._lot_sizes: Dict[str, int] = {}
         self._strike_steps: Dict[str, float] = {}
+        self._secid_to_meta: Dict[str, Dict[str, Any]] = {}
         self._scrip_meta_loaded = False
 
         if scrip_rows is not None:
@@ -532,6 +533,7 @@ class DhanFeed:
         idx_futs: Dict[str, Tuple[str, str, str]] = {}
         lot_sizes: Dict[str, int] = {}
         strikes_by_sym: Dict[str, set[float]] = {}
+        secid_to_meta: Dict[str, Dict[str, Any]] = {}
 
         for row in rows:
             exch = (row.get("SEM_EXM_EXCH_ID") or "").strip().upper()
@@ -584,6 +586,15 @@ class DhanFeed:
                     continue
                 if exch == "NSE":
                     strikes_by_sym.setdefault(underlying, set()).add(strike)
+                if sec_id not in secid_to_meta or dhan_seg == "NSE_FNO":
+                    secid_to_meta[sec_id] = {
+                        "underlying": underlying,
+                        "expiry": exp_raw,
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "trading_symbol": trading_sym,
+                        "segment": dhan_seg,
+                    }
                 for key in (
                     (underlying, exp_raw, strike, opt_type),
                     (underlying, exp_raw[:7], strike, opt_type),
@@ -595,6 +606,15 @@ class DhanFeed:
                 key = (underlying, exp_raw[:7], None, "FUT")
                 if key not in fno_index or dhan_seg == "NSE_FNO":
                     fno_index[key] = (sec_id, dhan_seg)
+                if sec_id not in secid_to_meta or dhan_seg == "NSE_FNO":
+                    secid_to_meta[sec_id] = {
+                        "underlying": underlying,
+                        "expiry": exp_raw,
+                        "strike": None,
+                        "option_type": "FUT",
+                        "trading_symbol": trading_sym,
+                        "segment": dhan_seg,
+                    }
                 if exch == "NSE" and inst == "FUTIDX" and exp_raw >= today_str:
                     prev = idx_futs.get(underlying)
                     if prev is None or exp_raw < prev[0]:
@@ -619,6 +639,7 @@ class DhanFeed:
         self._index_futures = idx_futs
         self._lot_sizes = lot_sizes
         self._strike_steps = strike_steps
+        self._secid_to_meta = secid_to_meta
         self._scrip_meta_loaded = True
 
     def _ensure_scrip_index(self, *, allow_download: bool = False) -> bool:
@@ -685,6 +706,14 @@ class DhanFeed:
         """Resolve a Kite F&O symbol to Dhan `securityId` string."""
         sec_id, _ = self.resolve_contract(ticker)
         return sec_id
+
+    def resolve_secid_meta(self, security_id: str) -> Optional[Dict[str, Any]]:
+        """Reverse lookup from Dhan `securityId` to scrip master metadata."""
+        sid = str(security_id or "").strip()
+        if not sid or not self._ensure_scrip_index():
+            return None
+        meta = self._secid_to_meta.get(sid)
+        return dict(meta) if meta else None
 
     # ------------------------------------------------------------------
     # Option Chain & Live Snapshot Enrichment

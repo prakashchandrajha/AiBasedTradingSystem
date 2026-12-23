@@ -1,7 +1,7 @@
 # 03 — ACTIVE TRADE MANAGEMENT ("DEAL WITH TRADE")
 
 **Scope:** Read whenever **>= 1 position is OPEN** or **>= 1 trigger is ARMED**.  
-**Control Split:** AI Agent controls all `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`. Guardian polls ~4s strictly for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`). System **never** trails or books profit autonomously.
+**Control Split:** AI Agent controls all discretionary `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`. Guardian polls ~4s for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`), and when `guardian_auto_trail.enabled: true` in `strategy.yaml` it deterministically ratchets protective SL **strictly upward** on breakeven unlock and `profit_lock_tiers` (`GUARDIAN_AUTO_TRAIL`). System **never** lowers an SL or books profit autonomously.
 
 ---
 
@@ -10,7 +10,7 @@ Phase 03 · TRADE MANAGEMENT · 09:25 – 15:15 IST, 14:55 on expiry day.
 
 ## 2. Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
-`ai-docs/05_portfolio_risk.md`, `ai-docs/10_decision_schema.md`.
+`ai-docs/02_trade_selection.md`, `ai-docs/04_execution_failures.md`.
 
 ## 3. Objective
 Keep the risk the entry accepted, and let the position run only while the thesis holds.
@@ -36,7 +36,7 @@ journaled with the position math it was based on.
 
 ## 1. MONITORING LOOP (EVERY 2–4 MIN, FASTER ON 0-DTE)
 
-- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `desk_pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, a **`Hold:`** line per position (see §2B: driftless hold EV, `p_first_required` vs `p_first_target`, theta ₹/h with a minutes-of-patience budget, 1σ premium swing, SL distance in σ, target distance in ATR, open R), armed triggers, and latest alerts in ~15 compact lines.
+- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, a **`Hold:`** line per position (see §2B: driftless hold EV, `p_first_required` vs `p_first_target`, theta ₹/h with a minutes-of-patience budget, 1σ premium swing, SL distance in σ, target distance in ATR, open R), armed triggers, and latest alerts in ~15 compact lines.
 
 Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT**.
 
@@ -62,7 +62,7 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 
 ## 2B. HOLD / BOOK / EXIT IS ARITHMETIC (`position_math`)
 
-Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_math` block from `execution/position_math.py`. Read it **before** deciding. It is advisory telemetry, not an autonomous exit — the machine still never books profit or cuts a trade on its own.
+Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_math` block from `execution/analytics/position_math.py`. Read it **before** deciding. It is advisory telemetry, not an autonomous exit — the machine still never books profit or cuts a trade on its own.
 
 | Field | Meaning | How to use it |
 | :--- | :--- | :--- |
@@ -86,7 +86,7 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 
 `get_portfolio()` also returns:
 
-- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the ₹6,000 daily limit. This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
+- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the daily limit (`daily_drawdown_hard_halt_pct` = `₹3,333.40` on `₹20,000` budget in `execution/strategy.yaml`). This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
 - **`portfolio_greeks`** — `net_delta`, `net_delta_inr_per_1pct`, `net_vega_inr_per_vol_pt`, `net_theta_inr_per_day`, and a `bias` (`LONG_DELTA` / `SHORT_DELTA` / `FLAT`), short hedge legs netted off.
   - Three "different" positions in the same direction are **one bet**. Check `net_delta_inr_per_1pct` before adding a fourth idea that is really the same idea; check `net_vega` before holding several long-premium positions into an IV-crush window; check `net_theta` to see the hourly rent the book pays for existing.
 
@@ -100,7 +100,7 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 | :--- | :--- | :--- |
 | **Spot vs Structure** | Spot holds above `spot_stop_loss` & VWAP/20-EMA on shrinking pullback volume. | Decisive 5m close across VWAP/20-EMA on expanding volume toward `spot_stop_loss`. |
 | **Generals (8) & Breadth** | Aligned (`>= 5/8` above VWAP on CE / `<= 3/8` on PE); `ad_ratio` supportive. | Heavyweights break VWAP against you; `ad_ratio` flips neutral/opposing. |
-| **Orderflow** | Light passive pullback (`|nifty_fut_ofi_z| < 2.0`, or calm `spot_l1_imb` if Desk offline). | Sustained aggressive sweep against trade (`|ofi_z| >= 2.0` or sharp `spot_l1_imb` reversal). |
+| **Orderflow** | Light passive pullback (`|nifty_fut_ofi_z| < 2.0`, or calm `spot_l1_imb` if the local pulse is unavailable). | Sustained aggressive sweep against trade (`|ofi_z| >= 2.0` or sharp `spot_l1_imb` reversal). |
 | **OI Walls / GEX** | Target wall still `>= 0.8 atr_5m` away; writers supportive. | Heavy opposing `SHORT_BUILDUP` wall forms `< 0.8 atr_5m` away or GEX flips `LONG_GAMMA_PINNING`. |
 | **Stagnation Clock** | `< 45 min` in active window (`< 25 min` on expiry). | `>= 45 min` elapsed (**`>= 25 min`** on `EXPIRY_DAY` — `cio_helper: stag_limit = 25 if is_expiry_day else 45`) without reaching `+atr_cushion` -> theta bleed. |
 
@@ -119,7 +119,7 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 - **What counts as the reason being gone:** spot on the wrong side of VWAP, the `six_generals` VWAP count flipping through 50 % (CE needs `>= 4/8` above), `ad_ratio` crossing 1.0, the target wall walking further away in ATR, or `position_math.ev_hold_inr < 0` with `p_first_target < p_first_required` while the structure that justified the trade is broken.
 - **Worked record — `BAJFINANCE26DEC1120CE`, 2026-12-03:** entered ₹21.20 at 09:45 on a `FLOW_BREAKOUT`; by 09:51 spot was 1085.8 (below VWAP 1087.68), Generals `0/8` above VWAP, `AD 1.55 → 0.73`, hold EV −₹170, `R = −0.45`, `SL/σ = 0.61`. Cut on the invalidation rather than the stop.
 - **Mark-to-fill gap is real:** the displayed mark was ₹20.20, the exit filled **₹19.35** — 0.85 pt of lag on a 750-lot. Treat the `Px: mark(bid)` line as **optimistic**; expect ₹0.4–0.9 pt worse on the fill at this size. The trade closed **net −₹1,469.96** (gross −₹1,387.50 + ₹82.46 friction) against a ₹1,650 maximum.
-- **Reset is a boundary, not an eraser:** `python3 execution/reset_budget.py --capital <INR> --reset-ledger` archives the session's paper trades (`ARCHIVED`) and empties the day's PnL. Use it at a **new session boundary**; the archived rows stay queryable for the EOD review, so a red day cannot be hidden that way — only continued honestly.
+- **Reset is a boundary, not an eraser:** `python3 execution/core/reset_budget.py --capital <INR> --reset-ledger` archives the session's paper trades (`ARCHIVED`) and empties the day's PnL. Use it at a **new session boundary**; the archived rows stay queryable for the EOD review, so a red day cannot be hidden that way — only continued honestly.
 
 ---
 
@@ -139,10 +139,10 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 
 ## 4A. STOP FILLS ARE AN EXECUTOR PROPERTY, NOT A MARKET PROPERTY
 
-- `guardian.py` polls every `--poll` seconds (**default 4 s**) and sends a **market** order. It does **not** rest an SL-L at the broker. A 5-minute candle therefore contains ~75 decision points, not one.
+- `guardian.py` polls every `--poll` seconds (**default 4 s**) and sends a **market/marketable** exit order when triggered. In `PAPER` mode it does not rest an exchange order; in `LIVE` mode (`LiveDhanExecutionBroker`), single-leg entries immediately rest a SEBI-compliant protective `SL-L` on Dhan and `TRAIL_SL` / `GUARDIAN_AUTO_TRAIL` modifies that resting trigger upward while spot-stop and EOD exits remain Guardian-polled at 4 s. A 5-minute candle contains ~75 decision points, not one.
 - The MC prices the stop fill for that executor: overshoot past the trigger scales with `sqrt(poll/bar)` (`executor_poll_seconds` in `strategy.yaml`), not with the whole bar's range. Setting it to `300` reproduces the old adversarial fill (stop priced halfway to the bar low) and overstates the loss.
 - **Consequence:** `P(stop)` is nearly identical under both conventions (≈38.9% vs 38.7% on 0-DTE) but EV differs by ~₹240 per 2-lot trade. Detection was always right; only the **fill price** was wrong. Never diagnose an EV problem from probability shifts alone — check the exit price.
-- Run `python execution/ev_parity.py --poll 4` after changing anything in the lifecycle. It reconciles the production engine against a fine-grid reference on the same trade: `AGREE` = gap inside one round-trip friction, `DIVERGENT` = the EV is a modelling artefact and must not be sized. `--poll` must equal the guardian `--poll` actually in service (and `strategy.yaml: executor_poll_seconds`); parity proves the *model*, not that the running daemon uses it.
+- Run `python execution/analytics/ev_parity.py --poll 4` after changing anything in the lifecycle. It reconciles the production engine against a fine-grid reference on the same trade: `AGREE` = gap inside one round-trip friction, `DIVERGENT` = the EV is a modelling artefact and must not be sized. `--poll` must equal the guardian `--poll` actually in service (and `strategy.yaml: executor_poll_seconds`); parity proves the *model*, not that the running daemon uses it.
 - **Tape — the part parity cannot prove:** guardian appends every poll to `execution/runtime/tape/tape_<date>.db`. `./run_trader.sh tape-report` scores the setup detector and the lifecycle outcome per session (mean AUC ± spread; under 20 sessions it is advisory only). AUC ≈ 0.5 means the whole pipeline has no *measured* edge yet — every rupee of EV you size in that state is a ranking heuristic, not a validated edge. `./run_trader.sh selftest` is the fast gate (tape harness + EV parity + suite).
 
 ## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
@@ -150,6 +150,30 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 - **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**. Guardian continuously records `mfe_pct` / `mae_pct` excursions on open trades.
 - **2 consecutive losses within 30m:** `[COOLDOWN_30M_ACTIVE]` triggers and **`authorize_entry()` hard-rejects (`COOLDOWN_30M_ACTIVE`)** new entries/triggers for 30 minutes (`cooldown_50pct_breached` also warns whenever combined loss reaches `>= 50%` of the daily limit).
 - **Combined loss <= daily loss limit (`-10%` of demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).
+
+## 5A. PORTFOLIO RISK — BOOK, NOT TRADE
+
+- **HARD** the per-trade cap (`max_single_trade_risk_inr`), the ticket cap
+  (`tier_1_super_setup_budget_inr`) and `BOOK_RISK_CAP_EXCEEDED` all apply before entry.
+- **HARD** `book_risk.open_risk_inr` is the sum of every open trade's remaining loss at its
+  **current** stop; `remaining_risk_inr` is what is left of the daily limit.
+- **NEVER** treat long NIFTY + long BANKNIFTY + high-beta stock CE as three ideas: check
+  `portfolio_greeks.net_delta_inr_per_1pct` first, and cap the total.
+- **NEVER** hold several long-premium positions into an IV-crush window without checking
+  `net_vega_inr_per_vol_pt`.
+- Portfolio greeks are **reported, not enforced**, until a cap exists in code. Say so when
+  you rely on them.
+
+| Check | Read | If it fails |
+|---|---|---|
+| New trade fits book risk | `book_risk.open_risk_inr` + new `max_risk` | trail an existing stop, cut lots, or a debit spread |
+| Same direction as the book | `portfolio_greeks.bias` | smaller size, or a hedge — not a fourth copy |
+| Same index beta | `net_delta_inr_per_1pct` | pick an uncorrelated underlying or stand aside |
+| Theta rent | `net_theta_inr_per_day` | book profit on the weakest long-premium leg |
+| Vega into an event | `net_vega_inr_per_vol_pt` | scale out before the event, not after |
+
+Journal the book numbers you read (`open_risk_inr`, `remaining_risk_inr`,
+`net_delta_inr_per_1pct`) with the decision.
 
 ## 8. Failure modes → reason codes
 | Code | Mandatory next step |
@@ -172,5 +196,5 @@ journaled.
 entries still allowed.
 
 ## 11. Related
-`execution/position_math.py`, `execution/broker_execution.py` (`manage_position`),
-`execution/guardian.py`, `execution/cio_helper.py` (`run_pulse`).
+`execution/analytics/position_math.py`, `execution/trade/broker_execution.py` (`manage_position`),
+`execution/trade/guardian.py`, `execution/cockpit/cio_helper.py` (`run_pulse`).

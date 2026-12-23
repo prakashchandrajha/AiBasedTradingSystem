@@ -1,10 +1,10 @@
-# SmartTrading V3.0-APEX Master Operational Configuration
+# AiBasedTradingSystem Master Operational Configuration
 # Single Source of Truth for an EXTERNAL AI CIO (Codex / Antigravity / other IDE agent).
 # The deterministic system is evidence, validation, journaling, and emergency safety only.
 # It must never choose or open a paper trade on its own.
 
 system:
-  name: "SmartTrading AI CIO"
+  name: "AiBasedTradingSystem AI CIO"
   version: "V3.0-APEX"
   regime_governance: "EXTERNAL_CIO_DISCRETION_WITH_MECHANICAL_SAFETY"
   market: "NSE_FNO_DERIVATIVES"
@@ -24,7 +24,8 @@ external_cio_authority:
   zero_dte_new_entry_cutoff: "14:30" # On expiry day NO new 0-DTE index entries after this IST time (open 0-DTE positions still flat by 14:55)
   safe_mode_exit_cooldown_minutes: 30 # After SAFE MODE is cleared, new entries stay blocked this long (exits/risk reduction always allowed)
   decision_journal_required: true
-  target_venue: "PAPER" # "PAPER" (simulated fills at real Kite quotes) | "LIVE" (real Zerodha NFO orders)
+  target_venue: "PAPER" # Stay PAPER until 08:45 IST preflight passes; flip to LIVE only after verification
+  live_broker: "dhan"   # "dhan" (₹20,821 live DhanHQ F&O account) | "kite" (Zerodha Kite NFO)
   exchange_product: "NRML" # "NRML" (identical SEBI peak margin for buyers + full hedge margin + avoids 15:20 MIS auto-square-off fee) | "MIS"
   operating_principle: "The system supplies evidence and rejects unsafe requests; the external CIO decides entry, hold, trail, partial book, and exit."
 
@@ -67,22 +68,22 @@ regime_and_payoff_router:
     structure: "STAND_ASIDE_100_CASH"
 
 position_sizing_and_risk:
-  demat_budget_inr: 60000.0 # Active Paper Demat Budget (₹60,000)
+  demat_budget_inr: 20000.0 # Active Live Dhan Demat Capital (₹20,821.18 available; owner approved 20k)
   dynamic_lot_mode: "CONVICTION_BUDGETED_INTEGER_LOTS" # 1, 2, 3, 4 ... N lots strictly within budget
-  tier_1_super_setup_budget_inr: 18000.0 # Unlocks tier-1 setups and spreads
+  tier_1_super_setup_budget_inr: 20000.0 # Owner-approved 100% max deploy on A+ single trade
   tier_2_high_conviction_budget_inr: 12000.0
-  tier_3_standard_budget_inr: 7200.0
+  tier_3_standard_budget_inr: 8000.0
   vertical_spreads_enabled: true # Routes >₹18k stock candidates into ATM/OTM Debit Spreads
   spread_entry_enabled: false # OFF until the spread legging protocol (04_execution_failures.md) is verified: every spread entry is rejected while false
   spread_legging:
     chase_steps: 2 # Second leg may be re-priced at most twice (3 attempts total)
     chase_window_seconds: 10 # Total chase budget; after this the first leg is unwound
-  price_source_max_skew_pct: 0.05 # Kite vs NSE/Desk spot disagreement beyond this % = PRICE_SOURCE_DISAGREEMENT (no trade); Kite stays the executable authority
-  max_spread_net_debit_inr: 12000.0 # Capped debit for spreads
-  reserve_dry_powder_inr: 18000.0 # Retain 30% minimum cash buffer
-  max_concurrent_positions: 3 # Max 3 concurrent positions
-  max_single_trade_risk_inr: 3000.0 # CIO entry request is rejected above this amount
-  daily_drawdown_hard_halt_pct: 0.100 # -10% daily halt (-₹6,000 on ₹60,000 budget)
+  price_source_max_skew_pct: 0.05 # Kite vs NSE/Telemetry spot disagreement beyond this % = PRICE_SOURCE_DISAGREEMENT (no trade); Kite stays the executable authority
+  max_spread_net_debit_inr: 15000.0 # Capped debit for spreads inside 20k capital
+  reserve_dry_powder_inr: 0.0 # Up to 100% allowed per owner instruction
+  max_concurrent_positions: 2 # Bounded to match ₹20k capital
+  max_single_trade_risk_inr: 2500.0 # Owner-approved max risk per trade
+  daily_drawdown_hard_halt_pct: 0.16667 # -₹3,333.40 daily halt on ₹20,000 budget
   weekly_drawdown_throttle_pct: 0.150
   monthly_drawdown_freeze_pct: 0.250
 
@@ -95,6 +96,16 @@ active_trade_management:
       five_plus_dte: -0.22   # -22% exchange stop-limit
   momentum_time_stop:
     max_stagnation_minutes: 45 # If trade fails to reach +15% within 45m, exit flat
+  guardian_auto_trail:
+    enabled: true                      # Guardian deterministically ratchets protective SL upward (never lowers SL)
+    lock_breakeven_on_unlock: true     # Once mark >= entry + max(atr_cushion, entry_avoid_band), lock entry + friction
+    friction_cushion_bps: 35.0         # Extra ~0.35% above entry on breakeven lock to cover STT+brokerage
+    chandelier_trail_enabled: true     # Also tighten upward under chandelier_max_sl when profit tiers advance
+    profit_lock_tiers:
+      - [0.12, 0.03]   # +12% mark -> lock at least +3% above entry
+      - [0.20, 0.08]   # +20% mark -> lock at least +8%
+      - [0.30, 0.18]   # +30% mark -> lock at least +18%
+      - [0.40, 0.28]   # +40% mark -> lock at least +28%
   scale_and_trail_engine:
     atr_trail_multiple: 1.25           # Chandelier & breakeven unlock cushion = 1.25 x 15m option ATR (|delta| * 15m ATR)
     graduated_trail_max_step_pct: 0.50 # Max gap closure per single TRAIL_SL step: current_SL + (mark - current_SL) * 0.50
@@ -123,12 +134,7 @@ active_trade_management:
     hard_eod_square_off: "15:15"           # Mandatory 100% cash
 
 three_trader_zero_collision:
-  trader_1:
-    name: "desk/"
-    role: "DMA HFT Index Scalper"
-    runtime: "desk/ (Isolated C++/Python)"
-    symbols: ["NIFTY_FUT", "BANKNIFTY_FUT"]
-    modification_policy: "100% IMMUTABLE_UNTOUCHED"
+  # trader_1 (old desk/) was removed on 2026-12-15. The key stays for config compatibility.
   trader_2:
     name: "trader/"
     role: "Autonomous Quant Trader Daemon"

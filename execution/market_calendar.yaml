@@ -4,9 +4,9 @@
 # they aged silently and a few days of staleness would eventually pick the wrong expiry.
 # `execution/trading_calendar.py` loads this file and `preflight` fails once `as_of` is
 # older than `max_age_days`, so a human has to confirm the dates below.
-as_of: "2026-12-04"
+as_of: "2026-12-23"
 max_age_days: 30
-next_live_session: "2026-12-04" # the session this calendar was checked for
+next_live_session: "2026-12-24" # the session this calendar was checked for
 
 weekly_expiry_weekday:
   nifty_nse: "Tuesday" # NIFTY weekly options; last Tuesday of the month is the monthly F&O expiry
@@ -16,3 +16,5 @@ weekly_expiry_weekday:
 # trading day instead. Only confirmed closures are listed here.
 holidays:
   - "2026-11-24" # Guru Nanak Jayanti
+  - "2026-12-25" # Christmas Day
+  - "2027-01-26" # Republic Day

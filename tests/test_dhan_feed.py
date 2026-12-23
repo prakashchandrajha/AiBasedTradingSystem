@@ -1,0 +1,514 @@
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+for _p in (str(PROJECT_ROOT.parent), str(PROJECT_ROOT), str(PROJECT_ROOT / "execution")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from execution.analytics.options_analytics import OptionStrikeData  # noqa: E402
+from execution.cockpit import cio_helper, session_context  # noqa: E402
+from execution.cockpit.trader_cockpit import TraderCockpit  # noqa: E402
+from execution.core.regime_router import MIN_IVR_HISTORY  # noqa: E402
+from execution.data.dhan_feed import (  # noqa: E402
+    DhanFeed,
+    parse_20_depth_packet,
+    parse_kite_fno_symbol,
+    summarize_depth_20,
+)
+from execution.data.live_kite_feed import LiveMarketSnapshot  # noqa: E402
+from execution.trade.paper_ledger import AIPaperLedger  # noqa: E402
+from tests.test_ai_trader_system import _FakeBridge, _FakeFeed, _FakeNseMcp, _patch_runtime_paths  # noqa: E402
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _sample_scrip_rows() -> List[Dict[str, str]]:
+    return [
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "I",
+            "SEM_SMST_SECURITY_ID": "13",
+            "SEM_TRADING_SYMBOL": "NIFTY",
+            "SEM_CUSTOM_SYMBOL": "Nifty 50",
+            "SEM_INSTRUMENT_NAME": "INDEX",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "E",
+            "SEM_SMST_SECURITY_ID": "2885",
+            "SEM_TRADING_SYMBOL": "RELIANCE",
+            "SEM_CUSTOM_SYMBOL": "Reliance Industries",
+            "SEM_INSTRUMENT_NAME": "EQUITY",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "51234",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-25550-PE",
+            "SEM_EXPIRY_DATE": "2026-12-22 14:30:00",
+            "SEM_STRIKE_PRICE": "25550.00000",
+            "SEM_OPTION_TYPE": "PE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_LOT_UNITS": "65",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "67890",
+            "SEM_TRADING_SYMBOL": "BANKNIFTY-Dec2026-63100-CE",
+            "SEM_EXPIRY_DATE": "2026-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "63100.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_LOT_UNITS": "30",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "58875",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-FUT",
+            "SEM_EXPIRY_DATE": "2099-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "-0.01",
+            "SEM_OPTION_TYPE": "XX",
+            "SEM_INSTRUMENT_NAME": "FUTIDX",
+            "SEM_LOT_UNITS": "65",
+        },
+        # BSE row comes AFTER NSE row to verify NSE_FNO precedence is preserved
+        {
+            "SEM_EXM_EXCH_ID": "BSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "999999",
+            "SEM_TRADING_SYMBOL": "BAJAJ-AUTO-Dec2026-9000-CE",
+            "SEM_EXPIRY_DATE": "2026-12-31 15:30:00",
+            "SEM_STRIKE_PRICE": "9000.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTSTK",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "77777",
+            "SEM_TRADING_SYMBOL": "BAJAJ-AUTO-Dec2026-9000-CE",
+            "SEM_EXPIRY_DATE": "2026-12-31 14:30:00",
+            "SEM_STRIKE_PRICE": "9000.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTSTK",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "BSE",
+            "SEM_SEGMENT": "D",
+            "SEM_SMST_SECURITY_ID": "88888",
+            "SEM_TRADING_SYMBOL": "BAJAJ-AUTO-Dec2026-9000-CE",
+            "SEM_EXPIRY_DATE": "2026-12-31 15:30:00",
+            "SEM_STRIKE_PRICE": "9000.00000",
+            "SEM_OPTION_TYPE": "CE",
+            "SEM_INSTRUMENT_NAME": "OPTSTK",
+        },
+    ]
+
+
+def test_parse_kite_fno_symbol_and_scrip_resolution() -> None:
+    w = parse_kite_fno_symbol("NIFTY26D2225550PE")
+    assert w == {
+        "underlying": "NIFTY",
+        "expiry_date": "2026-12-22",
+        "expiry_month": None,
+        "strike": 25550.0,
+        "option_type": "PE",
+        "is_future": False,
+    }
+
+    m = parse_kite_fno_symbol("BANKNIFTY26DEC63100CE")
+    assert m == {
+        "underlying": "BANKNIFTY",
+        "expiry_date": None,
+        "expiry_month": "2026-12",
+        "strike": 63100.0,
+        "option_type": "CE",
+        "is_future": False,
+    }
+
+    # Special Indian F&O tickers: &, digits, hyphens
+    assert parse_kite_fno_symbol("M&M26DEC3500PE")["underlying"] == "M&M"
+    assert parse_kite_fno_symbol("360ONE26DEC1100CE")["underlying"] == "360ONE"
+    assert parse_kite_fno_symbol("NIFTYNXT5026DEC60000CE")["underlying"] == "NIFTYNXT50"
+    assert parse_kite_fno_symbol("BAJAJ-AUTO26DEC9000CE")["underlying"] == "BAJAJ-AUTO"
+    assert parse_kite_fno_symbol("NIFTY26DECFUT")["is_future"] is True
+
+    feed = DhanFeed(client_id="cid", access_token="tok", scrip_rows=_sample_scrip_rows())
+    assert feed.resolve_security_id("NIFTY26D2225550PE") == "51234"
+    assert feed.resolve_security_id("BANKNIFTY26DEC63100CE") == "67890"
+    assert feed.resolve_contract("BAJAJ-AUTO26DEC9000CE") == ("77777", "NSE_FNO")
+    assert feed.resolve_underlying_id("NIFTY") == ("13", "IDX_I")
+    assert feed.resolve_underlying_id("RELIANCE") == ("2885", "NSE_EQ")
+    assert feed.resolve_index_future_id("NIFTY") == ("58875", "NSE_FNO")
+
+
+def test_parse_20_depth_binary_packet_and_summary() -> None:
+    def _build_side_packet(msg_code: int, prices: List[float], qtys: List[int]) -> bytes:
+        body = b"".join(struct.pack("<dII", p, q, 2) for p, q in zip(prices, qtys))
+        msg_len = 12 + len(body)
+        header = struct.pack("<hBBiI", msg_len, msg_code, 2, 58875, 0)
+        return header + body
+
+    bid_pkt = _build_side_packet(41, [25700.0 - i * 0.5 for i in range(20)], [100] * 5 + [500] * 15)
+    ask_pkt = _build_side_packet(51, [25701.0 + i * 0.5 for i in range(20)], [200] * 5 + [100] * 15)
+
+    combined = bid_pkt + ask_pkt
+    first = parse_20_depth_packet(combined)
+    assert first is not None and first["type"] == "bid" and len(first["levels"]) == 20
+    second = parse_20_depth_packet(first["remaining_data"])
+    assert second is not None and second["type"] == "ask" and len(second["levels"]) == 20
+
+    summary = summarize_depth_20(first["levels"], second["levels"])
+    assert summary["levels_bid"] == 20 and summary["levels_ask"] == 20
+    assert summary["bid_qty5"] == 500
+    assert summary["bid_qty20"] == 8000
+    assert summary["ask_qty5"] == 1000
+    assert summary["ask_qty20"] == 2500
+    # Top-5 shows ask-heavy (-0.333), but full 20-level reveals hidden bid accumulation (+0.524)
+    assert summary["l2_imb_5"] < 0
+    assert summary["l2_imb_20"] > 0.5
+    assert summary["deep_bid_wall"]["quantity"] == 500
+
+
+def test_option_chain_enrichment_and_rolling_iv_history(tmp_path: Path) -> None:
+    calls: List[str] = []
+
+    def _mock_http(method: str, endpoint: str, payload: Any, headers: Dict[str, str]) -> Dict[str, Any]:
+        calls.append(endpoint)
+        if endpoint == "/profile":
+            return {
+                "ok": True,
+                "http_code": 200,
+                "body": {
+                    "activeSegment": "E, D",
+                    "dataPlan": "Active",
+                    "dataValidity": "2027-01-17 23:59:59.0",
+                    "tokenValidity": "19/12/2026 09:43",
+                },
+            }
+        if endpoint == "/optionchain/expirylist":
+            return {"ok": True, "http_code": 200, "body": {"data": ["2099-12-29"]}}
+        if endpoint == "/optionchain":
+            return {
+                "ok": True,
+                "http_code": 200,
+                "body": {
+                    "data": {
+                        "last_price": 1300.5,
+                        "oc": {
+                            "1300.000000": {
+                                "ce": {
+                                    "security_id": 111,
+                                    "last_price": 45.0,  # different from Kite to prove Kite price stays intact
+                                    "top_bid_price": 44.5,
+                                    "top_ask_price": 45.5,
+                                    "oi": 600000,
+                                    "previous_oi": 550000,
+                                    "volume": 20000,
+                                    "previous_close_price": 39.0,
+                                    "implied_volatility": 16.4,
+                                    "greeks": {"delta": 0.53, "gamma": 0.004, "theta": -4.2, "vega": 1.9},
+                                },
+                                "pe": {
+                                    "security_id": 112,
+                                    "last_price": 38.0,
+                                    "top_bid_price": 37.5,
+                                    "top_ask_price": 38.5,
+                                    "oi": 700000,
+                                    "previous_oi": 620000,
+                                    "volume": 18000,
+                                    "previous_close_price": 41.0,
+                                    "implied_volatility": 17.2,
+                                    "greeks": {"delta": -0.47, "gamma": 0.004, "theta": -4.0, "vega": 1.9},
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        if endpoint == "/charts/rollingoption":
+            return {
+                "ok": True,
+                "http_code": 200,
+                "body": {"data": {"ce": {"iv": [13.5, 14.0, 14.5]}}},
+            }
+        return {"ok": False, "http_code": 404, "body": {}}
+
+    feed = DhanFeed(
+        client_id="cid",
+        access_token="tok",
+        scrip_rows=_sample_scrip_rows(),
+        iv_cache_dir=tmp_path / "iv_cache",
+        http_client=_mock_http,
+        min_option_chain_interval_s=0.0,
+    )
+
+    prof = feed.fetch_profile()
+    assert prof is not None and prof["fno_active"] is True and prof["data_plan"] == "Active"
+
+    snap = LiveMarketSnapshot(
+        symbol="RELIANCE",
+        spot_symbol="NSE:RELIANCE",
+        spot_price=1300.0,
+        vwap_live=1299.0,
+        prev_close=1295.0,
+        lot_size=250,
+        strike_step=20.0,
+        expiry="2099-12-29",
+        chain=[
+            OptionStrikeData(
+                strike=1300.0,
+                call_oi=590000,
+                put_oi=690000,
+                call_ltp=42.0,
+                put_ltp=36.0,
+                call_change_oi=0,
+                put_change_oi=0,
+                call_bid=41.8,
+                call_ask=42.2,
+                put_bid=35.8,
+                put_ask=36.2,
+            )
+        ],
+        contract_map={(1300.0, "CE"): "RELIANCE26DEC1300CE", (1300.0, "PE"): "RELIANCE26DEC1300PE"},
+        price_history=[1300.0] * 10,
+        volume_history=[1000] * 10,
+        fetched_at=1000.0,
+    )
+    meta = feed.enrich_snapshot(snap)
+    assert meta["enriched"] is True
+    assert meta["oi_change_hydrated"] == 2
+    assert snap.chain[0].call_ltp == 42.0  # Kite price never overwritten
+    assert snap.chain[0].call_iv == 0.164  # Converted from 16.4% to decimal
+    assert snap.chain[0].call_delta == 0.53
+    assert snap.chain[0].call_change_oi == 50000
+    assert snap.chain[0].put_change_oi == 80000
+
+    res = feed.fetch_rolling_iv_history("NIFTY", sessions=62, throttle_seconds=0.0)
+    assert res["ok"] is True and res["sessions"] >= 62
+    hist = feed.get_cached_iv_history("NIFTY")
+    assert len(hist) >= 62 and all(abs(v - 0.14) < 1e-6 for v in hist)
+
+
+def test_cockpit_inspect_symbol_enrichment_offline_fallback_and_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    iv_dir = tmp_path / "iv_cache"
+    iv_dir.mkdir(parents=True, exist_ok=True)
+    # Seed 65 sessions of NIFTY IV history (12%..18%) so IVR computes cleanly offline
+    daily_iv = {f"2026-09-{i + 1:02d}": round(0.12 + (i % 7) * 0.01, 4) for i in range(30)}
+    daily_iv.update({f"2026-10-{i + 1:02d}": round(0.12 + (i % 7) * 0.01, 4) for i in range(30)})
+    daily_iv.update({f"2026-11-{i + 1:02d}": 0.14 for i in range(5)})
+    (iv_dir / "NIFTY_iv_history.json").write_text(
+        json.dumps({"symbol": "NIFTY", "daily_iv": daily_iv}),
+        encoding="utf-8",
+    )
+
+    def _mock_http(method: str, endpoint: str, payload: Any, headers: Dict[str, str]) -> Dict[str, Any]:
+        if endpoint == "/profile":
+            return {"ok": True, "http_code": 200, "body": {"activeSegment": "E, ", "dataPlan": "Active"}}
+        if endpoint == "/optionchain/expirylist":
+            return {"ok": True, "http_code": 200, "body": {"data": ["2099-12-29"]}}
+        if endpoint == "/optionchain":
+            return {
+                "ok": True,
+                "http_code": 200,
+                "body": {
+                    "data": {
+                        "last_price": 24505.0,
+                        "oc": {
+                            "24500.000000": {
+                                "ce": {
+                                    "last_price": 110.0,
+                                    "top_bid_price": 109.5,
+                                    "top_ask_price": 110.5,
+                                    "oi": 2000000,
+                                    "previous_oi": 1950000,
+                                    "volume": 500000,
+                                    "previous_close_price": 105.0,
+                                    "implied_volatility": 15.5,
+                                    "greeks": {"delta": 0.52},
+                                },
+                                "pe": {
+                                    "last_price": 108.0,
+                                    "top_bid_price": 107.5,
+                                    "top_ask_price": 108.5,
+                                    "oi": 2200000,
+                                    "previous_oi": 2100000,
+                                    "volume": 480000,
+                                    "previous_close_price": 112.0,
+                                    "implied_volatility": 16.0,
+                                    "greeks": {"delta": -0.48},
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        if endpoint == "/charts/intraday":
+            ts0 = 1795900000
+            closes = [24500.0 + ((i % 4 - 1.5) * 0.2) for i in range(45)]
+            return {
+                "ok": True,
+                "http_code": 200,
+                "body": {
+                    "data": {
+                        "open": closes,
+                        "high": [c + 1.0 for c in closes],
+                        "low": [c - 1.0 for c in closes],
+                        "close": closes,
+                        "volume": [1000] * len(closes),
+                        "timestamp": [ts0 + i * 300 for i in range(len(closes))],
+                    }
+                },
+            }
+        return {"ok": False, "http_code": 404, "body": {}}
+
+    def _mock_depth(sec_id: str, seg: str, timeout_s: float) -> Dict[str, Any]:
+        return {
+            "levels_bid": 20,
+            "levels_ask": 20,
+            "bid_qty5": 500,
+            "ask_qty5": 700,
+            "bid_qty20": 4200,
+            "ask_qty20": 2600,
+            "l2_imb_5": -0.167,
+            "l2_imb_20": 0.235,
+            "deep_bid_wall": {"price": 24495.0, "quantity": 900, "orders": 4},
+            "deep_ask_wall": {"price": 24515.0, "quantity": 400, "orders": 2},
+        }
+
+    dhan = DhanFeed(
+        client_id="cid",
+        access_token="tok",
+        scrip_rows=_sample_scrip_rows(),
+        iv_cache_dir=iv_dir,
+        http_client=_mock_http,
+        depth_fetcher=_mock_depth,
+        min_option_chain_interval_s=0.0,
+    )
+    market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
+    cockpit = TraderCockpit(
+        ledger=AIPaperLedger(db_path=tmp_path / "trades.db"),
+        feed=_FakeFeed(),
+        bridge=_FakeBridge(),
+        nse_mcp=_FakeNseMcp(),
+        now_fn=lambda: market_dt,
+        dhan_feed=dhan,
+    )
+    cockpit._mc_engine = None
+
+    insp = cockpit.inspect_symbol("NIFTY", query_nse_mcp=False)
+    assert insp["status"] == "OK"
+    assert insp["data_source"] == "kite"
+    assert insp["dhan"]["enrichment"]["enriched"] is True
+    assert insp["dhan"]["depth_20"]["l2_imb_20"] == 0.235
+    assert insp["gex_nuvama"]["ivr_sessions"] >= MIN_IVR_HISTORY
+    assert insp["gex_nuvama"]["ivr_percentile"] is not None
+    assert "DhanPro:" in insp["formatted_text"]
+
+    # Kite offline fallback -> Dhan read-only option chain + 5m bars
+    cockpit.feed.fetch_spot_and_option_chain = lambda *a, **kw: None  # type: ignore[method-assign]
+    fallback_insp = cockpit.inspect_symbol("NIFTY", query_nse_mcp=False)
+    assert fallback_insp["status"] == "OK"
+    assert fallback_insp["data_source"] == "dhan_readonly"
+
+    # Session context + preflight report Dhan session & IVR cache cleanly
+    ctx = session_context.collect_session_context(cockpit=cockpit, now_ist=market_dt)
+    assert ctx["ivr_status_unimplemented"] is False
+
+    pre = cio_helper.run_preflight(cockpit=cockpit, check_cuda=False)
+    assert pre["dhan_session"]["valid"] is True
+    assert pre["dhan_session"]["data_plan"] == "Active"
+    assert pre["dhan_session"]["fno_active"] is False
+    assert "DhanSession:" in pre["formatted_text"]
+
+
+def test_dhan_login_totp_and_profile_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.dhan_login as dl
+
+    # RFC 6238 Appendix B test vector (secret="12345678901234567890" -> base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+    assert dl.generate_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", for_time=59) == "287082"
+
+    local_sess = tmp_path / ".dhan_session"
+    monkeypatch.setattr(dl, "SESSION_PATH", local_sess)
+    monkeypatch.setattr(dl, "READONLY_FALLBACK_SESSION", tmp_path / "missing_st_session")
+    dl.save_session("10001", "tok-abc", client_name="TEST", expiry_time="2026-12-19T09:00:00")
+    loaded = dl.load_session()
+    assert loaded is not None and loaded["client_id"] == "10001"
+
+    f = DhanFeed(session_path=local_sess)
+    assert f.is_configured(require_today=True) is True
+    local_sess.write_text(
+        json.dumps({"client_id": "10001", "access_token": "tok-old", "date": "2020-01-01"}),
+        encoding="utf-8",
+    )
+    assert f.is_configured(require_today=False) is True
+    assert f.is_configured(require_today=True) is False
+
+
+def test_dhan_session_retry_on_invalid_token_fundlimit_and_holiday_dte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as tc
+    import execution.data.dhan_feed as df_mod
+    from datetime import date
+    from execution.core.trading_policy import get_trading_policy
+
+    local_sess = tmp_path / "local.dhan_session"
+    fallback_sess = tmp_path / "st.dhan_session"
+    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
+    local_sess.write_text(
+        json.dumps({"client_id": "111", "access_token": "stale_tok", "date": today_iso, "timestamp": f"{today_iso}T08:58:00"}),
+        encoding="utf-8",
+    )
+    fallback_sess.write_text(
+        json.dumps({"client_id": "111", "access_token": "fresh_tok", "date": today_iso, "timestamp": f"{today_iso}T09:41:00"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(df_mod, "DEFAULT_SESSION_PATH", local_sess)
+    monkeypatch.setattr(df_mod, "READONLY_SMARTTRADING_SESSION", fallback_sess)
+
+    seen_tokens: List[str] = []
+
+    def _mock_http(method: str, endpoint: str, payload: Any, headers: Dict[str, str]) -> Dict[str, Any]:
+        tok = headers.get("access-token", "")
+        seen_tokens.append(f"{endpoint}:{tok}")
+        if tok == "stale_tok":
+            return {"ok": False, "http_code": 400, "body": {"errorCode": "DH-906", "errorMessage": "Invalid Token"}}
+        if endpoint == "/fundlimit":
+            return {"ok": True, "http_code": 200, "body": {"availabelBalance": 20821.18, "withdrawableBalance": 20821.18}}
+        if endpoint == "/profile":
+            return {"ok": True, "http_code": 200, "body": {"activeSegment": "E, D", "dataPlan": "Active"}}
+        return {"ok": False, "http_code": 404, "body": {}}
+
+    feed = DhanFeed(scrip_rows=_sample_scrip_rows(), http_client=_mock_http)
+    prof = feed.fetch_profile()
+    funds = feed.fetch_fundlimit()
+    assert prof is not None and prof["fno_active"] is True
+    assert funds is not None and funds["available_balance"] == 20821.18
+    assert seen_tokens[0].endswith(":fresh_tok")
+
+    # Even if stale token is explicitly passed first, _request retries alternate valid token when available
+    monkeypatch.setenv("DHAN_CLIENT_ID", "")
+    monkeypatch.setenv("DHAN_ACCESS_TOKEN", "")
+    assert tc.compute_trading_days_to_expiry("2026-12-29", today=date(2026, 12, 24)) == 2  # Dec 25 holiday excluded
+
+    pol = get_trading_policy()
+    assert pol.demat_budget_inr == 20000.0
+    assert pol.max_single_trade_risk_inr == 2500.0
+    assert pol.live_broker == "dhan"
+    assert pol.guardian_auto_trail_enabled is True

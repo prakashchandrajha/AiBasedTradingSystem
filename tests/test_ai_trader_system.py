@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 End-to-end offline tests for the Master/Slave AI Trader architecture:
-- modules/desk 2026 friction + DeskBridge fallback + multi-table collision detection
+- modules/telemetry 2026 friction + local pulse fallback + multi-table collision detection
 - modules/varuma verified official NSE MCP helpers
 - screener_bridge (:8776 HTTP queue + fundamental/news risk scoring)
 - armed_triggers (CE/PE barrier triggers, ask/short-bid slippage veto, TTL expiry)
@@ -34,27 +34,27 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import armed_triggers
-from broker_execution import PaperExecutionBroker
-import guardian
-from live_kite_feed import LiveMarketSnapshot
+import execution.trade.armed_triggers as armed_triggers
+from execution.trade.broker_execution import PaperExecutionBroker
+import execution.trade.guardian as guardian
+from execution.data.live_kite_feed import LiveMarketSnapshot
 import mcp_server
-from options_analytics import OptionStrikeData
-import paper_ledger
-from paper_ledger import AIPaperLedger
-import doc_contract
-import doc_drift
-import reconciler
-import safe_mode_control
-import screener_bridge
-import session_context
-import trader_cockpit
-from trader_cockpit import TraderCockpit
-import trading_calendar
-import trading_policy
-from trading_policy import TradingPolicy, get_trading_policy
+from execution.analytics.options_analytics import OptionStrikeData
+import execution.trade.paper_ledger as paper_ledger
+from execution.trade.paper_ledger import AIPaperLedger
+import execution.tools.doc_contract as doc_contract
+import execution.tools.doc_drift as doc_drift
+import execution.core.reconciler as reconciler
+import execution.core.safe_mode_control as safe_mode_control
+import execution.data.screener_bridge as screener_bridge
+import execution.cockpit.session_context as session_context
+import execution.cockpit.trader_cockpit as trader_cockpit
+from execution.cockpit.trader_cockpit import TraderCockpit
+import execution.core.trading_calendar as trading_calendar
+import execution.core.trading_policy as trading_policy
+from execution.core.trading_policy import TradingPolicy, get_trading_policy
 
-from modules.desk.engine import DeskTelemetryEngine
+from modules.telemetry.engine import TelemetryEngine
 from modules.varuma.engine import NseOfficialMcpClient, VarumaCandidate, VarumaSelectionResult
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -318,31 +318,31 @@ def _make_test_cockpit(
     fd = feed or _FakeFeed()
     led = AIPaperLedger(db_path=tmp_path / "test_ledger.db")
     broker = PaperExecutionBroker(ledger=led, feed=fd)
-    desk_eng = DeskTelemetryEngine(
+    telemetry_eng = TelemetryEngine(
         pulse_path=None,
         master_db_path=tmp_path / "no_desk.db",
         max_pulse_age_seconds=15.0,
         bridge=br,
     )
     # Prevent reading real /dev/shm pulse in isolated unit test
-    desk_eng.DEFAULT_SHM_LOCATIONS = [tmp_path / "missing_shm.json"]
-    desk_eng.DEFAULT_MASTER_DB_PATHS = [tmp_path / "missing_master.db"]
+    telemetry_eng.DEFAULT_SHM_LOCATIONS = [tmp_path / "missing_shm.json"]
+    telemetry_eng.DEFAULT_MASTER_DB_PATHS = [tmp_path / "missing_master.db"]
     return TraderCockpit(
         policy=pol,
         ledger=led,
         feed=fd,
         broker=broker,
         bridge=br,
-        desk_engine=desk_eng,
+        telemetry_engine=telemetry_eng,
         varuma=_FakeVaruma(),
         nse_mcp=_FakeNseMcp(),
-        desk_solver=None,
+        telemetry_solver=None,
         now_fn=(lambda: now_dt) if now_dt else None,
     )
 
 
 # ==============================================================================
-# 1. modules/desk & modules/varuma Extensions
+# 1. modules/telemetry & modules/varuma Extensions
 # ==============================================================================
 
 def test_desk_2026_friction_bridge_fallback_and_paper_trades_collision(tmp_path: Path) -> None:
@@ -354,7 +354,7 @@ def test_desk_2026_friction_bridge_fallback_and_paper_trades_collision(tmp_path:
     conn.close()
 
     bridge = _FakeBridge(open_positions=[{"underlying": "ICICIBANK"}])
-    eng = DeskTelemetryEngine(
+    eng = TelemetryEngine(
         pulse_path=None,
         master_db_path=db_path,
         max_pulse_age_seconds=15.0,
@@ -371,10 +371,10 @@ def test_desk_2026_friction_bridge_fallback_and_paper_trades_collision(tmp_path:
     pulse = eng.read_pulse(now_timestamp=bridge._pulse["timestamp"] + 1.0)
     assert pulse.is_fresh is True
     assert pulse.nifty_ltp == 24500.0
-    assert set(pulse.open_desk_symbols) == {"HDFCBANK", "ICICIBANK"}
+    assert set(pulse.open_symbols) == {"HDFCBANK", "ICICIBANK"}
 
     # Explicit non-existent pulse_path override MUST still fail closed (no bridge fallback)
-    eng_strict = DeskTelemetryEngine(pulse_path=tmp_path / "does_not_exist.json", bridge=bridge)
+    eng_strict = TelemetryEngine(pulse_path=tmp_path / "does_not_exist.json", bridge=bridge)
     eng_strict.DEFAULT_SHM_LOCATIONS = [tmp_path / "absent.json"]
     assert eng_strict.read_pulse().is_fresh is False
 
@@ -618,12 +618,13 @@ def test_cockpit_briefing_coiled_ready_and_trade_lifecycle(monkeypatch: pytest.M
     assert insp["spot_barriers"]["ce_trigger"] > insp["spot"]
     assert len(insp["contracts"]["recommended"]) >= 1
 
-    # 3. Safety vetoes: invalid SL & excessive risk (> 3500)
+    # 3. Safety vetoes: invalid SL & excessive risk (above the configured max_single_trade_risk_inr)
     rej_sl = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=45.0)
     assert rej_sl["status"] == "REJECTED" and "INVALID_OPTION_SL" in rej_sl["reason"]
 
-    # lot=250 * risk(42.2 - 20.0 = 22.2) = 5550 > 3500
-    rej_risk = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=20.0)
+    # Pick the lowest legal stop: risk (42.2 - 0.05) * 250 = 10,537.5, above the
+    # per-trade cap (max_single_trade_risk_inr x 1.05), so the per-trade gate rejects first.
+    rej_risk = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=0.05)
     assert rej_risk["status"] == "REJECTED" and "EXCEEDS_MAX_TRADE_RISK" in rej_risk["reason"]
 
     # 4. E-4 physical delivery ban on single stock (expiry 2 trading days out)
@@ -646,10 +647,10 @@ def test_cockpit_briefing_coiled_ready_and_trade_lifecycle(monkeypatch: pytest.M
     assert ent["status"] == "OPENED_TRADE"
     tid = ent["trade_id"]
 
-    # 6. Desk collision veto if Desk holds INFY
+    # 6. Telemetry collision veto if Desk holds INFY
     cockpit.bridge._open_positions = [{"underlying": "INFY"}]
     rej_col = _authorize(cockpit, "INFY", "PE", "INFY26DEC1600PE", lots=1, stop_loss_option=28.0)
-    assert rej_col["status"] == "REJECTED" and "DESK_COLLISION" in rej_col["reason"]
+    assert rej_col["status"] == "REJECTED" and "TELEMETRY_COLLISION" in rej_col["reason"]
 
     # 7. Manage position: TRAIL_SL -> PARTIAL_BOOK -> BOOK_PROFIT
     cockpit.feed.contract_quotes["RELIANCE26DEC1300CE"]["mark"] = 50.0
@@ -792,10 +793,10 @@ def test_mcp_server_registers_all_trader_tools_and_executes(monkeypatch: pytest.
         mcp_server.set_cockpit(None)
 
 
-def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
+def test_live_broker_buys_ce_pe_and_briefing_surfaces_telemetry_macro_and_nse_query(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from broker_execution import LiveKiteExecutionBroker
+    from execution.trade.broker_execution import LiveKiteExecutionBroker
 
     _patch_runtime_paths(monkeypatch, tmp_path)
     placed_orders: List[Dict[str, Any]] = []
@@ -852,9 +853,9 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
     assert placed_orders[0]["transaction_type"] == "BUY"
 
     brief = cockpit.build_briefing(top_n=3, force_refresh=True)
-    assert brief["desk_macro"]["nifty_fut_ofi_z"] == 1.65
-    assert brief["desk_macro"]["nifty_aggressor_imb_z"] == 1.25
-    assert brief["desk_macro"]["recent_scanner_bursts"] == [{"symbol": "NIFTY", "burst": "UP"}]
+    assert brief["telemetry_macro"]["nifty_fut_ofi_z"] == 1.65
+    assert brief["telemetry_macro"]["nifty_aggressor_imb_z"] == 1.25
+    assert brief["telemetry_macro"]["recent_scanner_bursts"] == [{"symbol": "NIFTY", "burst": "UP"}]
 
     # Verify popup.js POST /jobs + GET /jobs compatibility
     srv = screener_bridge.start_screener_server(host="127.0.0.1", port=0, intel_path=tmp_path / "pop.json")
@@ -883,7 +884,7 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_desk_macro_and_nse_query(
 
 
 def test_atr_15m_aggregation_and_overnight_gap_isolation() -> None:
-    from technical_lens import TechnicalLensEngine
+    from execution.analytics.technical_lens import TechnicalLensEngine
 
     # Build 6 intraday 15m candles across 2 dates separated by a +300pt overnight gap.
     # Each 5m bar spans ~4 pts (each 15m candle spans ~10 pts).
@@ -913,7 +914,7 @@ def test_atr_15m_aggregation_and_overnight_gap_isolation() -> None:
 def test_atr_microstructure_and_graduated_trailing_guards(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from broker_execution import LiveKiteExecutionBroker
+    from execution.trade.broker_execution import LiveKiteExecutionBroker
 
     _patch_runtime_paths(monkeypatch, tmp_path)
 
@@ -1045,7 +1046,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
 def test_cio_helper_preflight_pulse_and_sl_audit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import cio_helper
+    import execution.cockpit.cio_helper as cio_helper
 
     _patch_runtime_paths(monkeypatch, tmp_path)
     market_dt = datetime(2026, 11, 30, 10, 30, tzinfo=IST)
@@ -1081,7 +1082,7 @@ def test_cio_helper_preflight_pulse_and_sl_audit(
     assert pulse["open_trades"][0]["trailing_guidance"]["atr_cushion"] > 0
     assert pulse["pnl"]["combined_daily_pnl_inr"] == pulse["pnl"]["today_realized_pnl_inr"] + pulse["pnl"]["total_unrealized_pnl_inr"]
     assert "Trade #" in pulse["formatted_text"]
-    assert "DeskFresh=" in pulse["formatted_text"]
+    assert "PulseFresh=" in pulse["formatted_text"]
     assert "Hold:" in pulse["formatted_text"]
     assert pulse["open_trades"][0]["position_math"]["status"] == "OK"
 
@@ -1089,11 +1090,20 @@ def test_cio_helper_preflight_pulse_and_sl_audit(
 def test_combined_drawdown_zero_quote_and_spread_reconciliation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import cio_helper
+    import execution.cockpit.cio_helper as cio_helper
 
     _patch_runtime_paths(monkeypatch, tmp_path)
     market_dt = datetime(2026, 11, 30, 11, 0, tzinfo=IST)
-    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=60000.0,
+        max_position_deployment_inr=60000.0,
+        max_concurrent_positions=3,
+        max_single_trade_risk_inr=3000.0,
+        daily_loss_limit_inr=6000.0,
+        spread_entry_enabled=True,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
     cockpit._mc_engine = None
     tpath = tmp_path / "armed_triggers.json"
 
@@ -1145,11 +1155,16 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
 
     ent_open = _authorize(cockpit, "NIFTY", "CE", "NIFTY26DEC24500CE", lots=1, stop_loss_option=90.0)
     assert ent_open["status"] == "OPENED_TRADE"
-    cockpit.feed.contract_quotes["NIFTY26DEC24500CE"].update({"bid": 75.0, "mark": 75.0, "ltp": 75.0})  # (75-110.5)*75 = -2662.5 unr -> combined <= -6000
+    auth = cockpit.get_trading_authority()
+    limit = round(-float(cockpit.policy.daily_loss_limit_inr), 2)
+    realized = float(auth["budget"]["today_realized_pnl_inr"])
+    # Move the mark low enough that realized + unrealized cross the configured daily halt.
+    target_bid = max(0.05, round(110.5 - ((-limit - 500.0) - realized) / 75.0, 2))
+    cockpit.feed.contract_quotes["NIFTY26DEC24500CE"].update({"bid": target_bid, "mark": target_bid, "ltp": target_bid})
 
     auth = cockpit.get_trading_authority()
-    assert auth["budget"]["today_realized_pnl_inr"] > -6000.0
-    assert auth["budget"]["combined_daily_pnl_inr"] <= -6000.0
+    assert auth["budget"]["today_realized_pnl_inr"] > limit
+    assert auth["budget"]["combined_daily_pnl_inr"] <= limit
     assert auth["budget"]["drawdown_halted"] is True
 
     rej_dd = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
@@ -1174,7 +1189,7 @@ def test_combined_drawdown_zero_quote_and_spread_reconciliation(
 # ==============================================================================
 
 def test_desk_nested_schema_no_fake_vix_and_varuma_premarket_check(tmp_path: Path) -> None:
-    from modules.desk.engine import DeskTelemetryEngine
+    from modules.telemetry.engine import TelemetryEngine
     from modules.varuma.engine import VarumaEngine
 
     # 1. Nested macro_tide / frontier parsing without fake 14.5 VIX
@@ -1191,7 +1206,7 @@ def test_desk_nested_schema_no_fake_vix_and_varuma_premarket_check(tmp_path: Pat
     }
     pfile = tmp_path / "pulse.json"
     pfile.write_text(json.dumps(nested_pulse), encoding="utf-8")
-    eng_file = DeskTelemetryEngine(pulse_path=pfile, master_db_path=tmp_path / "no.db")
+    eng_file = TelemetryEngine(pulse_path=pfile, master_db_path=tmp_path / "no.db")
     res_f = eng_file.read_pulse(now_timestamp=nested_pulse["timestamp"] + 1.0)
     assert res_f.is_fresh is True
     assert res_f.india_vix == 16.35
@@ -1202,7 +1217,7 @@ def test_desk_nested_schema_no_fake_vix_and_varuma_premarket_check(tmp_path: Pat
     # Missing VIX in file must fail closed (is_fresh=False, india_vix=0.0), NEVER fake 14.5
     pfile_bad = tmp_path / "pulse_bad.json"
     pfile_bad.write_text(json.dumps({"timestamp": time.time(), "nifty_ltp": 25000.0}), encoding="utf-8")
-    eng_bad = DeskTelemetryEngine(pulse_path=pfile_bad, master_db_path=tmp_path / "no.db")
+    eng_bad = TelemetryEngine(pulse_path=pfile_bad, master_db_path=tmp_path / "no.db")
     res_bad = eng_bad.read_pulse()
     assert res_bad.is_fresh is False
     assert res_bad.india_vix == 0.0
@@ -1217,10 +1232,10 @@ def test_desk_nested_schema_no_fake_vix_and_varuma_premarket_check(tmp_path: Pat
 
 
 def test_sensibull_nuvama_directional_walls_live_iv_and_0dte(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import cio_helper
-    from greeks_gex import FrontierAnalyticsEngine, effective_dte_days
+    import execution.cockpit.cio_helper as cio_helper
+    from execution.analytics.greeks_gex import FrontierAnalyticsEngine, effective_dte_days
     from modules.sensibull.engine import OptionStrikeData as SOpt, SensibullEngine
-    from execution.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
+    from execution.analytics.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
 
     # 1. Sensibull + Nuvama: huge call_oi ITM below spot (25700) must NOT invert Call Wall below spot (25800)
     s_chain = [
@@ -1269,7 +1284,7 @@ def test_sensibull_nuvama_directional_walls_live_iv_and_0dte(tmp_path: Path, mon
 def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from live_kite_feed import LiveKiteFeed
+    from execution.data.live_kite_feed import LiveKiteFeed
 
     _patch_runtime_paths(monkeypatch, tmp_path)
     market_dt = datetime(2026, 12, 2, 10, 30, tzinfo=IST)
@@ -1285,7 +1300,7 @@ def test_5m_cache_ttl_stage2_chop_cooldown_spread_and_mfe_mae(
             return [{"date": "2026-12-02 09:20:00", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000}]
 
     monkeypatch.setattr(feed, "_ensure_kite", lambda: _MockKite())
-    import live_kite_feed as lkf
+    import execution.data.live_kite_feed as lkf
 
     fake_ai = tmp_path / "exec_dir"
     cache_dir = fake_ai / "runtime" / "history_cache"
@@ -1354,8 +1369,8 @@ def test_nse_expiry_weekday_and_structural_target_never_zero(tmp_path: Path) -> 
     never emit a 0.0 structural target that reads as 'already achieved' downstream."""
     from datetime import date
 
-    from execution.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
-    from trading_policy import TradingPolicy
+    from execution.analytics.options_analytics import NuvamaOptionsEngine, OptionStrikeData as NOpt
+    from execution.core.trading_policy import TradingPolicy
 
     # 1. NSE schedule: NIFTY weekly + all NSE monthly F&O expiry sit on Tuesday.
     assert TradingPolicy.is_expiry_day(date(2026, 12, 8)) is True   # Tuesday (weekly)
@@ -1385,8 +1400,8 @@ def test_executor_poll_grid_is_wired_into_the_mc_gate() -> None:
     A polled 4 s executor cannot fill at the 5-minute bar's low. If this wiring is lost the
     gate silently reverts to an adversarial fill and overstates stop losses ~2x on 0-DTE.
     """
-    from mcuda import APEXConfig
-    from trading_policy import get_trading_policy
+    from simulator.mcuda import APEXConfig
+    from execution.core.trading_policy import get_trading_policy
 
     pol = get_trading_policy()
     assert pol.executor_poll_seconds == pytest.approx(4.0)
@@ -1399,7 +1414,7 @@ def test_executor_poll_grid_is_wired_into_the_mc_gate() -> None:
             APEXConfig(executor_poll_seconds=bad)
 
     # The live cockpit engine must carry the policy value, not the class default.
-    import trader_cockpit
+    import execution.cockpit.trader_cockpit as trader_cockpit
 
     cp = trader_cockpit.TraderCockpit.__new__(trader_cockpit.TraderCockpit)
     cp.policy = pol
@@ -1416,7 +1431,7 @@ def test_tape_selfcheck_and_guardian_records_it(tmp_path: Path, monkeypatch: pyt
     Locks in: (a) the offline harness verifies itself, (b) guardian actually appends to it
     without any extra API call, (c) a broken recorder never breaks the safety loop.
     """
-    import tape as tape_mod
+    import execution.data.tape as tape_mod
 
     assert tape_mod.selfcheck(tmp_path / "selfcheck") == 0
 
@@ -1475,7 +1490,7 @@ def test_tape_drops_after_hours_rows_and_one_sided_depth(tmp_path: Path) -> None
     refuses them instead of writing a sample where spot could not move.
     """
     import numpy as np
-    import tape as tape_mod
+    import execution.data.tape as tape_mod
 
     rec = tape_mod.TapeRecorder(tmp_path / "tape_hygiene", flush_every=1)
     inside = datetime(2026, 12, 2, 10, 30, tzinfo=IST).timestamp()  # Wednesday
@@ -1508,8 +1523,8 @@ def test_index_l1_depth_comes_from_the_front_month_future(
     """
     import numpy as np
     import sqlite3
-    import tape as tape_mod
-    from live_kite_feed import LiveKiteFeed
+    import execution.data.tape as tape_mod
+    from execution.data.live_kite_feed import LiveKiteFeed
 
     class _Kite:
         def __init__(self) -> None:
@@ -1592,7 +1607,7 @@ def test_index_fut_front_month_is_read_from_the_instruments_file(tmp_path: Path)
     index book for SBIN and an expired month for NIFTY. `_index_fut_l1` only quotes
     `INDEX_SPOT_MAP` names, so the map must be built the same way.
     """
-    from live_kite_feed import LiveKiteFeed
+    from execution.data.live_kite_feed import LiveKiteFeed
 
     today = datetime.now(IST).date()
     dec = (today + timedelta(days=10)).isoformat()
@@ -1647,7 +1662,7 @@ def test_tape_tags_the_future_book_only_and_leaves_spot_rows_untagged(
     without telling anyone which book the row actually measured.
     """
     import sqlite3
-    import tape as tape_mod
+    import execution.data.tape as tape_mod
 
     inside = datetime(2026, 12, 2, 10, 31, tzinfo=IST).timestamp()
 
@@ -1693,7 +1708,7 @@ def test_tape_report_scores_only_rows_that_measured_the_feature() -> None:
     it left out.
     """
     import numpy as np
-    import tape as tape_mod
+    import execution.data.tape as tape_mod
 
     ts = np.array([100.0 + 4.0 * i for i in range(10)])
     l1 = np.full(10, np.nan)
@@ -1719,7 +1734,16 @@ def test_book_risk_cap_rejects_when_open_risk_consumes_daily_limit(
 ) -> None:
     _patch_runtime_paths(monkeypatch, tmp_path)
     market_dt = datetime(2026, 11, 30, 10, 15, tzinfo=IST)
-    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=60000.0,
+        max_position_deployment_inr=60000.0,
+        max_concurrent_positions=3,
+        max_single_trade_risk_inr=3000.0,
+        daily_loss_limit_inr=6000.0,
+        spread_entry_enabled=True,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
     cockpit._mc_engine = None
 
     # Rs 4,000 of live risk at the current stop on an unrelated underlying.
@@ -1728,18 +1752,22 @@ def test_book_risk_cap_rejects_when_open_risk_consumes_daily_limit(
         lots=1, lot_size=200, entry_ts=market_dt.isoformat(),
     )
 
-    res = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    # Size the new trade above the policy remaining risk (limit - 4,000 open risk),
+    # but still below the per-trade cap, so only the book-level cap can reject it.
+    limit = float(cockpit.policy.daily_loss_limit_inr)
+    over_book_sl = round(42.2 - (limit - 4000.0 + 500.0) / 250.0, 2)
+    res = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=over_book_sl)
     assert res["status"] == "REJECTED"
     assert "BOOK_RISK_CAP_EXCEEDED" in res["reason"]
 
     auth = cockpit.get_trading_authority()
     assert auth["budget"]["open_risk_inr"] == 4000.0
-    assert auth["budget"]["remaining_risk_inr"] == 2000.0
+    assert auth["budget"]["remaining_risk_inr"] == round(limit - 4000.0, 2)
 
 
 def test_gex_flip_finds_spot_zero_gamma_crossing() -> None:
-    from greeks_gex import FrontierAnalyticsEngine
-    from options_analytics import OptionStrikeData as GOpt
+    from execution.analytics.greeks_gex import FrontierAnalyticsEngine
+    from execution.analytics.options_analytics import OptionStrikeData as GOpt
 
     # Realistic Put-below-spot / Call-above-spot OI layout: zero-gamma sits near 25020, NOT call wall 25200.
     chain = [
@@ -1757,7 +1785,7 @@ def test_gex_flip_finds_spot_zero_gamma_crossing() -> None:
 
 def test_cas_78_bars_mcuda_calib_load_and_spot_vol_leverage(tmp_path: Path) -> None:
     import numpy as np
-    from mcuda import (
+    from simulator.mcuda import (
         APEXConfig,
         EnhancedAPEXOptionMonteCarlo,
         variance_profile_from_calibration_file,
@@ -1807,7 +1835,7 @@ def test_cas_78_bars_mcuda_calib_load_and_spot_vol_leverage(tmp_path: Path) -> N
 def test_compliance_guard_ops_throttle_and_17070_exit_recovery(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from broker_execution import ComplianceGuard, LiveKiteExecutionBroker
+    from execution.trade.broker_execution import ComplianceGuard, LiveKiteExecutionBroker
 
     now_t = [100.0]
     sleeps: List[float] = []
@@ -1869,9 +1897,9 @@ def test_zero_dte_spread_elm_margin_gate_and_briefing_snapshot_tape(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import numpy as np
-    import guardian
-    import tape as tape_mod
-    import cio_helper
+    import execution.trade.guardian as guardian
+    import execution.data.tape as tape_mod
+    import execution.cockpit.cio_helper as cio_helper
 
     _patch_runtime_paths(monkeypatch, tmp_path)
     exp_tue = datetime(2026, 12, 8, 10, 15, tzinfo=IST)  # Tuesday NSE NIFTY expiry -> is_expiry_day=True
@@ -2247,7 +2275,7 @@ def test_watchdog_restarts_guardian_on_a_stale_heartbeat(
 # ==============================================================================
 
 def _leg_test_broker(tmp_path: Path, script: List[Dict[str, Any]]):
-    from broker_execution import LiveKiteExecutionBroker
+    from execution.trade.broker_execution import LiveKiteExecutionBroker
 
     class _ScriptedKite:
         VARIETY_REGULAR = "regular"
@@ -2499,7 +2527,7 @@ def test_clear_safe_mode_logs_who_and_why_and_starts_the_entry_cooldown(
 def test_every_logged_decision_appends_a_readable_journal_line(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # `06_agent_handover.md` step 2 and `session_context.journal_path` both point an agent
+    # `00_START_HERE.md` step 2 and `session_context.journal_path` both point an agent
     # at ai-docs/journal/YYYY-MM-DD.md; before this, nothing ever wrote that file.
     _patch_runtime_paths(monkeypatch, tmp_path)
     journal_dir = tmp_path / "journal"
@@ -2532,7 +2560,7 @@ def test_every_logged_decision_appends_a_readable_journal_line(
 def test_the_market_calendar_is_dated_and_a_stale_one_fails_preflight(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import cio_helper
+    import execution.cockpit.cio_helper as cio_helper
 
     # strategy.yaml used to carry the expiry calendar with no date of its own, so it aged
     # silently. The calendar is now a dated file and preflight fails when it is too old.
@@ -2705,14 +2733,9 @@ def test_router_never_returns_a_doc_that_does_not_exist() -> None:
         session_context.DOC_SELECTION,
         session_context.DOC_MANAGEMENT,
         session_context.DOC_FAILURES,
-        session_context.DOC_PORTFOLIO_RISK,
-        session_context.DOC_HANDOVER,
         session_context.DOC_REVIEW,
         session_context.DOC_SAFE_MODE,
-        session_context.DOC_LIVE,
-        session_context.DOC_SCHEMA,
-        session_context.DOC_TOOLS,
-        session_context.DOC_GLOSSARY,
+        "00_START_HERE.md",
     ):
         assert (PROJECT_ROOT / "ai-docs" / doc).is_file(), doc
     assert (PROJECT_ROOT / "AGENTS.md").is_file()
@@ -2737,7 +2760,7 @@ def test_the_doc_contract_flags_a_stale_tool_and_a_missing_path() -> None:
     missing = doc_contract.missing_sections(text)
     assert "Header" in missing and "Decision table" in missing
     # A real tool, a real internal function and a real path all pass.
-    ok = "`get_session_context`, `log_cio_decision`, `execution/reconciler.py`"
+    ok = "`get_session_context`, `log_cio_decision`, `execution/core/reconciler.py`"
     assert doc_contract.unknown_tools(ok, tools, functions) == []
     assert doc_contract.missing_paths(ok) == []
     # A document name written relative to ai-docs/ resolves.

@@ -26,7 +26,7 @@ ai-docs/journal/*.md
 !ai-docs/journal/README.md
 
 # Runtime state, databases, logs, secrets
-data/
+/data/
 logs/
 execution/runtime/
 *.db
@@ -38,3 +38,4 @@ execution/runtime/
 .env.*
 !.env.example
 .kite_session
+.dhan_session

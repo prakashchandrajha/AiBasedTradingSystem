@@ -525,6 +525,15 @@ class DhanFeed:
             tmp.unlink(missing_ok=True)
             return None
 
+    @staticmethod
+    def _csv_field(row: Dict[str, str], legacy: str, current: str) -> str:
+        """Read legacy `SEM_*` or current short Dhan scrip-master column names."""
+        for key in (legacy, current):
+            val = row.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+
     def _build_scrip_index(self, rows: Sequence[Dict[str, str]]) -> None:
         today_str = dt.datetime.now(IST).strftime("%Y-%m-%d")
         fno_index: Dict[Tuple[Any, ...], Tuple[str, str]] = {}
@@ -536,41 +545,45 @@ class DhanFeed:
         secid_to_meta: Dict[str, Dict[str, Any]] = {}
 
         for row in rows:
-            exch = (row.get("SEM_EXM_EXCH_ID") or "").strip().upper()
-            seg = (row.get("SEM_SEGMENT") or "").strip().upper()
-            sec_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
-            trading_sym = (row.get("SEM_TRADING_SYMBOL") or "").strip().upper()
-            custom_sym = (row.get("SEM_CUSTOM_SYMBOL") or "").strip().upper()
-            inst = (row.get("SEM_INSTRUMENT_NAME") or "").strip().upper()
+            exch = self._csv_field(row, "SEM_EXM_EXCH_ID", "EXCH_ID").upper()
+            seg = self._csv_field(row, "SEM_SEGMENT", "SEGMENT").upper()
+            sec_id = self._csv_field(row, "SEM_SMST_SECURITY_ID", "SECURITY_ID")
+            trading_sym = self._csv_field(row, "SEM_TRADING_SYMBOL", "SYMBOL_NAME").upper()
+            custom_sym = self._csv_field(row, "SEM_CUSTOM_SYMBOL", "DISPLAY_NAME").upper()
+            underlying_col = (row.get("UNDERLYING_SYMBOL") or "").strip().upper()
+            inst = self._csv_field(row, "SEM_INSTRUMENT_NAME", "INSTRUMENT").upper()
             if not sec_id:
                 continue
 
             if exch == "NSE" and seg == "I":
-                if trading_sym:
-                    idx_index[trading_sym] = (sec_id, "IDX_I")
-                if custom_sym:
-                    idx_index[custom_sym] = (sec_id, "IDX_I")
+                for sym_alias in (trading_sym, custom_sym, underlying_col):
+                    if sym_alias:
+                        idx_index[sym_alias] = (sec_id, "IDX_I")
                 continue
 
             if exch == "NSE" and seg == "E" and inst in ("EQUITY", "EQ", ""):
-                if trading_sym:
-                    eq_index[trading_sym] = (sec_id, "NSE_EQ")
+                # In the short CSV schema UNDERLYING_SYMBOL holds the ticker ("RELIANCE")
+                # while SYMBOL_NAME holds the full legal name ("RELIANCE INDUSTRIES LTD").
+                for sym_alias in (underlying_col, trading_sym):
+                    if sym_alias:
+                        eq_index[sym_alias] = (sec_id, "NSE_EQ")
                 continue
 
             if exch not in ("NSE", "BSE") or seg != "D":
                 continue
 
             dhan_seg = "NSE_FNO" if exch == "NSE" else "BSE_FNO"
-            exp_raw = (row.get("SEM_EXPIRY_DATE") or "").strip().split(" ")[0]
+            exp_raw = self._csv_field(row, "SEM_EXPIRY_DATE", "SM_EXPIRY_DATE").split(" ")[0]
             if not exp_raw:
                 continue
-            underlying = _extract_underlying_from_dhan_sym(trading_sym, custom_sym)
+            underlying = underlying_col or _extract_underlying_from_dhan_sym(trading_sym, custom_sym)
             if not underlying:
                 continue
 
-            opt_type = (row.get("SEM_OPTION_TYPE") or "").strip().upper()
-            strike_raw = (row.get("SEM_STRIKE_PRICE") or "").strip()
-            lot_raw = (row.get("SEM_LOT_UNITS") or "").strip()
+            opt_type = self._csv_field(row, "SEM_OPTION_TYPE", "OPTION_TYPE").upper()
+            strike_raw = self._csv_field(row, "SEM_STRIKE_PRICE", "STRIKE_PRICE")
+            lot_raw = self._csv_field(row, "SEM_LOT_UNITS", "LOT_SIZE")
+            exp_flag = (self._csv_field(row, "SEM_EXPIRY_FLAG", "EXPIRY_FLAG") or "M").upper()
             if exch == "NSE" and lot_raw and underlying not in lot_sizes:
                 try:
                     lot_val = int(float(lot_raw))
@@ -595,10 +608,11 @@ class DhanFeed:
                         "trading_symbol": trading_sym,
                         "segment": dhan_seg,
                     }
-                for key in (
-                    (underlying, exp_raw, strike, opt_type),
-                    (underlying, exp_raw[:7], strike, opt_type),
-                ):
+                opt_keys = [(underlying, exp_raw, strike, opt_type)]
+                # Only monthly contracts own the month alias; weekly rows must not overwrite it.
+                if exp_flag == "M":
+                    opt_keys.append((underlying, exp_raw[:7], strike, opt_type))
+                for key in opt_keys:
                     # NSE_FNO always wins over BSE_FNO for identical keys
                     if key not in fno_index or dhan_seg == "NSE_FNO":
                         fno_index[key] = (sec_id, dhan_seg)

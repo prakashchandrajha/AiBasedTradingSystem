@@ -153,6 +153,80 @@ def test_parse_kite_fno_symbol_and_scrip_resolution() -> None:
     assert feed.resolve_underlying_id("RELIANCE") == ("2885", "NSE_EQ")
     assert feed.resolve_index_future_id("NIFTY") == ("58875", "NSE_FNO")
 
+    # Current Dhan short-header CSV schema + weekly vs monthly EXPIRY_FLAG protection
+    short_rows = [
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "E",
+            "SECURITY_ID": "2885",
+            "INSTRUMENT": "EQUITY",
+            "UNDERLYING_SYMBOL": "RELIANCE",
+            "SYMBOL_NAME": "RELIANCE INDUSTRIES LTD",
+            "DISPLAY_NAME": "Reliance Industries",
+            "LOT_SIZE": "1.0",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "44091",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Jan2027-25500-CE",
+            "DISPLAY_NAME": "NIFTY 05 JAN 25500 CALL",
+            "SM_EXPIRY_DATE": "2027-01-05",
+            "STRIKE_PRICE": "25500.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "65.0",
+            "EXPIRY_FLAG": "W",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "55001",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Jan2027-25500-CE",
+            "DISPLAY_NAME": "NIFTY 25 JAN 25500 CALL",
+            "SM_EXPIRY_DATE": "2027-01-25",
+            "STRIKE_PRICE": "25500.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "65.0",
+            "EXPIRY_FLAG": "M",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "44999",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Jan2027-25500-CE",
+            "DISPLAY_NAME": "NIFTY 12 JAN 25500 CALL",
+            "SM_EXPIRY_DATE": "2027-01-12",
+            "STRIKE_PRICE": "25500.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "65.0",
+            "EXPIRY_FLAG": "W",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "54749",
+            "INSTRUMENT": "FUTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Jan2027-FUT",
+            "SM_EXPIRY_DATE": "2027-01-25",
+            "STRIKE_PRICE": "-0.01000",
+            "OPTION_TYPE": "XX",
+            "LOT_SIZE": "65.0",
+            "EXPIRY_FLAG": "M",
+        },
+    ]
+    feed_short = DhanFeed(client_id="cid", access_token="tok", scrip_rows=short_rows)
+    assert feed_short.resolve_security_id("NIFTY2710525500CE") == "44091"
+    assert feed_short.resolve_security_id("NIFTY27JAN25500CE") == "55001"
+    assert feed_short.resolve_underlying_id("RELIANCE") == ("2885", "NSE_EQ")
+    assert feed_short.resolve_index_future_id("NIFTY") == ("54749", "NSE_FNO")
+
 
 def test_parse_20_depth_binary_packet_and_summary() -> None:
     def _build_side_packet(msg_code: int, prices: List[float], qtys: List[int]) -> bytes:

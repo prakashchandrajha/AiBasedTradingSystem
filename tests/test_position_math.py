@@ -17,7 +17,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import position_math as pm
+import execution.analytics.position_math as pm
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +368,7 @@ def test_cas_2_session_minutes_and_spread_elm_margin() -> None:
 
 def test_session_vrp_0dte_calendar_trap() -> None:
     from datetime import datetime
-    from greeks_gex import IST, compute_session_vrp
+    from execution.analytics.greeks_gex import IST, compute_session_vrp
 
     at_open = datetime(2026, 12, 8, 9, 15, tzinfo=IST)
     vrp = compute_session_vrp(

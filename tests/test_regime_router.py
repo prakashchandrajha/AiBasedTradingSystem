@@ -17,7 +17,7 @@ for _p in (str(PROJECT_ROOT.parent), str(PROJECT_ROOT), str(PROJECT_ROOT / "exec
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from regime_router import (  # noqa: E402
+from execution.core.regime_router import (  # noqa: E402
     IV_DEPENDENT_REGIMES,
     STAND_ASIDE_STRUCTURE,
     UNKNOWN,

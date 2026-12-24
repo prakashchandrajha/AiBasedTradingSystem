@@ -50,5 +50,5 @@ Journal written, friction and hold times recorded, and at most one new lesson ro
 Nothing runs until the next pre-market. Then `01_pre_market.md`.
 
 ## Related
-`execution/cio_helper.py` (`run_eod_review`), `execution/paper_ledger.py`
+`execution/cockpit/cio_helper.py` (`run_eod_review`), `execution/trade/paper_ledger.py`
 (`ai_cio_decisions`, `ai_order_fees`), `ai-docs/LESSONS.md`.

@@ -24,7 +24,7 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
 fi
 
 mkdir -p "$RUNTIME_DIR"
-export PYTHONPATH="$ROOT_DIR/..:$ROOT_DIR:$ROOT_DIR/execution:${PYTHONPATH:-}"
+export PYTHONPATH="$ROOT_DIR/..:$ROOT_DIR:${PYTHONPATH:-}"
 
 cmd="${1:-status}"
 if [[ $# -gt 0 ]]; then
@@ -45,7 +45,7 @@ pid_running() {
 is_running() { pid_running "$PID_FILE"; }
 
 start_guardian() {
-  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" "$@" > "$LOG_FILE" 2>&1 &
+  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/trade/guardian.py" "$@" > "$LOG_FILE" 2>&1 &
   local pid=$!
   echo "$pid" > "$PID_FILE"
   sleep 1
@@ -58,7 +58,7 @@ start_guardian() {
 }
 
 start_watchdog() {
-  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/guardian.py" --watchdog "$@" > "$WATCHDOG_LOG_FILE" 2>&1 &
+  nohup "$PYTHON_BIN" -u "$ROOT_DIR/execution/trade/guardian.py" --watchdog "$@" > "$WATCHDOG_LOG_FILE" 2>&1 &
   local pid=$!
   echo "$pid" > "$WATCHDOG_PID_FILE"
   sleep 1
@@ -88,7 +88,7 @@ case "$cmd" in
     ;;
 
   watchdog)
-    exec "$PYTHON_BIN" "$ROOT_DIR/execution/guardian.py" --watchdog ${1+"$@"}
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/trade/guardian.py" --watchdog ${1+"$@"}
     ;;
 
   stop)
@@ -122,7 +122,7 @@ case "$cmd" in
       echo "A reason is mandatory: the clear is logged and must be reviewable afterwards."
       exit 2
     fi
-    exec "$PYTHON_BIN" "$ROOT_DIR/execution/safe_mode_control.py" clear "$@"
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/core/safe_mode_control.py" clear "$@"
     ;;
 
   status)
@@ -139,8 +139,8 @@ case "$cmd" in
     "$PYTHON_BIN" - <<'PY'
 import json
 from pathlib import Path
-from execution.screener_bridge import is_bridge_running
-from execution.trader_cockpit import get_cockpit
+from execution.data.screener_bridge import is_bridge_running
+from execution.cockpit.trader_cockpit import get_cockpit
 
 print("Screener Bridge (:8776):", json.dumps(is_bridge_running()))
 hb = Path("execution/runtime/guardian_heartbeat.json")
@@ -152,56 +152,72 @@ PY
     ;;
 
   briefing)
-    "$PYTHON_BIN" -c 'from execution.trader_cockpit import get_cockpit; print(get_cockpit().build_briefing(force_refresh=True)["formatted_text"])'
+    "$PYTHON_BIN" -c 'from execution.cockpit.trader_cockpit import get_cockpit; print(get_cockpit().build_briefing(force_refresh=True)["formatted_text"])'
     ;;
 
   prep)
-    "$PYTHON_BIN" -c 'from execution.trader_cockpit import get_cockpit; print(get_cockpit().build_morning_prep(force_refresh_nse=True)["formatted_text"])'
+    "$PYTHON_BIN" -c 'from execution.cockpit.trader_cockpit import get_cockpit; print(get_cockpit().build_morning_prep(force_refresh_nse=True)["formatted_text"])'
     ;;
 
   preflight)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" preflight ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/cio_helper.py" preflight ${1+"$@"}
     ;;
 
   pulse)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" pulse ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/cio_helper.py" pulse ${1+"$@"}
     ;;
 
   radar)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" radar ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/cio_helper.py" radar ${1+"$@"}
     ;;
 
   sl-audit)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" sl-audit ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/cio_helper.py" sl-audit ${1+"$@"}
     ;;
 
   eod-review)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/cio_helper.py" eod-review ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/cio_helper.py" eod-review ${1+"$@"}
     ;;
 
   screener-server)
-    exec "$PYTHON_BIN" "$ROOT_DIR/execution/screener_bridge.py"
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/data/screener_bridge.py"
+    ;;
+
+  screener-status)
+    "$PYTHON_BIN" -c 'import json; from execution.data.screener_bridge import is_bridge_running; print(json.dumps(is_bridge_running(), indent=2))'
     ;;
 
   selftest)
     # One command that proves the base: tape harness, EV parity, doc drift, full suite.
     rc=0
     echo "== 1/5 tape (4 s microstructure harness) =="
-    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --selfcheck || rc=1
+    "$PYTHON_BIN" "$ROOT_DIR/execution/data/tape.py" --selfcheck || rc=1
     echo "== 2/5 executor EV parity (guardian grid) =="
-    "$PYTHON_BIN" "$ROOT_DIR/execution/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
+    "$PYTHON_BIN" "$ROOT_DIR/execution/analytics/ev_parity.py" --poll 4 ${1+"$@"} || rc=1
     echo "== 3/5 doc drift (every emitted reason code is in ai-docs/04_execution_failures.md) =="
-    "$PYTHON_BIN" "$ROOT_DIR/execution/doc_drift.py" --check || rc=1
+    "$PYTHON_BIN" "$ROOT_DIR/execution/tools/doc_drift.py" --check || rc=1
     echo "== 4/5 doc contract (template sections, tool names and file paths in ai-docs/) =="
-    "$PYTHON_BIN" "$ROOT_DIR/execution/doc_contract.py" --check || rc=1
-    echo "== 5/5 test suite (every test file: tests/ + stock_scanner/tests) =="
-    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests" "$ROOT_DIR/stock_scanner/tests" -q || rc=1
+    "$PYTHON_BIN" "$ROOT_DIR/execution/tools/doc_contract.py" --check || rc=1
+    echo "== 5/5 test suite (tests/, including tests/modules) =="
+    "$PYTHON_BIN" -m pytest "$ROOT_DIR/tests" -q || rc=1
     if [[ $rc -ne 0 ]]; then echo "SELFTEST FAILED"; exit 1; fi
     echo "SELFTEST OK"
     ;;
 
   tape-report)
-    "$PYTHON_BIN" "$ROOT_DIR/execution/tape.py" --report "$RUNTIME_DIR/tape" ${1+"$@"}
+    "$PYTHON_BIN" "$ROOT_DIR/execution/data/tape.py" --report "$RUNTIME_DIR/tape" ${1+"$@"}
+    ;;
+
+  dhan-status)
+    "$PYTHON_BIN" -m execution.data.dhan_feed --status
+    ;;
+
+  dhan-iv-backfill)
+    if [[ $# -eq 0 ]]; then
+      "$PYTHON_BIN" -m execution.data.dhan_feed --backfill-iv NIFTY BANKNIFTY
+    else
+      "$PYTHON_BIN" -m execution.data.dhan_feed --backfill-iv "$@"
+    fi
     ;;
 
   clean)
@@ -210,7 +226,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {start|watchdog|stop|clear-safe-mode|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|screener-server|clean}"
+    echo "Usage: $0 {start|watchdog|stop|clear-safe-mode|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|dhan-status|dhan-iv-backfill|screener-server|screener-status|clean}"
     exit 1
     ;;
 esac

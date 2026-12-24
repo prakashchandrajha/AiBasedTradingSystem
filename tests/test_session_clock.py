@@ -16,7 +16,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import session_clock as sc
+import execution.core.session_clock as sc
 
 
 def _labels(cps):
@@ -58,7 +58,7 @@ def test_no_trading_command_is_ever_scheduled() -> None:
 def test_expiry_day_flat_moves_with_the_policy() -> None:
     """An expiry-day flat must come from the policy's own eod time, not a
     hardcoded 15:15: the plan simply follows the earlier flat."""
-    from trading_policy import get_trading_policy
+    from execution.core.trading_policy import get_trading_policy
 
     policy = get_trading_policy()
     normal = sc.session_checkpoints(open_hhmm=(9, 15), cutoff_hhmm=policy.entry_cutoff, eod_hhmm=(15, 15))

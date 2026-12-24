@@ -9,7 +9,7 @@ from modules.execution.engine import (
 
 # Re-export broker execution abstractions
 try:
-    from execution.broker_execution import (
+    from execution.trade.broker_execution import (
         BaseExecutionBroker,
         PaperExecutionBroker,
         LiveZerodhaBroker,

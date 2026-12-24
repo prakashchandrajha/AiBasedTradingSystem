@@ -6,7 +6,8 @@ One file per IST session: `YYYY-MM-DD.md`. Two writers:
   `HH:MM | ACTION | symbol | reason code or thesis first line | trade_id`.
 - the agent adds its own lines (preflight verdict, phase changes, handover).
 
-Files are gitignored (session state); this README is not.
+Files are gitignored (session state); this README is not. Tests write to a temporary
+folder, never here. Only a real session or an agent adds a date file.
 
 Minimum for a session: preflight verdict, the router doc at each phase change, every
 accepted thesis, every `log_stand_aside` with the failing pillar, every exit with its

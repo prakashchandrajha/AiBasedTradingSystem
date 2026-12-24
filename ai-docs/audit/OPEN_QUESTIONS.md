@@ -22,8 +22,8 @@ any more.
 
 | Answer | Code | Test |
 |---|---|---|
-| 0 | `execution/trader_cockpit.py` thesis gate | `tests/test_ai_trader_system.py` thesis tests |
-| 1 | `execution/broker_execution.py` legging path | 3 fault-injection tests |
+| 0 | `execution/cockpit/trader_cockpit.py` thesis gate | `tests/test_ai_trader_system.py` thesis tests |
+| 1 | `execution/trade/broker_execution.py` legging path | 3 fault-injection tests |
 | 2 | key only (`strategy.yaml`, `trading_policy.py`) | gate queued |
 | 3 | `authorize_entry` `ZERO_DTE_ENTRY_CUTOFF` | `test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff` |
 | 4 | `safe_mode_control.clear_safe_mode`, `SAFE_MODE_EXIT_COOLDOWN` | `test_clear_safe_mode_*`, cooldown test |

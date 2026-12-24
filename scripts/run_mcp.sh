@@ -17,5 +17,5 @@ if [[ -z "$PY" ]]; then
   exit 1
 fi
 
-export PYTHONPATH="$REPO_ROOT:$PROJECT_ROOT:$PROJECT_ROOT/execution${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$REPO_ROOT:$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 exec "$PY" -u "$PROJECT_ROOT/mcp_server.py" "$@"

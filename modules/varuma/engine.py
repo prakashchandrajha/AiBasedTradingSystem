@@ -7,7 +7,7 @@ Designed for autonomous AI agents (Antigravity / Codex / Machine CIO):
    - Enforces Institutional Deliverable Value floor (default >= ₹15 Cr) to eliminate penny stocks.
    - Enforces F&O Ban filter (rejects securities under ban to avoid regulatory & margin traps).
 2. Pre-Open Call Auction Microstructure:
-   - Ingests locked 09:07 AM Pre-Open auction orders from Desk/NSE (premarket.json).
+   - Ingests locked 09:07 AM Pre-Open auction orders from NSE (premarket.json).
    - Computes At-The-Open (ATO) Order Imbalance: (ATO_BUY - ATO_SELL) / (ATO_BUY + ATO_SELL).
    - Enforces ATO Order Rupee Value Floor (default >= ₹0.50 Cr) to filter out sub-institutional retail noise.
    - Computes Indicative Equilibrium Price (IEP) gap % vs previous cash close.
@@ -25,7 +25,7 @@ Designed for autonomous AI agents (Antigravity / Codex / Machine CIO):
      - EXHAUSTION_BREAKOUT: Runaway gap > 3.5% (fade risk).
      - SPECULATIVE_CHURN: Delivery < 30%, low conviction.
 5. Macro-Tide Aware Autonomous Hopper Handoff:
-   - Provides get_autonomous_hopper_spec() directly aligning candidate pools with Desk Macro Tide:
+   - Provides get_autonomous_hopper_spec() directly aligning candidate pools with Telemetry Macro Tide:
      - Under BEARISH_LIQUIDATION / PUT_BIAS: Primary hopper targets PE Breakdown leaders.
      - Under BULLISH_SQUEEZE / CALL_BIAS: Primary hopper targets CE Breakout leaders.
      - Protects the AI trader from taking suicide counter-trend breakout trades.
@@ -345,10 +345,7 @@ class VarumaEngine:
     """
 
     DEFAULT_DATA_ROOTS = [
-        Path("/home/vvd/prakash/Trading-System/SmartTrading/data/by_date"),
-        Path("/home/vvd/prakash/Trading-System/SmartTrading/desk/desk/data/by_date"),
-        Path("/home/vvd/prakash/Trading-System/SmartTrading/desk/data/by_date"),
-        Path("/home/vvd/prakash/Trading-System/common/data/by_date"),
+        Path(__file__).resolve().parents[2] / "data" / "by_date",
     ]
 
     DEFAULT_AI_RUNTIME = Path(__file__).resolve().parents[2] / "execution" / "runtime"
@@ -435,7 +432,23 @@ class VarumaEngine:
                 except Exception as exc:
                     logger.warning("Failed to parse %s: %s", intel_file, exc)
 
-        # 2. Fallback to AI runtime cache if intel_data missing
+        # 2. Local NSE bhavcopy fallback. This is the delivery source after the Desk
+        #    dependency was removed. Only recent dates are fetched; a replay uses cache.
+        if not intel_data:
+            try:
+                from execution.data.nse_bhavcopy import build_intel
+
+                today = datetime.now(IST).date()
+                try:
+                    target = datetime.fromisoformat(dt).date()
+                    recent = abs((today - target).days) <= 7
+                except Exception:
+                    recent = False
+                intel_data = build_intel(dt, fetch=recent)
+            except Exception as exc:
+                logger.debug("Local bhavcopy fallback failed: %s", exc)
+
+        # 3. Fallback to AI runtime cache if intel_data missing
         if not intel_data and self.ai_runtime_dir and self.ai_runtime_dir.exists():
             ai_intel = self.ai_runtime_dir / "nse_institutional_intel.json"
             if ai_intel.exists():
@@ -833,13 +846,14 @@ class VarumaEngine:
         # never be filled with today's auction book - that fabricates history.
         live_date_ok = (target_date is None) or (str(dt) == today_str)
         allow_live_auction = bool(kwargs.get("allow_live_call_auction", False))
+        no_local_data = not pre_open_items and not deliv_map
         # NSE is the exception, not the heartbeat. A live auction call is justified only
         # when (a) the caller explicitly asks for it (an explicit radar / pre-market prep),
         # or (b) today has no usable snapshot at all. A blind pre-lock snapshot may be
         # completed live ONLY on an explicit request: a background briefing loop must never
         # poll the official server for it, because the snapshot's zeros cannot change just
         # by asking again.
-        live_auction_allowed = (allow_live_auction or stale_snapshot) and live_date_ok
+        live_auction_allowed = (allow_live_auction or stale_snapshot or no_local_data) and live_date_ok
         needs_live_merge = (
             allow_live_auction and bool(pre_open_items) and not snapshot_has_ato_flow and live_date_ok
         )
@@ -964,7 +978,7 @@ class VarumaEngine:
         pool_size: int = 5,
     ) -> Dict[str, List[str]]:
         """
-        Direct interface for CapitalHopperCoordinator.
+        Direct interface for the legacy capital hopper coordinator (removed 2026-12-15).
         Returns:
             {"CE": [symbol1, symbol2, ...], "PE": [symbolA, symbolB, ...]}
         """
@@ -983,7 +997,7 @@ class VarumaEngine:
     ) -> Dict[str, Any]:
         """
         Machine CIO Interface for Autonomous Execution:
-        Aligns hopper candidates strictly with Desk Macro Tide.
+        Aligns hopper candidates strictly with Telemetry Macro Tide.
         """
         res = self.scan(
             target_date=target_date,

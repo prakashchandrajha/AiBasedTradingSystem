@@ -18,8 +18,8 @@ if git ls-files | grep -E '^(execution/runtime/|data/|logs/)'; then
   fail=1
 fi
 
-if git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)\.kite_session$|\.(db|sqlite3?)$'; then
-  echo "FAIL: an env file, a Kite session or a database is tracked"
+if git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)\.(kite|dhan)_session$|\.(db|sqlite3?)$'; then
+  echo "FAIL: an env file, a broker session or a database is tracked"
   fail=1
 fi
 

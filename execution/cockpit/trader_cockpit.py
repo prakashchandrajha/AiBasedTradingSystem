@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -62,6 +63,7 @@ from execution.data.live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMark
 from execution.trade.paper_ledger import AIPaperLedger  # noqa: E402
 from execution.analytics.position_math import (  # noqa: E402
     SESSION_MINUTES,
+    adverse_option_move_pts,
     analyze_position,
     estimate_spread_margin_inr,
     leg_exposure,
@@ -88,6 +90,8 @@ ALERTS_LOG_PATH = RUNTIME_DIR / "alerts.jsonl"
 ALERTS_CURSOR_PATH = RUNTIME_DIR / "alerts_cursor.json"
 MC_CALIBRATION_PATH = RUNTIME_DIR / "calib.json"
 _DEPTH_DECAY_WEIGHTS = (0.40, 0.25, 0.15, 0.12, 0.08)
+_FLOW_HIST_LOCK = threading.RLock()
+_ALERTS_LOCK = threading.RLock()
 
 
 def _compute_depth_imbalance(depth_snap: Optional[Dict[str, Any]]) -> Optional[float]:
@@ -128,33 +132,34 @@ def _update_flow_history_and_deltas(
 ) -> Dict[str, Any]:
     """Persists circular intraday snapshots in RUNTIME_DIR/flow_history.json and computes 5m/15m deltas."""
     hist_path = RUNTIME_DIR / "flow_history.json"
-    raw = _read_json_safe(hist_path) or {}
-    rows: List[Dict[str, Any]] = []
-    if raw.get("date_ist") == date_ist and isinstance(raw.get("rows"), list):
-        rows = [r for r in raw["rows"] if isinstance(r, dict) and r.get("ts")]
+    with _FLOW_HIST_LOCK:
+        raw = _read_json_safe(hist_path) or {}
+        rows: List[Dict[str, Any]] = []
+        if raw.get("date_ist") == date_ist and isinstance(raw.get("rows"), list):
+            rows = [r for r in raw["rows"] if isinstance(r, dict) and r.get("ts")]
 
-    cur_row: Dict[str, Any] = {
-        "ts": round(float(now_ts), 2),
-        "gen": round(float(gen_weighted_avg), 4),
-        "ad": round(float(ad_ratio), 4),
-        "nifty": round(float(nifty_ltp or 0.0), 2),
-        "sectors": {k: round(float(v), 4) for k, v in sector_avgs.items()},
-    }
-    if fut_imb is not None:
-        cur_row["fut_imb"] = round(float(fut_imb), 4)
+        cur_row: Dict[str, Any] = {
+            "ts": round(float(now_ts), 2),
+            "gen": round(float(gen_weighted_avg), 4),
+            "ad": round(float(ad_ratio), 4),
+            "nifty": round(float(nifty_ltp or 0.0), 2),
+            "sectors": {k: round(float(v), 4) for k, v in sector_avgs.items()},
+        }
+        if fut_imb is not None:
+            cur_row["fut_imb"] = round(float(fut_imb), 4)
 
-    # Keep only snapshots at least 20s apart (or update latest if < 20s) and prune > 3 hours
-    cutoff = float(now_ts) - 10800.0
-    rows = [r for r in rows if float(r.get("ts") or 0.0) >= cutoff]
-    if rows and abs(float(now_ts) - float(rows[-1]["ts"])) < 20.0:
-        rows[-1] = cur_row
-    else:
-        rows.append(cur_row)
-    rows = rows[-240:]
-    try:
-        _atomic_write_json(hist_path, {"date_ist": date_ist, "rows": rows})
-    except Exception:
-        pass
+        # Keep only snapshots at least 20s apart (or update latest if < 20s) and prune > 3 hours
+        cutoff = float(now_ts) - 10800.0
+        rows = [r for r in rows if float(r.get("ts") or 0.0) >= cutoff]
+        if rows and abs(float(now_ts) - float(rows[-1]["ts"])) < 20.0:
+            rows[-1] = cur_row
+        else:
+            rows.append(cur_row)
+        rows = rows[-240:]
+        try:
+            _atomic_write_json(hist_path, {"date_ist": date_ist, "rows": rows})
+        except Exception:
+            pass
 
     def _nearest(target_age_s: float, max_tol_s: float) -> Optional[Dict[str, Any]]:
         best: Optional[Dict[str, Any]] = None
@@ -365,7 +370,6 @@ def is_reconciliation_required(path: Optional[Path] = None) -> bool:
 
 def append_alert(level: str, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Appends a timestamped alert event to `execution/runtime/alerts.jsonl`."""
-    ALERTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     now_dt = datetime.now(timezone.utc).astimezone(IST)
     entry = {
         "ts": time.time(),
@@ -375,8 +379,10 @@ def append_alert(level: str, code: str, message: str, details: Optional[Dict[str
         "message": message,
         "details": details or {},
     }
-    with open(ALERTS_LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    with _ALERTS_LOCK:
+        ALERTS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERTS_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
     return entry
 
 
@@ -384,47 +390,48 @@ def check_alerts(mark_read: bool = False, limit: int = 25, alerts_path: Optional
     """Reads Guardian/execution alerts (unread-first when unread exist), optionally advancing cursor."""
     path = alerts_path or ALERTS_LOG_PATH
     cursor_path = path.with_name("alerts_cursor.json")
-    if not path.exists():
-        return {"unread_count": 0, "total_count": 0, "unread_severity_counts": {}, "severity_counts": {}, "alerts": []}
+    with _ALERTS_LOCK:
+        if not path.exists():
+            return {"unread_count": 0, "total_count": 0, "unread_severity_counts": {}, "severity_counts": {}, "alerts": []}
 
-    with open(path, "r", encoding="utf-8") as f:
-        lines = [ln.strip() for ln in f if ln.strip()]
+        with open(path, "r", encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
 
-    cursor_data = _read_json_safe(cursor_path) or {}
-    last_read_line = int(cursor_data.get("last_read_line", 0) or 0)
-    if last_read_line > len(lines):
-        last_read_line = 0
+        cursor_data = _read_json_safe(cursor_path) or {}
+        last_read_line = int(cursor_data.get("last_read_line", 0) or 0)
+        if last_read_line > len(lines):
+            last_read_line = 0
 
-    parsed: List[Dict[str, Any]] = []
-    sev_all: Dict[str, int] = {}
-    sev_unread: Dict[str, int] = {}
-    for idx, ln in enumerate(lines, start=1):
-        try:
-            item = json.loads(ln)
-            item["seq"] = idx
-            is_unr = idx > last_read_line
-            item["unread"] = is_unr
-            lvl = str(item.get("level") or "INFO").upper()
-            sev_all[lvl] = sev_all.get(lvl, 0) + 1
-            if is_unr:
-                sev_unread[lvl] = sev_unread.get(lvl, 0) + 1
-            parsed.append(item)
-        except Exception:
-            continue
+        parsed: List[Dict[str, Any]] = []
+        sev_all: Dict[str, int] = {}
+        sev_unread: Dict[str, int] = {}
+        for idx, ln in enumerate(lines, start=1):
+            try:
+                item = json.loads(ln)
+                item["seq"] = idx
+                is_unr = idx > last_read_line
+                item["unread"] = is_unr
+                lvl = str(item.get("level") or "INFO").upper()
+                sev_all[lvl] = sev_all.get(lvl, 0) + 1
+                if is_unr:
+                    sev_unread[lvl] = sev_unread.get(lvl, 0) + 1
+                parsed.append(item)
+            except Exception:
+                continue
 
-    unread = [a for a in parsed if a.get("unread")]
-    cap = max(1, int(limit))
-    if unread:
-        # Guarantee ERROR/CRITICAL unread alerts stay visible even when hundreds of WARN/INFO pile up.
-        crit_unread = [a for a in unread if str(a.get("level") or "").upper() in ("ERROR", "CRITICAL")]
-        other_unread = [a for a in unread if str(a.get("level") or "").upper() not in ("ERROR", "CRITICAL")]
-        crit_keep = crit_unread[-cap:]
-        rem = max(0, cap - len(crit_keep))
-        selected = crit_keep + (other_unread[-rem:] if rem else [])
-    else:
-        selected = parsed[-cap:]
-    if mark_read and parsed:
-        _atomic_write_json(cursor_path, {"last_read_line": len(lines), "updated_ist": datetime.now(IST).isoformat()})
+        unread = [a for a in parsed if a.get("unread")]
+        cap = max(1, int(limit))
+        if unread:
+            # Guarantee ERROR/CRITICAL unread alerts stay visible even when hundreds of WARN/INFO pile up.
+            crit_unread = [a for a in unread if str(a.get("level") or "").upper() in ("ERROR", "CRITICAL")]
+            other_unread = [a for a in unread if str(a.get("level") or "").upper() not in ("ERROR", "CRITICAL")]
+            crit_keep = crit_unread[-cap:]
+            rem = max(0, cap - len(crit_keep))
+            selected = crit_keep + (other_unread[-rem:] if rem else [])
+        else:
+            selected = parsed[-cap:]
+        if mark_read and parsed:
+            _atomic_write_json(cursor_path, {"last_read_line": len(lines), "updated_ist": datetime.now(IST).isoformat()})
 
     return {
         "unread_count": len(unread),
@@ -763,6 +770,7 @@ class TraderCockpit:
         self._mc_engine = None
         self._mc_engines: Dict[int, Any] = {}
         self._mc_engine_attempted = False
+        self._mc_lock = threading.RLock()
         self._last_briefing_snapshots: Dict[str, LiveMarketSnapshot] = {}
         self.now_fn = now_fn
 
@@ -786,62 +794,67 @@ class TraderCockpit:
         return self._telemetry_solver
 
     def _get_mc_engine(self, session_bars: Optional[int] = None) -> Optional[Any]:
-        now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
-        is_exp = self.policy.is_expiry_day(now.date())
-        target_bars = int(session_bars or self.policy.get_session_bars(now.date(), is_expiry=is_exp))
-        if self._mc_engine_attempted:
-            if self._mc_engine is None:
-                return None
-            cur_bars = getattr(getattr(self._mc_engine, "cfg", None), "session_bars", target_bars)
-            if int(cur_bars) == target_bars:
+        lock = getattr(self, "_mc_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._mc_lock = lock
+        with lock:
+            now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+            is_exp = self.policy.is_expiry_day(now.date())
+            target_bars = int(session_bars or self.policy.get_session_bars(now.date(), is_expiry=is_exp))
+            if self._mc_engine_attempted:
+                if self._mc_engine is None:
+                    return None
+                cur_bars = getattr(getattr(self._mc_engine, "cfg", None), "session_bars", target_bars)
+                if int(cur_bars) == target_bars:
+                    return self._mc_engine
+
+            engines = getattr(self, "_mc_engines", None)
+            if engines is None:
+                engines = {}
+                self._mc_engines = engines
+            if target_bars in engines:
+                self._mc_engine = engines[target_bars]
                 return self._mc_engine
 
-        engines = getattr(self, "_mc_engines", None)
-        if engines is None:
-            engines = {}
-            self._mc_engines = engines
-        if target_bars in engines:
-            self._mc_engine = engines[target_bars]
+            self._mc_engine_attempted = True
+            try:
+                from simulator.mcuda import (
+                    APEXConfig,
+                    EnhancedAPEXOptionMonteCarlo,
+                    variance_profile_from_calibration_file,
+                )
+                # Price the stop the way THIS executor fills it: guardian.py polls every
+                # `executor_poll_seconds` and sends a market order, so it cannot fill at the
+                # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
+                # and rejects trades whose true EV is positive.
+                poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
+                eod_bar = min(target_bars - 1, 74 if target_bars >= 78 else (73 if is_exp else 72))
+                v_prof = None
+                if MC_CALIBRATION_PATH.exists():
+                    cfg = APEXConfig.from_calibration_file(
+                        MC_CALIBRATION_PATH,
+                        n_paths=10000,
+                        use_cuda_graph=True,
+                        executor_poll_seconds=poll_s,
+                        session_bars=target_bars,
+                        eod_bar=eod_bar,
+                    )
+                    v_prof = variance_profile_from_calibration_file(MC_CALIBRATION_PATH, n_bars=target_bars)
+                else:
+                    cfg = APEXConfig(
+                        n_paths=10000,
+                        use_cuda_graph=True,
+                        executor_poll_seconds=poll_s,
+                        session_bars=target_bars,
+                        eod_bar=eod_bar,
+                    )
+                sim = EnhancedAPEXOptionMonteCarlo(config=cfg, variance_profile=v_prof)
+                engines[target_bars] = sim
+                self._mc_engine = sim
+            except Exception:
+                self._mc_engine = None
             return self._mc_engine
-
-        self._mc_engine_attempted = True
-        try:
-            from simulator.mcuda import (
-                APEXConfig,
-                EnhancedAPEXOptionMonteCarlo,
-                variance_profile_from_calibration_file,
-            )
-            # Price the stop the way THIS executor fills it: guardian.py polls every
-            # `executor_poll_seconds` and sends a market order, so it cannot fill at the
-            # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
-            # and rejects trades whose true EV is positive.
-            poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
-            eod_bar = min(target_bars - 1, 74 if target_bars >= 78 else (73 if is_exp else 72))
-            v_prof = None
-            if MC_CALIBRATION_PATH.exists():
-                cfg = APEXConfig.from_calibration_file(
-                    MC_CALIBRATION_PATH,
-                    n_paths=10000,
-                    use_cuda_graph=True,
-                    executor_poll_seconds=poll_s,
-                    session_bars=target_bars,
-                    eod_bar=eod_bar,
-                )
-                v_prof = variance_profile_from_calibration_file(MC_CALIBRATION_PATH, n_bars=target_bars)
-            else:
-                cfg = APEXConfig(
-                    n_paths=10000,
-                    use_cuda_graph=True,
-                    executor_poll_seconds=poll_s,
-                    session_bars=target_bars,
-                    eod_bar=eod_bar,
-                )
-            sim = EnhancedAPEXOptionMonteCarlo(config=cfg, variance_profile=v_prof)
-            engines[target_bars] = sim
-            self._mc_engine = sim
-        except Exception:
-            self._mc_engine = None
-        return self._mc_engine
 
     def _estimate_current_bar_index(self, session_bars: Optional[int] = None) -> int:
         now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
@@ -1699,7 +1712,16 @@ class TraderCockpit:
                 score += 5.0
             elif top_p["spread_pct"] > 3.5:
                 score -= 10.0
-            opt_move_15m = atr_15m * max(0.15, abs(float(top_p.get("delta") or 0.5)))
+            sigma_15m = spot_sigma_15m_from_atr(atr_15m)
+            opt_move_15m = adverse_option_move_pts(
+                spot=float(snap.spot_price),
+                strike=float(top_p.get("strike") or snap.spot_price),
+                t_years=max(0.02, float(eff_dte)) / 365.0,
+                iv=float(top_p.get("iv") or 0.0),
+                spot_move_pts=sigma_15m,
+                option_type=bias,
+                delta_fallback=max(0.15, abs(float(top_p.get("delta") or 0.5))),
+            )
             if opt_move_15m < max(0.1, float(top_p.get("hurdle_3x_pts") or 0.0)):
                 score -= 8.0
         else:
@@ -2741,14 +2763,37 @@ class TraderCockpit:
                         if rv_ann > 0.04:
                             rv_daily = round(max(0.0025, rv_ann / math.sqrt(252.0)), 6)
                     today_iso = ref_date.strftime("%Y-%m-%d")
-                    today_c = [float(b.get("close") or 0.0) for b in hist_bars if str(b.get("date") or "").startswith(today_iso) and float(b.get("close") or 0.0) > 0]
-                    today_v = [int(b.get("volume") or 0) for b in hist_bars if str(b.get("date") or "").startswith(today_iso) and float(b.get("close") or 0.0) > 0]
+                    today_rows = [
+                        (
+                            float(b.get("high") or b.get("close") or 0.0),
+                            float(b.get("low") or b.get("close") or 0.0),
+                            float(b.get("close") or 0.0),
+                            max(0, int(b.get("volume") or 0)),
+                        )
+                        for b in hist_bars
+                        if str(b.get("date") or "").startswith(today_iso) and float(b.get("close") or 0.0) > 0
+                    ]
+                    today_c = [c for _, _, c, _ in today_rows]
+                    today_v = [v for _, _, _, v in today_rows]
                     if today_c and sum(today_v) > 0:
                         vwap_val = TechnicalLensEngine.calculate_vwap(today_c, today_v)
                     elif closes and sum(vols) > 0:
                         vwap_val = TechnicalLensEngine.calculate_vwap(closes[-75:], vols[-75:])
+                    elif today_rows:
+                        vwap_val = round(sum((h + l + c) / 3.0 for h, l, c, _ in today_rows) / len(today_rows), 2)
             except Exception:
                 pass
+
+        cached_b_pre = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+        cached_setup_pre = next(
+            (
+                s for s in (cached_b_pre.get("all_finalists") or [])
+                if isinstance(s, dict) and str(s.get("symbol") or "").upper() == sym
+            ),
+            {},
+        )
+        if vwap_val == real_spot and float(cached_setup_pre.get("vwap") or 0.0) > 0.0:
+            vwap_val = float(cached_setup_pre["vwap"])
 
         # 6c. A stop that sits inside the option's own one-sigma 15-minute swing is a guaranteed
         # noise stop regardless of thesis quality. Delta+Gamma converts a one-sigma spot move into
@@ -2802,10 +2847,18 @@ class TraderCockpit:
                 cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
                 entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
 
-                cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+                cached_b = cached_b_pre
                 b_gen = cached_b.get("six_generals") or {}
                 b_mb = cached_b.get("market_breadth") or {}
                 b_dm = cached_b.get("telemetry_macro") or {}
+                cached_setup = cached_setup_pre
+                cached_sens = cached_setup.get("sensibull") or {}
+                cached_tech = cached_setup.get("technicals") or {}
+                raw_cw = cached_sens.get("call_wall")
+                raw_pw = cached_sens.get("put_wall")
+                auth_cw = float(raw_cw) if (raw_cw is not None and float(raw_cw) > sim_spot) else None
+                auth_pw = float(raw_pw) if (raw_pw is not None and float(raw_pw) < sim_spot) else None
+
                 auth_drift = _compute_flow_alpha_drift(
                     direction=d_upper,
                     spot_price=sim_spot,
@@ -2814,6 +2867,7 @@ class TraderCockpit:
                     gen_delta_15m=float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
                     ad_ratio=float(b_mb.get("ad_ratio") or 1.0),
                     fut_depth_imb=float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+                    l1_imb=float(cached_tech.get("spot_l1_imb") or 0.0),
                 )
 
                 base_kw = dict(
@@ -2824,17 +2878,21 @@ class TraderCockpit:
                     entry_premium=exec_px,
                     vwap=sim_vwap,
                     daily_vol=rv_daily,
+                    call_wall=auth_cw,
+                    put_wall=auth_pw,
+                    call_oi_density=1.0 if auth_cw is not None else 0.0,
+                    put_oi_density=1.0 if auth_pw is not None else 0.0,
                     lot_size=lot_size,
                     lots=int(lots),
                     target_pct=tgt_pct,
                     stop_loss_pct=sl_pct,
                     entry_bar=entry_bar,
                 )
-                eff_drift = auth_drift if abs(auth_drift) >= 0.002 else 0.0
-                mc_res = sim.simulate(**base_kw, alpha_drift=eff_drift)
+                mc0 = sim.simulate(**base_kw, alpha_drift=0.0)
+                mc_res = sim.simulate(**base_kw, alpha_drift=auth_drift) if abs(auth_drift) >= 0.002 else mc0
                 mc_eval = {
                     "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
-                    "ev_0drift_inr": round(float(mc_res["expected_value_inr"]), 2) if eff_drift == 0.0 else None,
+                    "ev_0drift_inr": round(float(mc0["expected_value_inr"]), 2),
                     "alpha_drift_used": round(auth_drift, 4),
                     "target_pct_used": tgt_pct,
                     "p_win_target": round(float(mc_res["p_win_target"]) * 100, 1),
@@ -2908,6 +2966,7 @@ class TraderCockpit:
                             "spread_pct": spread_pct,
                             "max_risk_inr": max_risk,
                             "mc_ev_inr": (mc_eval or {}).get("expected_value_inr"),
+                            "mc_ev_0drift_inr": (mc_eval or {}).get("ev_0drift_inr"),
                             "ofi_status": b_dm.get("dhan_ofi_status") or "OFI_OFFLINE",
                             "dhan_fut_depth_imb": b_dm.get("dhan_fut_depth_imb"),
                             "dhan_fut_ofi_z": b_dm.get("dhan_fut_ofi_z"),

@@ -235,3 +235,85 @@ def test_guardian_breakeven_unlocks_on_calm_atr_and_emits_stagnation_warning(
     guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=47), trigger_path=tpath)
     alerts2 = [a for a in (check_alerts(mark_read=True).get("alerts") or []) if a.get("unread")]
     assert not any(a.get("code") == "STAGNATION_WARNING" for a in alerts2)
+
+
+def test_authorize_entry_preserves_zero_drift_ev_and_cached_walls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit.feed.spot_ltps["NIFTY"] = 24500.0
+    cockpit.feed.contract_quotes["NIFTY26DEC24500CE"] = {
+        "bid": 109.5, "ask": 110.5, "ltp": 110.0, "mark": 110.0,
+    }
+
+    (tmp_path / "cockpit_briefing.json").write_text(
+        json.dumps({
+            "six_generals": {"weighted_avg_chg_pct": 0.45, "delta_15m_pct": 0.18},
+            "market_breadth": {"ad_ratio": 1.6},
+            "telemetry_macro": {"dhan_fut_depth_imb": 0.25, "dhan_ofi_status": "OK"},
+            "all_finalists": [{
+                "symbol": "NIFTY",
+                "vwap": 24440.0,
+                "sensibull": {"call_wall": 24700.0, "put_wall": 24350.0},
+                "technicals": {"spot_l1_imb": 0.25},
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    calls: List[Dict[str, Any]] = []
+
+    class _DualSim:
+        class cfg:
+            eod_bar = 72
+
+        def simulate(self, **kwargs: Any) -> Dict[str, Any]:
+            calls.append(kwargs)
+            drift = float(kwargs.get("alpha_drift") or 0.0)
+            return {
+                "expected_value_inr": 210.0 if drift > 0.0 else -65.0,
+                "p_win_target": 0.58 if drift > 0.0 else 0.46,
+                "p_loss_hard_stop": 0.30,
+                "p_intrabar_wick_stop": 0.06,
+                "cvar5_inr": -1100.0,
+                "profit_factor": 1.4,
+                "gpu_execution_ms": 2.0,
+            }
+
+    sim = _DualSim()
+    cockpit._mc_engine = sim
+    cockpit._mc_engines = {75: sim, 78: sim}
+
+    res = _authorize(
+        cockpit,
+        "NIFTY",
+        "CE",
+        "NIFTY26DEC24500CE",
+        lots=1,
+        stop_loss_option=90.0,
+        spot_stop_loss=24450.0,
+        target_option=150.0,
+        now_ist=market_dt,
+    )
+    assert res["status"] == "OPENED_TRADE", res
+    assert len(calls) == 2
+    assert calls[0]["vwap"] == 24440.0
+    assert calls[0]["alpha_drift"] == 0.0
+    assert calls[1]["alpha_drift"] > 0.002
+    assert calls[0]["call_wall"] == 24700.0
+    assert calls[0]["put_wall"] == 24350.0
+    assert calls[0]["call_oi_density"] == 1.0
+    assert calls[0]["put_oi_density"] == 1.0
+    assert res["monte_carlo"]["ev_0drift_inr"] == -65.0
+    assert res["monte_carlo"]["expected_value_inr"] == 210.0
+
+    row = cockpit.ledger.get_open_trades()[0]
+    ctx = json.loads(row["entry_context_json"])
+    assert ctx["vwap"] == 24440.0
+    assert ctx["mc_ev_0drift_inr"] == -65.0
+    assert ctx["mc_ev_inr"] == 210.0
+

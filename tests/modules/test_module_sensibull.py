@@ -125,3 +125,111 @@ def test_analyze_viable_breakout(engine, sample_chain):
     assert res.is_viable_ce is True
     assert res.call_wall_strike == 1640.0
     assert res.put_wall_strike == 1560.0
+
+
+def _make_surface_chain(spot: float, *, ce_shift: float = 0.0, pe_shift: float = 0.0, ce_oi_add: int = 0, pe_oi_add: int = 0, wall_doi: int = 0, wall_div: float = 0.0, iv_base: float = 0.16):
+    strikes = [25250, 25300, 25350, 25400, 25450, 25500, 25550]
+    out = []
+    for k in strikes:
+        # Linear delta + mild gamma approx around 25400
+        ds = spot - 25400.0
+        ce_delta = max(0.15, min(0.85, 0.50 - (k - 25400.0) / 500.0))
+        pe_delta = ce_delta - 1.0
+        gamma = 0.0012
+        theta_d = -18.0
+        ce_ltp = max(1.0, 120.0 + (25400.0 - k) * 0.50 + ce_delta * ds + 0.5 * gamma * ds * ds + ce_shift)
+        pe_ltp = max(1.0, 120.0 + (k - 25400.0) * 0.50 + pe_delta * ds + 0.5 * gamma * ds * ds + pe_shift)
+        is_cwall = (k == 25550)
+        is_pwall = (k == 25250)
+        out.append(
+            OptionStrikeData(
+                strike=float(k),
+                call_oi=(50000 if is_cwall else 10000) + (wall_doi if is_cwall else ce_oi_add),
+                put_oi=(60000 if is_pwall else 10000) + (pe_oi_add if not is_pwall else 0),
+                call_ltp=round(ce_ltp, 2),
+                put_ltp=round(pe_ltp, 2),
+                call_bid=round(ce_ltp - 0.15, 2),
+                call_ask=round(ce_ltp + 0.15, 2),
+                put_bid=round(pe_ltp - 0.15, 2),
+                put_ask=round(pe_ltp + 0.15, 2),
+                call_iv=iv_base + (wall_div if is_cwall else 0.0),
+                put_iv=iv_base,
+                call_delta=round(ce_delta, 3),
+                put_delta=round(pe_delta, 3),
+                call_gamma=gamma,
+                put_gamma=gamma,
+                call_theta_day=theta_d,
+                put_theta_day=theta_d,
+                call_bid_qty=650,
+                call_ask_qty=325,
+                put_bid_qty=325,
+                put_ask_qty=650,
+                call_prev_close=0.0,  # verify prev_close=0 bug stays dead!
+                put_prev_close=0.0,
+            )
+        )
+    return out
+
+
+def test_cold_start_returns_unknown_and_ignores_prev_close_zero(engine):
+    engine.reset_symbol("NIFTY")
+    r1 = engine.analyze("NIFTY", 25400.0, _make_surface_chain(25400.0), lot_size=65, atr_5m=20.0, spot_px_chg=50.0, now_ts=1000.0)
+    assert r1.sample_count == 1
+    assert r1.ce_state == "UNKNOWN"
+    assert r1.pe_state == "UNKNOWN"
+    assert r1.ce_rolling_state == "UNKNOWN"
+    assert r1.ewma_delta_flow is None
+    assert r1.wall_dynamics["call_wall"]["status"] == "UNKNOWN"
+
+    r2 = engine.analyze("NIFTY", 25410.0, _make_surface_chain(25410.0, ce_oi_add=500), lot_size=65, atr_5m=20.0, spot_px_chg=60.0, now_ts=1060.0)
+    assert r2.sample_count == 2
+    assert r2.ce_rolling_state == "UNKNOWN"
+    assert r2.ewma_delta_flow is None
+
+
+def test_rolling_atm3_second_order_residual_and_wall_defense_unwind(engine):
+    engine.reset_symbol("NIFTY")
+    # t=0, t=60s, t=120s, t=360s: genuine call buying (+3.0 residual across ATM±3, OI climbing)
+    engine.analyze("NIFTY", 25400.0, _make_surface_chain(25400.0), lot_size=65, atr_5m=20.0, now_ts=1000.0)
+    engine.analyze("NIFTY", 25410.0, _make_surface_chain(25410.0, ce_shift=1.5, ce_oi_add=500, wall_doi=400, wall_div=-0.002), lot_size=65, atr_5m=20.0, now_ts=1060.0)
+    r3 = engine.analyze("NIFTY", 25420.0, _make_surface_chain(25420.0, ce_shift=3.2, ce_oi_add=1100, wall_doi=900, wall_div=-0.004), lot_size=65, atr_5m=20.0, now_ts=1120.0)
+    assert r3.sample_count == 3
+    assert r3.ce_rolling_state == "LONG_BUILDUP"
+    assert r3.rolling_windows["1m"]["status"] == "OK"
+    assert r3.rolling_windows["1m"]["strikes_used"] >= 5
+    assert r3.rolling_windows["1m"]["ce_residual"] > 1.0
+    assert r3.wall_dynamics["call_wall"]["status"] == "DEFENDING"
+    assert r3.ewma_delta_flow is not None and r3.ewma_delta_flow > 0
+
+    # At t=420s: 5m window activates and Call Wall unwinds (-1200 OI into upward spot move)
+    r4 = engine.analyze("NIFTY", 25435.0, _make_surface_chain(25435.0, ce_shift=4.0, ce_oi_add=1600, wall_doi=-1200, wall_div=0.003), lot_size=65, atr_5m=20.0, now_ts=1420.0)
+    assert r4.rolling_windows["5m"]["status"] == "OK"
+    assert r4.wall_dynamics["call_wall"]["status"] == "UNWINDING"
+    assert r4.wall_dynamics["call_wall"]["depth_ratio"] == 2.0
+
+    # Tiny single-tick reversal noise keeps previous LONG_BUILDUP state under EWMA hysteresis
+    r5 = engine.analyze("NIFTY", 25434.0, _make_surface_chain(25434.0, ce_shift=3.8, ce_oi_add=1580, wall_doi=-1180), lot_size=65, atr_5m=20.0, now_ts=1424.0)
+    assert r5.ce_rolling_state == "LONG_BUILDUP"
+    assert r5.raw_observations["source_mode"] == "ROLLING_EWMA_ATM3"
+
+    engine.reset_symbol("NIFTY")
+    r_reset = engine.analyze("NIFTY", 25400.0, _make_surface_chain(25400.0), lot_size=65, atr_5m=20.0, now_ts=2000.0)
+    assert r_reset.sample_count == 1
+    assert r_reset.ce_rolling_state == "UNKNOWN"
+
+
+def test_classify_positioning_proxy_second_order_gamma_theta(engine):
+    # Pure gamma/theta move must yield zero residual -> AMBIGUOUS_THETA_DECAY when OI < tol
+    ds = 20.0
+    delta = 0.50
+    gamma = 0.002
+    theta_d = -20.0
+    dt_days = 1.0 / 25.0  # 15 minutes
+    exact_dltp = delta * ds + 0.5 * gamma * ds * ds + theta_d * dt_days
+    ce_s, _, _, _ = engine.classify_positioning_proxy(
+        ce_oi_chg=10, pe_oi_chg=0, ce_px_chg=exact_dltp, pe_px_chg=0.0,
+        spot_px_chg=ds, ce_delta=delta, lot_size=65,
+        ce_gamma=gamma, ce_theta_day=theta_d, dt_days=dt_days,
+    )
+    assert ce_s == "AMBIGUOUS_THETA_DECAY"
+

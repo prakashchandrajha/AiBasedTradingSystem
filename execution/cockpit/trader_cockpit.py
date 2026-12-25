@@ -647,29 +647,68 @@ def _snapshot_to_bars(snap: LiveMarketSnapshot, hist_bars: Optional[List[Dict[st
     return bars
 
 
-def _to_sensibull_chain(chain: List[Any]) -> List[SensibullStrikeData]:
-    return [
-        SensibullStrikeData(
-            strike=float(s.strike),
-            call_oi=int(s.call_oi),
-            put_oi=int(s.put_oi),
-            call_ltp=float(s.call_ltp),
-            put_ltp=float(s.put_ltp),
-            call_change_oi=int(s.call_change_oi),
-            put_change_oi=int(s.put_change_oi),
-            call_volume=int(s.call_volume),
-            put_volume=int(s.put_volume),
-            call_bid=float(s.call_bid),
-            call_ask=float(s.call_ask),
-            put_bid=float(s.put_bid),
-            put_ask=float(s.put_ask),
-            call_iv=float(getattr(s, "call_iv", 0.0) or 0.0),
-            put_iv=float(getattr(s, "put_iv", 0.0) or 0.0),
-            call_delta=float(getattr(s, "call_delta", 0.50) or 0.50),
-            put_delta=float(getattr(s, "put_delta", -0.50) or -0.50),
+def _to_sensibull_chain(
+    chain: List[Any],
+    *,
+    spot_price: float = 0.0,
+    dte: float = 2.0,
+    risk_free_rate: float = 0.053,
+) -> List[SensibullStrikeData]:
+    out: List[SensibullStrikeData] = []
+    t_years = max(0.02 / 365.0, float(dte) / 365.0)
+    disc_carry = risk_free_rate * math.exp(-risk_free_rate * t_years) / 365.0
+    for s in chain:
+        k = float(s.strike)
+        c_iv = float(getattr(s, "call_iv", 0.0) or 0.0)
+        p_iv = float(getattr(s, "put_iv", 0.0) or 0.0)
+        c_delta = float(getattr(s, "call_delta", 0.50) or 0.50)
+        p_delta = float(getattr(s, "put_delta", -0.50) or -0.50)
+        c_gamma = float(getattr(s, "call_gamma", 0.0) or 0.0)
+        p_gamma = float(getattr(s, "put_gamma", 0.0) or 0.0)
+        c_theta = float(getattr(s, "call_theta_day", 0.0) or 0.0)
+        p_theta = float(getattr(s, "put_theta_day", 0.0) or 0.0)
+        if spot_price > 0.0 and k > 0.0:
+            if c_iv > 0.01 and (c_gamma == 0.0 or c_theta == 0.0):
+                gc = FrontierAnalyticsEngine.calculate_greeks(spot_price, k, dte, iv=c_iv, r=risk_free_rate)
+                c_delta = gc.delta_call or c_delta
+                c_gamma = gc.gamma
+                c_theta = gc.theta_call
+            if p_iv > 0.01 and (p_gamma == 0.0 or p_theta == 0.0):
+                gp = FrontierAnalyticsEngine.calculate_greeks(spot_price, k, dte, iv=p_iv, r=risk_free_rate)
+                p_delta = gp.delta_put or p_delta
+                p_gamma = gp.gamma
+                # Exact BS put-call theta parity: theta_put = theta_call + r*K*exp(-rT)/365
+                p_theta = round(gp.theta_call + disc_carry * k, 2)
+        out.append(
+            SensibullStrikeData(
+                strike=k,
+                call_oi=int(s.call_oi),
+                put_oi=int(s.put_oi),
+                call_ltp=float(s.call_ltp),
+                put_ltp=float(s.put_ltp),
+                call_change_oi=int(s.call_change_oi),
+                put_change_oi=int(s.put_change_oi),
+                call_volume=int(s.call_volume),
+                put_volume=int(s.put_volume),
+                call_bid=float(s.call_bid),
+                call_ask=float(s.call_ask),
+                put_bid=float(s.put_bid),
+                put_ask=float(s.put_ask),
+                call_iv=c_iv,
+                put_iv=p_iv,
+                call_delta=c_delta,
+                put_delta=p_delta,
+                call_gamma=c_gamma,
+                put_gamma=p_gamma,
+                call_theta_day=c_theta,
+                put_theta_day=p_theta,
+                call_bid_qty=int(getattr(s, "call_bid_qty", 0) or 0),
+                call_ask_qty=int(getattr(s, "call_ask_qty", 0) or 0),
+                put_bid_qty=int(getattr(s, "put_bid_qty", 0) or 0),
+                put_ask_qty=int(getattr(s, "put_ask_qty", 0) or 0),
+            )
         )
-        for s in chain
-    ]
+    return out
 
 
 class TraderCockpit:
@@ -1477,7 +1516,7 @@ class TraderCockpit:
         )
         if atr_15m <= 0:
             atr_15m = round(atr_5m * math.sqrt(3.0), 2) if atr_5m > 0 else round(snap.spot_price * 0.0025, 2)
-        sensi_chain = _to_sensibull_chain(snap.chain)
+        sensi_chain = _to_sensibull_chain(snap.chain, spot_price=snap.spot_price, dte=eff_dte)
         spot_chg = round(snap.spot_price - snap.prev_close, 2) if snap.prev_close > 0 else 0.0
         sensi = self.sensibull.analyze(
             symbol=sym,
@@ -1754,6 +1793,12 @@ class TraderCockpit:
                 "pcr": sensi.pcr,
                 "ce_state": sensi.ce_state,
                 "pe_state": sensi.pe_state,
+                "ce_rolling_state": sensi.ce_rolling_state,
+                "pe_rolling_state": sensi.pe_rolling_state,
+                "sample_count": sensi.sample_count,
+                "ewma_delta_flow": sensi.ewma_delta_flow,
+                "rolling_windows": sensi.rolling_windows,
+                "wall_dynamics": sensi.wall_dynamics,
                 "is_viable_ce": sensi.is_viable_ce,
                 "is_viable_pe": sensi.is_viable_pe,
                 "veto_reasons": sensi.veto_reasons,

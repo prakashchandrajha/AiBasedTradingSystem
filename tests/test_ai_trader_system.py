@@ -34,6 +34,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import execution.trade.armed_exits as armed_exits
 import execution.trade.armed_triggers as armed_triggers
 from execution.trade.broker_execution import PaperExecutionBroker
 import execution.trade.guardian as guardian
@@ -295,6 +296,7 @@ def _patch_runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
     monkeypatch.setattr(trader_cockpit, "ALERTS_CURSOR_PATH", tmp_path / "alerts_cursor.json")
     monkeypatch.setattr(armed_triggers, "DEFAULT_TRIGGERS_PATH", tmp_path / "armed_triggers.json")
+    monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", tmp_path / "armed_exits.json")
     monkeypatch.setattr(screener_bridge, "DEFAULT_INTEL_PATH", tmp_path / "screener_intelligence.json")
     monkeypatch.setattr(guardian, "HEARTBEAT_PATH", tmp_path / "guardian_heartbeat.json")
     monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe_mode.json")

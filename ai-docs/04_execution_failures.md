@@ -211,6 +211,33 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SYMBOL_COOLDOWN_ACTIVE` | Ignition DSL per-symbol post-fire/post-abort cooldown active. | Wait out cooldown before firing again. |
 | `WAITING_CONFIRM` | Ignition DSL inside `IGNITE` awaiting `dwell_polls` and CUSUM threshold. | Wait for next poll; aborts automatically on break. |
 | `WAIT_ASK` | Ignition DSL passed confirm checks but option ask is invalid or above `max_ask_price`. | Keep waiting within TTL without burning idempotency key. |
+| `ARMED_EXIT` | Status: CIO exit rule persisted and armed in `execution/runtime/armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`; Guardian enforces every 4s. |
+| `EXIT_GIVEBACK_ARMED` | Peak open profit cleared `activate_profit_inr`; giveback floor is now active. | Let winner run; Guardian locks floor automatically on pullback. |
+| `EXIT_RULE_EXECUTED` | Armed exit rule fired and executed via broker (`BOOK_PROFIT`/`PARTIAL_BOOK`/`EXIT`/`TRAIL_SL`). | Journal outcome and check `get_session_context`. |
+| `EXIT_RULE_GIVEBACK_LOCK` | Armed exit giveback floor breached after peak profit; profit locked automatically. | Accept fill and journal peak vs locked profit. |
+| `EXIT_RULE_REJECTED` | Armed exit rule fired but broker rejected execution. | Check `check_alerts`; cancel stale rule and manage manually via `manage_position`. |
+| `EXIT_RULE_SPOT_BARRIER_HIT` | Spot crossed CIO-armed exit barrier across `confirm_polls`. | Accept fill or review remaining runner if partial. |
+| `EXIT_RULE_TARGET_OPTION_HIT` | Option mark reached CIO-armed `target_option` level. | Accept fill or adjust runner rules if partial. |
+| `GUARDIAN_ARMED_EXIT` | Exit reason prefix emitted when Guardian executes a pre-authorized `arm_exit` rule. | Record outcome; `03_trade_management.md`. |
+| `INVALID_ACTIVATE_PROFIT` | `activate_profit_inr` was zero or negative. | Pass positive ₹ activation threshold. |
+| `INVALID_CONFIRM_POLLS` | `confirm_polls` was zero or negative. | Pass integer `>= 1`. |
+| `INVALID_EXIT_CONDITION` | `arm_exit` supplied neither `target_option`, `spot_target`, nor `activate_profit_inr`. | Supply at least one explicit exit trigger condition. |
+| `INVALID_EXIT_LOTS` | `exit_lots` out of range (`<= 0` or `>= open_lots` on partial). | Fix `exit_lots` or use `BOOK_PROFIT`. |
+| `INVALID_EXIT_TARGET` | `target_option` was non-positive or `<= entry_price` for profit-taking action. | Supply target strictly above entry price. |
+| `INVALID_FLOOR_PROFIT` | `floor_profit_inr` was `>= activate_profit_inr`. | Set `floor_profit_inr` strictly below activation profit. |
+| `INVALID_GIVEBACK_PCT` | `giveback_pct` outside `[0.05, 0.90]`. | Set `giveback_pct` inside `[0.05, 0.90]`. |
+| `INVALID_SPOT_TARGET` | `spot_target` was zero or negative. | Pass valid positive underlying spot level. |
+| `INVALID_TRADE_ID` | `trade_id` missing or non-positive. | Read `get_portfolio()` and pass valid open `trade_id`. |
+| `INVALID_TTL_MINUTES` | `ttl_minutes` was zero or negative. | Pass positive duration in minutes. |
+| `MISSING_TRAIL_LEVEL` | `TRAIL_SL` exit rule had neither `new_sl` nor `new_spot_sl`. | Supply at least one tighter SL value. |
+| `NO_MATCHING_ARMED_EXIT` | `cancel_exit` found no matching active `ARMED` exit rule. | Verify via `list_exits()`. |
+| `PARTIAL_REQUIRES_MULTI_LOT` | `PARTIAL_BOOK` armed on a single-lot trade (`lots < 2`). | Use `BOOK_PROFIT` or `EXIT` for 1-lot positions. |
+| `PROFIT_GIVEBACK_WARN` | Alert: open trade peaked `>= +₹600` and slipped `>= 40%` off peak without closing. | Evaluate `BOOK_PROFIT` or tighten trail via `get_trade_pulse` immediately. |
+| `PROFIT_MILESTONE_REACHED` | Alert: open trade crossed `+₹750`, `+₹1,500`, or `+₹2,500` open profit milestone. | Review `position_math` and wall proximity; consider `arm_exit` giveback lock or `BOOK_PROFIT`. |
+| `SUPERSEDED_BY_CLOSE` | Remaining `ARMED` exit rules cancelled because position fully closed. | Normal cleanup; no action needed. |
+| `TRADE_ALREADY_CLOSED` | Armed exit rule archived because `trade_id` is no longer open. | Normal cleanup; no action needed. |
+| `WAITING_EXIT_CONDITIONS` | Initial `status_reason` of a persisted `arm_exit` rule waiting for trigger conditions. | Inspect via `list_exits` or `get_trade_pulse`. |
+| `WAITING_EXIT_CONFIRM` | Exit barrier hit; waiting remaining `confirm_polls` before executing. | Resets if spot/mark pulls back before confirm finishes. |
 
 ## 7. Output
 Every code above is written to `execution/runtime/alerts.jsonl` and/or the decision

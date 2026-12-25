@@ -16,14 +16,15 @@ Phase 03 · TRADE MANAGEMENT · 09:25 – 15:15 IST, 14:55 on expiry day.
 Keep the risk the entry accepted, and let the position run only while the thesis holds.
 
 ## 4. Inputs & tools
-Allowed: `get_session_context`, `get_trade_pulse`, `manage_position`, `get_portfolio`,
-`check_alerts`, `cancel_trigger`, `get_eod_review`.
+Allowed: `get_session_context`, `get_trade_pulse`, `manage_position`, `arm_exit`,
+`cancel_exit`, `list_exits`, `get_portfolio`, `check_alerts`, `get_eod_review`.
 Forbidden: `arm_trigger`; `authorize_entry` once the clock says no new entries.
 
 ## 5. Rules
 - **HARD** §2–§4 below are the rules; the stop is never widened, the thesis is re-validated.
 - **HARD** at 14:40 cancel every armed trigger; at 14:55 every 0-DTE position is flat.
 - **NEVER** hold an invalidated thesis waiting for the hard stop.
+- **HARD** on fast scalps (`₹1,000–₹2,000` goal) or 1-lot trades where `guardian_auto_trail` stays inactive below `+15%`, arm a protective exit right after entry with `arm_exit` instead of relying on 3-minute chat polling to catch brief spikes.
 
 ## 6. Decision table
 The Scenario 1/2/3 and position-math tables in §2–§4 below are the decision table.
@@ -34,11 +35,15 @@ journaled with the position math it was based on.
 
 ---
 
-## 1. MONITORING LOOP (EVERY 2–4 MIN, FASTER ON 0-DTE)
+## 1. MONITORING LOOP (4s PRE-ARMED EXITS + 1–2 MIN PULSE ON ACTIVE / 0-DTE)
 
-- **Fast one-shot check:** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`** (`atr_cushion`, `breakeven_unlocked`, `entry_avoid_band`, `safe_max_trail_sl`, `chandelier_max_sl`, `max_trail_step`), open-symbol EMAs/VWAP/Walls/GEX, a **`Hold:`** line per position (see §2B: driftless hold EV, `p_first_required` vs `p_first_target`, theta ₹/h with a minutes-of-patience budget, 1σ premium swing, SL distance in σ, target distance in ATR, open R), armed triggers, and latest alerts in ~15 compact lines.
+- **Arm 4s exit protection immediately after fill (`arm_exit`):** Guardian (`4s` loop) never invents a target on its own (`autonomous_management_enabled: false`), so pre-authorize your exact exit plan via `arm_exit`:
+  - **Target / Spot-Barrier Book:** set `target_option` (e.g. `+₹1,050` spike price) and/or `spot_condition` + `spot_target` (next OI wall) -> executes `BOOK_PROFIT` (or `PARTIAL_BOOK` when `lots >= 2`) inside `<= 4s` without waiting for AI wakeups.
+  - **Post-Threshold Giveback Lock (zero early choking):** set `activate_profit_inr` (e.g. `900.0`) + `giveback_pct` (e.g. `0.40`, optional `floor_profit_inr`). It stays completely dormant through normal `-5%..+8%` opening noise, arms once peak PnL reaches `activate_profit_inr`, and closes in `<= 4s` if gain pulls back `giveback_pct` from peak.
+  - **Spot-Level Auto-Abort / Spot Trail:** e.g. `spot_condition="GTE"|"LTE"`, `spot_target=<VWAP reclaim>`, `confirm_polls=2`, `action="EXIT"` or `"TRAIL_SL"`.
+- **Fast one-shot check (`1–2m` in-trade / `0-DTE`, `2–4m` calm runners):** Call hot MCP **`get_trade_pulse(force_refresh=true, mark_read=true)`** (preferred: in-memory, no 30 MB reload) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`**, `Hold:` position math, `ArmedTriggers`, **`ArmedExits`**, and latest alerts (including `PROFIT_MILESTONE_REACHED` at `+₹750/+₹1,500/+₹2,500` and `PROFIT_GIVEBACK_WARN`).
 
-Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT**.
+Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT** (plus `arm_exit` updates when structure shifts).
 
 ---
 
@@ -48,13 +53,13 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 
 | Phase | Condition | AI Action |
 | :--- | :--- | :--- |
-| **0. Ignition Noise** | `mark - entry < atr_cushion`, spot holds VWAP/structure, Generals aligned. | **HOLD.** Do not touch Option SL (`ATR_BREAKEVEN_VETO` protects here). Only tighten `new_spot_sl` if a new 5m/15m swing low/high forms `>= 1.25× atr_15m` away. |
+| **0. Ignition Noise** | `mark - entry < atr_cushion`, spot holds VWAP/structure, Generals aligned. | **HOLD.** Do not touch Option SL (`ATR_BREAKEVEN_VETO` protects here). Arm `arm_exit` (`target_option` at OI wall and/or `activate_profit_inr` giveback lock) so fast spikes are captured at 4s speed without choking early noise. |
 | **1. Early Risk Cut** | Clean trend (`z_vwap` expanding, aligned flow) below `atr_cushion`, new swing formed. | Trail Option SL up to `trailing_guidance.safe_max_trail_sl` (**below** `entry_avoid_band[0]`); tighten `new_spot_sl` under VWAP / 20-EMA. |
 | **2. Breakeven Unlocked** | `breakeven_unlocked == true` (`mark >= entry + atr_cushion`). | Step up in 1–2 graduated calls (`<= 50%` of `mark - current_SL` per call). Once `max_trail_step` clears `entry_avoid_band[1]`, park `new_sl >= entry_avoid_band[1]` (net-green above spread bounce; **never** inside `[entry - buf, entry + buf)`). |
-| **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl`. *(Note: `exit_lots >= open_lots` auto-exits 100%.)*<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
+| **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl` + `arm_exit` giveback lock.<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; pre-arm or call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
 | **4. Climax / Exhaustion** | Lens overextended (`|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2`), `< 0.4 atr_5m` to wall, opposing orderflow spike. (`2.2` is **not** an exhaustion level — it is `authorize_entry`'s default target fallback: `entry + 2.2 × risk_per_share` when no `target_option` is passed.) | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
 
-- **Automatic Upward SL Ratchet (`guardian_auto_trail.enabled: true`):** Guardian (`4s` loop) automatically locks breakeven + `friction_cushion_bps` once `breakeven_unlocked == true`, ratchets upward at `profit_lock_tiers` (`+15%->+4%`, `+22%->+10%`, `+30%->+18%`, `+40%->+28%`), and modifies Dhan's resting `SL-L` upwards in `LIVE` mode (`GUARDIAN_AUTO_TRAIL`). Guardian also caches `last_known_marks` so exit/EOD fills never silently fall back to stale entry price on a missing tick. Discretionary **`PARTIAL_BOOK`**, **`BOOK_PROFIT`** (`+₹1,500–₹2,000` into nearby OI walls on the `₹20k` book), and thesis-broken **`EXIT`** remain **CIO-only**.
+- **Automatic Upward SL Ratchet (`guardian_auto_trail.enabled: true`):** Guardian (`4s` loop) automatically locks breakeven + `friction_cushion_bps` once `breakeven_unlocked == true`, ratchets upward at `profit_lock_tiers` (`+15%->+4%`, `+22%->+10%`, `+30%->+18%`, `+40%->+28%`), and modifies Dhan's resting `SL-L` upwards in `LIVE` mode (`GUARDIAN_AUTO_TRAIL`). Guardian also caches `last_known_marks` so exit/EOD fills never silently fall back to stale entry price on a missing tick. Profit booking still **never** happens autonomously — it happens ONLY when CIO calls `manage_position` or explicitly pre-arms rules via `arm_exit`.
 - **Exact BSM trail cushion & breakeven unlock:** `trailing_guidance.option_atr_15m` is exact BSM adverse repricing across one 15m ATR (`adverse_option_move_pts`, bounded by option price; `gamma_contribution_pts` shows the convexity offset vs linear delta). Guardian `auto_trail` waits until both `gain >= +15%` (`profit_lock_tiers[0]`) and `mark - entry >= atr_cushion` (`breakeven_unlocked == true`) so early `< +15%` noise is never choked prematurely.
 - **4 Broker Guards on `TRAIL_SL`:** `ATR_BREAKEVEN_VETO`, `ATR_CHANDELIER_VETO`, `GRADUATED_TRAIL_VETO`, `MICROSTRUCTURE_ENTRY_VETO`.
 - **Overrides:** `new_sl <= current_sl` is **always** rejected (even with `FORCE`). `"FORCE"` in `reason` overrides the 4 trailing guards and spot-widening checks only; `EXIT` / `BOOK_PROFIT` / `PARTIAL_BOOK` have zero trail vetoes.

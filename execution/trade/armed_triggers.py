@@ -47,14 +47,14 @@ def _trigger_file_lock(triggers_path: Path) -> Iterator[None]:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def _load_triggers_unlocked(triggers_path: Path) -> List[Dict[str, Any]]:
-    if not triggers_path.exists():
+def load_json_records_unlocked(path: Path, key: str = "triggers") -> List[Dict[str, Any]]:
+    if not path.exists():
         return []
     try:
-        with open(triggers_path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("triggers"), list):
-            return list(data["triggers"])
+        if isinstance(data, dict) and isinstance(data.get(key), list):
+            return list(data[key])
         if isinstance(data, list):
             return list(data)
     except Exception:
@@ -62,22 +62,30 @@ def _load_triggers_unlocked(triggers_path: Path) -> List[Dict[str, Any]]:
     return []
 
 
-def _save_triggers_unlocked(triggers_path: Path, triggers: List[Dict[str, Any]]) -> None:
-    triggers_path.parent.mkdir(parents=True, exist_ok=True)
+def save_json_records_unlocked(path: Path, records: List[Dict[str, Any]], key: str = "triggers") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     import os
-    tmp = triggers_path.with_name(f"{triggers_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     payload = {
         "updated_at_ist": _now_ist_iso(),
-        "count": len(triggers),
-        "triggers": triggers,
+        "count": len(records),
+        key: records,
     }
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
-        tmp.replace(triggers_path)
+        tmp.replace(path)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _load_triggers_unlocked(triggers_path: Path) -> List[Dict[str, Any]]:
+    return load_json_records_unlocked(triggers_path, key="triggers")
+
+
+def _save_triggers_unlocked(triggers_path: Path, triggers: List[Dict[str, Any]]) -> None:
+    save_json_records_unlocked(triggers_path, triggers, key="triggers")
 
 
 def arm_trigger(
@@ -235,12 +243,15 @@ def list_triggers(
     return triggers
 
 
-def _condition_met(spot: float, condition: str, level: float) -> bool:
+def condition_met(spot: float, condition: str, level: float) -> bool:
     if condition == "GTE":
         return spot >= level
     if condition == "LTE":
         return spot <= level
     return False
+
+
+_condition_met = condition_met
 
 
 def _extract_ask(quote: Optional[Dict[str, Any]]) -> float:

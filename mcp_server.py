@@ -26,6 +26,7 @@ for _p in (str(REPO_ROOT), str(PROJECT_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import execution.trade.armed_exits as armed_exits  # noqa: E402
 import execution.trade.armed_triggers as armed_triggers  # noqa: E402
 import execution.cockpit.cio_helper as cio_helper  # noqa: E402
 import execution.data.screener_bridge as screener_bridge  # noqa: E402
@@ -261,6 +262,63 @@ def manage_position(
         reason=reason,
         new_spot_sl=new_spot_sl,
     )
+
+
+@mcp.tool
+def arm_exit(
+    trade_id: int,
+    action: str = "BOOK_PROFIT",
+    target_option: Optional[float] = None,
+    spot_condition: Optional[str] = None,
+    spot_target: Optional[float] = None,
+    activate_profit_inr: Optional[float] = None,
+    giveback_pct: float = 0.40,
+    floor_profit_inr: Optional[float] = None,
+    exit_lots: Optional[int] = None,
+    new_sl: Optional[float] = None,
+    new_spot_sl: Optional[float] = None,
+    confirm_polls: int = 1,
+    ttl_minutes: float = 360.0,
+    reason: str = "",
+) -> str:
+    """
+    Arms a deterministic Guardian exit/trail rule on an open position so targets, spot walls,
+    or post-profit giveback locks execute at Guardian 4s cadence without waiting for AI polling.
+    Conditions within one rule fire first-condition-met (OR): target_option (mark >= target_option),
+    spot_condition+spot_target ('GTE'/'LTE'), and/or post-threshold giveback lock
+    (arms once peak profit >= activate_profit_inr, exits if profit drops to <= peak*(1-giveback_pct)).
+    """
+    return _run_silent(
+        armed_exits.arm_exit,
+        trade_id=trade_id,
+        action=action,
+        target_option=target_option,
+        spot_condition=spot_condition,
+        spot_target=spot_target,
+        activate_profit_inr=activate_profit_inr,
+        giveback_pct=giveback_pct,
+        floor_profit_inr=floor_profit_inr,
+        exit_lots=exit_lots,
+        new_sl=new_sl,
+        new_spot_sl=new_spot_sl,
+        confirm_polls=confirm_polls,
+        ttl_minutes=ttl_minutes,
+        reason=reason,
+        ledger=_active_cockpit().ledger,
+    )
+
+
+@mcp.tool
+def cancel_exit(exit_id: Optional[str] = None, trade_id: Optional[int] = None) -> str:
+    """Cancels matching ARMED exit rules by exit_id and/or trade_id (or all active if both omitted)."""
+    return _run_silent(armed_exits.cancel_exit, exit_id=exit_id, trade_id=trade_id)
+
+
+@mcp.tool
+def list_exits(active_only: bool = True) -> str:
+    """Lists persisted armed exit rules (pruning already-closed trades and expired TTLs)."""
+    open_ids = {int(t["trade_id"]) for t in _active_cockpit().ledger.get_open_trades() if t.get("trade_id")}
+    return _run_silent(armed_exits.list_exits, active_only=active_only, open_trade_ids=open_ids)
 
 
 @mcp.tool

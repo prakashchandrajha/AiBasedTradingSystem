@@ -40,7 +40,7 @@ MODE_REDUCE_ONLY = "REDUCE_ONLY"
 MODE_REVIEW = "REVIEW"
 
 _READ = ["get_session_context", "get_portfolio", "check_alerts"]
-_MANAGE = ["get_trade_pulse", "manage_position"]
+_MANAGE = ["get_trade_pulse", "manage_position", "arm_exit", "cancel_exit", "list_exits"]
 _SELECT = [
     "get_compact_radar",
     "inspect_symbol",
@@ -141,7 +141,7 @@ def build_session_context(
             DOC_SAFE_MODE,
             MODE_REDUCE_ONLY,
             f"SAFE_MODE_ACTIVE:{safe_mode.get('reason_code', 'UNKNOWN')}",
-            _READ + ["manage_position"],
+            _READ + ["manage_position", "arm_exit", "cancel_exit", "list_exits"],
             ["authorize_entry", "arm_trigger"],
         )
     if reconciliation_required:
@@ -149,7 +149,7 @@ def build_session_context(
             DOC_SAFE_MODE,
             MODE_REDUCE_ONLY,
             f"RECONCILIATION_REQUIRED:{reconciliation_required.get('reason_code', 'UNKNOWN')}",
-            _READ + ["manage_position"],
+            _READ + ["manage_position", "arm_exit", "cancel_exit", "list_exits"],
             ["authorize_entry", "arm_trigger"],
         )
     heartbeat_stale = (
@@ -163,7 +163,7 @@ def build_session_context(
             DOC_SAFE_MODE,
             MODE_NO_ENTRIES,
             "WATCHDOG_DEAD",
-            _READ + ["manage_position"],
+            _READ + ["manage_position", "arm_exit", "cancel_exit", "list_exits"],
             ["authorize_entry", "arm_trigger"],
         )
     if heartbeat_stale:
@@ -179,7 +179,7 @@ def build_session_context(
             DOC_SAFE_MODE,
             MODE_REDUCE_ONLY,
             reason,
-            _READ + ["manage_position"],
+            _READ + ["manage_position", "arm_exit", "cancel_exit", "list_exits"],
             ["authorize_entry", "arm_trigger"],
         )
 
@@ -190,7 +190,7 @@ def build_session_context(
             MODE_REVIEW,
             f"MARKET_CLOSED:{phase}",
             _READ + ["get_eod_review"],
-            ["authorize_entry", "arm_trigger", "manage_position"],
+            ["authorize_entry", "arm_trigger", "manage_position", "arm_exit"],
         )
 
     # 5: before 09:25 (open auction + opening quarantine) nothing is entered.
@@ -234,7 +234,7 @@ def build_session_context(
             DOC_SAFE_MODE,
             MODE_NO_ENTRIES,
             f"SAFE_MODE_EXIT_COOLDOWN:{minutes}m",
-            _READ + ["manage_position", "check_alerts"],
+            _READ + ["manage_position", "arm_exit", "cancel_exit", "list_exits", "check_alerts"],
             ["authorize_entry", "arm_trigger"],
         )
 
@@ -407,6 +407,31 @@ def collect_state_card(
     except Exception:
         trg_rows = []
 
+    exit_rows: List[Dict[str, Any]] = []
+    try:
+        import execution.trade.armed_exits as armed_exits
+
+        open_tid_set = {int(r["trade_id"]) for r in open_rows if r.get("trade_id")}
+        now_ts_ex = _time.time()
+        for x in armed_exits.list_exits(active_only=True, open_trade_ids=open_tid_set):
+            exp_ts = float(x.get("expires_ts") or 0.0)
+            exit_rows.append(
+                {
+                    "exit_id": x.get("exit_id"),
+                    "trade_id": x.get("trade_id"),
+                    "action": x.get("action"),
+                    "target_option": x.get("target_option"),
+                    "spot_condition": x.get("spot_condition"),
+                    "spot_target": x.get("spot_target"),
+                    "activate_profit_inr": x.get("activate_profit_inr"),
+                    "giveback_pct": x.get("giveback_pct"),
+                    "giveback_armed": bool(x.get("_giveback_armed")),
+                    "ttl_left_s": max(0, int(exp_ts - now_ts_ex)) if exp_ts > 0 else None,
+                }
+            )
+    except Exception:
+        exit_rows = []
+
     try:
         al = trader_cockpit.check_alerts(mark_read=False, limit=5)
         alerts_card = {
@@ -475,6 +500,7 @@ def collect_state_card(
         },
         "open_trades": open_rows,
         "armed_triggers": trg_rows,
+        "armed_exits": exit_rows,
         "alerts": alerts_card,
         "freshness": {
             "ofi_status": ofi_status,

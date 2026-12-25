@@ -3220,8 +3220,11 @@ class TraderCockpit:
             )
             enriched.append(item)
 
+        from execution.trade.armed_exits import list_exits
         from execution.trade.armed_triggers import list_triggers
         active_triggers = list_triggers(active_only=True)
+        open_tid_set = {int(t["trade_id"]) for t in open_trades if t.get("trade_id")}
+        active_exits = list_exits(active_only=True, open_trade_ids=open_tid_set)
         book_risk_inr = round(sum(open_risk_inr(t) for t in open_trades), 2)
         book_greeks = self._book_greeks(open_trades, quotes, spots)
         summary = self.ledger.get_summary()
@@ -3257,6 +3260,8 @@ class TraderCockpit:
             "portfolio_greeks": book_greeks,
             "active_armed_triggers": len(active_triggers),
             "armed_triggers": active_triggers,
+            "active_armed_exits": len(active_exits),
+            "armed_exits": active_exits,
             "recent_decisions": self.ledger.get_recent_cio_decisions(limit=8),
             "ledger_summary": summary,
         }

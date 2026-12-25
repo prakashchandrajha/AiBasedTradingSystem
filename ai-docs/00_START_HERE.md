@@ -19,10 +19,10 @@ internet jobs yourself (news, sector catalyst, global cues, why a stock moved). 
 |---|---|---|---|---|
 | Pre-market | 08:30 → 09:25, or before the open | `01_pre_market.md` | `get_session_context`, `get_trading_authority`, `get_morning_prep`, `get_compact_radar`, `cancel_trigger`, `preflight` | `authorize_entry`, `arm_trigger`, `manage_position` |
 | Before trade / selection | 09:25 → 14:40, flat, entries allowed | `02_trade_selection.md` | `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`, `arm_trigger`, `authorize_entry`, `log_stand_aside` | Any entry without a written thesis |
-| In trade | 09:25 → 15:15, at least one open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` |
-| Closing | 14:40 → 15:15; 14:55 on expiry | `03_trade_management.md` (`EXIT_ONLY`) | `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger` |
-| Post-market | 15:15 → 08:30, flat | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger`, `manage_position` |
-| Safe mode / fault | any time | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `check_alerts` | `authorize_entry`, `arm_trigger`, clearing the latch |
+| In trade | 09:25 → 15:15, at least one open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `arm_exit`, `cancel_exit`, `list_exits`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` |
+| Closing | 14:40 → 15:15; 14:55 on expiry | `03_trade_management.md` (`EXIT_ONLY`) | `manage_position` (EXIT / PARTIAL_BOOK), `arm_exit`, `cancel_exit`, `list_exits`, `check_alerts` | `authorize_entry`, `arm_trigger` |
+| Post-market | 15:15 → 08:30, flat | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger`, `manage_position`, `arm_exit` |
+| Safe mode / fault | any time | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `arm_exit`, `cancel_exit`, `list_exits`, `check_alerts` | `authorize_entry`, `arm_trigger`, clearing the latch |
 
 The router returns `doc`, `mode` (`NORMAL` / `MANAGE_ONLY` / `EXIT_ONLY` /
 `REDUCE_ONLY`), `allowed_actions`, `forbidden_actions`, `reason`. Honour them.
@@ -67,7 +67,8 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | Money flow + candidates | `get_compact_radar` | `get_briefing` every cycle |
 | One candidate deep audit | `inspect_symbol` | A second full briefing |
 | Fundamental context | `query_screener` | NSE for data Kite already gives |
-| Wait for a level | `arm_trigger` | Naked watching without a trigger |
+| Wait for an entry level | `arm_trigger` | Naked watching without a trigger |
+| Auto-book target / giveback lock | `arm_exit` | Waiting 3m blind for AI polling to catch a spike |
 | Log a no-trade | `log_stand_aside` | Silence |
 
 | Tool | What it does | Cost | Use when |
@@ -83,11 +84,14 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | Web search (your own tool) | Forex Factory, Moneycontrol, StockEdge FII/DII, news, global cues | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
 | `audit_sl_sizing` | ATR-synced option SL, `₹2,500` risk cap, spread alternative | Light | Before every entry |
 | `authorize_entry` | The only entry path: every gate, then routing | Medium | A ready entry |
-| `arm_trigger` | Persistent spot barrier (`confirm_polls`, optional `max_2m_rank`) that fires `authorize_entry` | Light | Waiting for a level |
+| `arm_trigger` | Persistent spot barrier (`confirm_polls`, optional `max_2m_rank`, `reclaim_from_spot`) that fires `authorize_entry` | Light | Waiting for a level |
 | `cancel_trigger` | Cancels armed triggers | Light | 14:40, or a regime flip |
 | `list_triggers` | Lists armed triggers | Light | Before arming or cancelling |
 | `manage_position` | `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, `EXIT` | Medium | Every open position |
-| `get_trade_pulse` | Compact in-trade monitoring + position math | Light | Every 2–4 min in trade |
+| `arm_exit` | Pre-authorized 4s exit/trail rule (`target_option`, `spot_condition`+`spot_target`, post-threshold `activate_profit_inr`+`giveback_pct`) | Light | Right after entry on scalp targets or runner giveback locks |
+| `cancel_exit` | Cancels armed exit rules | Light | When closing or replacing plan |
+| `list_exits` | Lists armed exit rules | Light | Before arming or modifying exits |
+| `get_trade_pulse` | Compact in-trade monitoring + position math | Light | Every 1–2 min in active trade / 0-DTE |
 | `get_portfolio` | MTM, book risk, portfolio greeks, decisions | Medium | Before any new risk |
 | `check_alerts` | Guardian/execution alerts (unread-first, `ERROR`/`CRITICAL` pinned) | Light | After any fill, stop or fault |
 | `log_stand_aside` | Journals an explicit no-trade decision | Tiny | Whenever you skip |

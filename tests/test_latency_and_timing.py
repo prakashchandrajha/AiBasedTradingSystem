@@ -317,3 +317,162 @@ def test_authorize_entry_preserves_zero_drift_ev_and_cached_walls(
     assert ctx["mc_ev_0drift_inr"] == -65.0
     assert ctx["mc_ev_inr"] == 210.0
 
+
+def test_armed_exit_validation_target_and_spot_barrier_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import mcp_server
+    import execution.trade.armed_exits as armed_exits
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 15, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    epath = tmp_path / "armed_exits.json"
+    monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", epath)
+
+    # Validation checks before any open position exists
+    assert "OPEN_TRADE_NOT_FOUND" in armed_exits.arm_exit(999, target_option=150.0, exit_path=epath, ledger=cockpit.ledger)["reason"]
+
+    tid1 = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450PE", "PE", 140.0, 108.0, 175.0,
+        lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    assert "INVALID_EXIT_CONDITION" in armed_exits.arm_exit(tid1, exit_path=epath, ledger=cockpit.ledger)["reason"]
+    assert "INVALID_EXIT_TARGET" in armed_exits.arm_exit(tid1, target_option=139.0, exit_path=epath, ledger=cockpit.ledger)["reason"]
+    assert "INVALID_GIVEBACK_PCT" in armed_exits.arm_exit(tid1, activate_profit_inr=900.0, giveback_pct=0.95, exit_path=epath, ledger=cockpit.ledger)["reason"]
+    assert "PARTIAL_REQUIRES_MULTI_LOT" in armed_exits.arm_exit(tid1, action="PARTIAL_BOOK", target_option=160.0, exit_path=epath, ledger=cockpit.ledger)["reason"]
+    assert "INVALID_TRAIL_SL" in armed_exits.arm_exit(tid1, action="TRAIL_SL", spot_condition="GTE", spot_target=25400.0, new_sl=105.0, exit_path=epath, ledger=cockpit.ledger)["reason"]
+
+    # Arm BOTH a target rule (BOOK_PROFIT @ 156.0) AND a secondary VWAP abort rule on tid1
+    r_tgt = armed_exits.arm_exit(
+        tid1, action="BOOK_PROFIT", target_option=156.0, exit_path=epath, ledger=cockpit.ledger, reason="Grab +1k spike"
+    )
+    assert r_tgt["status"] == "ARMED_EXIT"
+    r_abort = armed_exits.arm_exit(
+        tid1, action="EXIT", spot_condition="GTE", spot_target=25445.0, confirm_polls=2, exit_path=epath, ledger=cockpit.ledger
+    )
+    assert r_abort["status"] == "ARMED_EXIT"
+
+    # Below target -> still open
+    cockpit.feed.spot_ltps["NIFTY"] = 25390.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 150.0, "ask": 150.5, "ltp": 150.2}
+    s1 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=4), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 1
+    assert s1["active_exits_checked"] == 2
+
+    # Spike to 156.20 -> Guardian books profit inside 1 poll & supersedes remaining abort rule on tid1
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 156.20, "ask": 156.60, "ltp": 156.40}
+    s2 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=8), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 0
+    assert s2["exit_rule_events"][0]["event"] == "EXIT_RULE_EXECUTED"
+    assert s2["exit_rule_events"][0]["rule_code"] == "EXIT_RULE_TARGET_OPTION_HIT"
+    assert armed_exits.list_exits(active_only=True, exit_path=epath) == []
+    all_rules = armed_exits.list_exits(active_only=False, exit_path=epath)
+    abort_row = next(r for r in all_rules if r["exit_id"] == r_abort["exit_rule"]["exit_id"])
+    assert abort_row["status_reason"] == "SUPERSEDED_BY_CLOSE"
+
+    # Now test 2-poll spot abort + MCP wrapper integration
+    tid2 = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450PE", "PE", 140.0, 108.0, 175.0,
+        lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    monkeypatch.setattr(mcp_server, "_active_cockpit", lambda: cockpit)
+    mcp_res = json.loads(
+        mcp_server.arm_exit(
+            trade_id=tid2, action="EXIT", spot_condition="GTE", spot_target=25445.0, confirm_polls=2, reason="VWAP break abort"
+        )
+    )
+    assert mcp_res["status"] == "ARMED_EXIT"
+    assert len(json.loads(mcp_server.list_exits(active_only=True))) == 1
+    assert len(cockpit.get_portfolio_status()["armed_exits"]) == 1
+    import execution.cockpit.session_context as session_context
+    sc = session_context.collect_state_card(cockpit=cockpit, now_ist=market_dt)
+    assert len(sc["armed_exits"]) == 1
+    assert "arm_exit" in sc["allowed_actions"]
+
+    # Poll 1 across barrier -> WAITING_EXIT_CONFIRM (does not exit on 1-tick wick)
+    cockpit.feed.spot_ltps["NIFTY"] = 25446.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 135.0, "ask": 135.4, "ltp": 135.2}
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=12), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 1
+
+    # Poll 2 sustained -> executes EXIT cleanly
+    cockpit.feed.spot_ltps["NIFTY"] = 25447.0
+    s3 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=16), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 0
+    assert s3["exit_rule_events"][-1]["rule_code"] == "EXIT_RULE_SPOT_BARRIER_HIT"
+
+    # Also verify cancel_exit cleanly on an open position
+    tid3 = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450CE", "CE", 140.0, 108.0, 175.0,
+        lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    json.loads(mcp_server.arm_exit(trade_id=tid3, target_option=160.0))
+    c_res = json.loads(mcp_server.cancel_exit(trade_id=tid3))
+    assert c_res["status"] == "CANCELLED"
+    assert c_res["count"] == 1
+
+
+def test_armed_exit_giveback_lock_scale_invariant_and_inflection_alerts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import execution.trade.armed_exits as armed_exits
+    from execution.cockpit.trader_cockpit import check_alerts
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    epath = tmp_path / "armed_exits.json"
+    monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", epath)
+
+    # 2 lots (130 qty) @ 140.0
+    tid = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450CE", "CE", 140.0, 108.0, 195.0,
+        lots=2, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    cockpit.feed.spot_ltps["NIFTY"] = 25420.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 140.0, "ask": 140.5, "ltp": 140.2}
+
+    # Giveback activates ONLY after +900 profit; once armed allows max 40% giveback from peak
+    r_gb = armed_exits.arm_exit(
+        tid,
+        action="BOOK_PROFIT",
+        activate_profit_inr=900.0,
+        giveback_pct=0.40,
+        floor_profit_inr=450.0,
+        exit_path=epath,
+        ledger=cockpit.ledger,
+    )
+    assert r_gb["status"] == "ARMED_EXIT"
+
+    # Normal early dip (-4% -> 134) and small push (+5% -> 145 = +650 < 900) stay DORMANT
+    for px in (134.0, 145.0):
+        cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": px, "ask": px + 0.4, "ltp": px + 0.2}
+        guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=4), exit_path=epath)
+        assert len(cockpit.ledger.get_open_trades()) == 1
+    assert armed_exits.list_exits(active_only=True, exit_path=epath)[0]["_giveback_armed"] is False
+
+    # Push to 152.0 (+12 pts/share = +1,560 >= 900) -> arms giveback + emits PROFIT_MILESTONE_REACHED (+750 & +1500)
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 152.0, "ask": 152.5, "ltp": 152.2}
+    s_arm = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=8), exit_path=epath)
+    assert armed_exits.list_exits(active_only=True, exit_path=epath)[0]["_giveback_armed"] is True
+    assert any(e["event"] == "EXIT_GIVEBACK_ARMED" for e in s_arm["exit_rule_events"])
+    alerts_ms = check_alerts(mark_read=True).get("alerts") or []
+    assert any(a.get("code") == "PROFIT_MILESTONE_REACHED" for a in alerts_ms)
+
+    # Partial book 1 lot -> qty halves 130->65 while mark stays 152.0 (+12 pts); MUST NOT falsely fire on qty change!
+    p_res = cockpit.manage_position(tid, "PARTIAL_BOOK", exit_lots=1, reason="Book half into resistance")
+    assert p_res["status"] == "PARTIAL_BOOKED"
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=12), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 1
+
+    # Now runner pulls back >=40% of +12 pts peak -> 146.50 (+6.50 <= 12*0.60=7.20) -> locks green BOOK_PROFIT + warns!
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 146.5, "ask": 147.0, "ltp": 146.8}
+    s_lock = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=16), exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 0
+    assert s_lock["exit_rule_events"][-1]["rule_code"] == "EXIT_RULE_GIVEBACK_LOCK"
+    alerts_gb = check_alerts(mark_read=True).get("alerts") or []
+    assert any(a.get("code") == "PROFIT_GIVEBACK_WARN" for a in alerts_gb)
+
+

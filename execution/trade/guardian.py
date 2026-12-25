@@ -43,12 +43,16 @@ SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
 # Consecutive failed cycles that latch SAFE MODE (new entries blocked).
 SAFE_MODE_FAILURE_THRESHOLD = 3
 _TAPE_LOCK = threading.Lock()
+_INFLECTION_LOCK = threading.Lock()
 _STAGNATION_ALERTED: set[int] = set()
+_PROFIT_MILESTONE_ALERTED: Dict[int, float] = {}
+_GIVEBACK_WARN_PEAK: Dict[int, float] = {}
 
 for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import execution.trade.armed_exits as armed_exits  # noqa: E402
 import execution.trade.armed_triggers as armed_triggers  # noqa: E402
 from execution.trade.broker_execution import resolve_trade_mark_from_quotes, round_nse_tick  # noqa: E402
 import execution.data.screener_bridge as screener_bridge  # noqa: E402
@@ -558,11 +562,48 @@ def _check_stagnation_alert(
     return payload
 
 
+_PROFIT_MILESTONES_INR = (750.0, 1500.0, 2500.0)
+
+
+def _check_open_trade_inflection_alerts(
+    trade: Dict[str, Any],
+    mark: float,
+) -> None:
+    """Emits deduplicated alerts on profit milestones (+₹750/+₹1500/+₹2500) and >=40% giveback from peak."""
+    tid = int(trade.get("trade_id") or 0)
+    entry_px = float(trade.get("entry_price") or 0.0)
+    qty = int(trade.get("quantity") or 0)
+    if tid <= 0 or entry_px <= 0.0 or mark <= 0.0 or qty <= 0:
+        return
+
+    curr_pnl = round((mark - entry_px) * qty, 2)
+    peak_pts = max(0.0, float(trade.get("max_mark_seen") or entry_px) - entry_px, mark - entry_px)
+    peak_pnl = round(peak_pts * qty, 2)
+    sym = str(trade.get("symbol") or "")
+
+    with _INFLECTION_LOCK:
+        prev_ms = float(_PROFIT_MILESTONE_ALERTED.get(tid, 0.0))
+        hit_ms = max((m for m in _PROFIT_MILESTONES_INR if curr_pnl >= m), default=0.0)
+        if hit_ms > prev_ms:
+            _PROFIT_MILESTONE_ALERTED[tid] = hit_ms
+            msg_ms = f"Profit milestone #{tid} {sym} crossed +₹{hit_ms:.0f} (live PnL ₹{curr_pnl:+.0f}, mark ₹{mark:.2f})"
+            append_alert("INFO", "PROFIT_MILESTONE_REACHED", msg_ms, {"trade_id": tid, "symbol": sym, "milestone_inr": hit_ms, "unrealized_pnl_inr": curr_pnl, "mark": round(mark, 2)})
+
+        if peak_pnl >= 600.0 and curr_pnl <= (peak_pnl * 0.60):
+            last_warn_peak = float(_GIVEBACK_WARN_PEAK.get(tid, 0.0))
+            if last_warn_peak <= 0.0 or peak_pnl >= (last_warn_peak + 300.0):
+                _GIVEBACK_WARN_PEAK[tid] = peak_pnl
+                giveback_pct = round(((peak_pnl - curr_pnl) / peak_pnl) * 100.0, 1)
+                msg_gb = f"Giveback #{tid} {sym} slipped {giveback_pct:.1f}% off peak +₹{peak_pnl:.0f} to ₹{curr_pnl:+.0f} (mark ₹{mark:.2f})"
+                append_alert("WARN", "PROFIT_GIVEBACK_WARN", msg_gb, {"trade_id": tid, "symbol": sym, "peak_pnl_inr": peak_pnl, "unrealized_pnl_inr": curr_pnl, "giveback_pct": giveback_pct})
+
+
 def run_guardian_cycle(
     cockpit: TraderCockpit,
     now_ist: Optional[datetime] = None,
     now_ts: Optional[float] = None,
     trigger_path: Optional[Path] = None,
+    exit_path: Optional[Path] = None,
     refresh_briefing: bool = False,
     tape: Optional[Any] = None,
     last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
@@ -683,6 +724,73 @@ def run_guardian_cycle(
                 is_expiry_day=bool(clock.get("is_expiry_day")),
                 policy=cockpit.policy,
             )
+            _check_open_trade_inflection_alerts(trade=trade, mark=mark)
+
+    # 2B. Evaluate Master-Armed Exit Rules (Target / Spot-Barrier / Post-Profit Giveback / Spot Trail)
+    exit_rule_events: List[Dict[str, Any]] = []
+    remaining_open = cockpit.ledger.get_open_trades()
+    active_exit_rules = armed_exits.list_exits(
+        active_only=True,
+        exit_path=exit_path,
+        now_ts=ts,
+        open_trade_ids={int(t["trade_id"]) for t in remaining_open if t.get("trade_id")},
+    )
+    if active_exit_rules and remaining_open:
+        def _exec_from_armed_exit(**kwargs: Any) -> Dict[str, Any]:
+            return cockpit.broker.execute_exit(
+                trade=kwargs["trade"],
+                mark=float(kwargs["mark"]),
+                action=str(kwargs["action"]),
+                reason=str(kwargs["reason"]),
+                regime=clock["expiry_regime"],
+                exit_lots=kwargs.get("exit_lots"),
+                new_sl=kwargs.get("new_sl"),
+                short_mark=kwargs.get("short_mark"),
+                new_spot_sl=kwargs.get("new_spot_sl"),
+            )
+
+        exit_rule_events = armed_exits.evaluate_exits_against_quotes(
+            open_trades=remaining_open,
+            spot_ltps=spot_ltps,
+            contract_quotes=quotes,
+            exit_executor=_exec_from_armed_exit,
+            now_ts=ts,
+            exit_path=exit_path,
+            last_known_marks=last_known_marks,
+        )
+        for ev in exit_rule_events:
+            ev_name = str(ev.get("event") or "")
+            if ev_name == "EXIT_RULE_EXECUTED":
+                append_alert(
+                    "INFO",
+                    "EXIT_RULE_EXECUTED",
+                    f"Armed exit {ev.get('exit_id')} (#{ev.get('trade_id')} {ev.get('symbol')}): "
+                    f"{ev.get('action')} via {ev.get('rule_code')} @ ₹{ev.get('mark')}",
+                    ev,
+                )
+                if str((ev.get("result") or {}).get("status") or "").upper() in ("CLOSED", "PARTIAL_BOOKED"):
+                    exits.append({"trade_id": ev.get("trade_id"), "rule": ev.get("rule_code"), "result": ev.get("result")})
+            elif ev_name == "EXIT_RULE_REJECTED":
+                append_alert(
+                    "WARN",
+                    "EXIT_RULE_REJECTED",
+                    f"Armed exit {ev.get('exit_id')} (#{ev.get('trade_id')} {ev.get('symbol')}) rejected: {ev.get('result')}",
+                    ev,
+                )
+            elif ev_name == "EXIT_GIVEBACK_ARMED":
+                append_alert(
+                    "INFO",
+                    "EXIT_GIVEBACK_ARMED",
+                    f"Giveback lock armed on {ev.get('exit_id')} (#{ev.get('trade_id')} {ev.get('symbol')}) at peak +₹{ev.get('peak_profit_inr')}",
+                    ev,
+                )
+
+    open_tid_set = {int(t["trade_id"]) for t in cockpit.ledger.get_open_trades() if t.get("trade_id")}
+    with _INFLECTION_LOCK:
+        for stale_tid in [k for k in _PROFIT_MILESTONE_ALERTED if k not in open_tid_set]:
+            _PROFIT_MILESTONE_ALERTED.pop(stale_tid, None)
+        for stale_tid in [k for k in _GIVEBACK_WARN_PEAK if k not in open_tid_set]:
+            _GIVEBACK_WARN_PEAK.pop(stale_tid, None)
 
     # 3. Evaluate Master-Armed Spot-Barrier Triggers (ONLY fires if entries_allowed or weekend/test check via authorize_entry)
     trigger_events: List[Dict[str, Any]] = []
@@ -738,7 +846,9 @@ def run_guardian_cycle(
         "phase": clock["phase"],
         "open_trades_checked": len(open_trades),
         "active_triggers_checked": len(active_triggers),
+        "active_exits_checked": len(active_exit_rules),
         "exits": exits,
+        "exit_rule_events": exit_rule_events,
         "trailed_stops": trailed_stops,
         "trigger_events": trigger_events,
         "briefing_refreshed": briefing_refreshed,

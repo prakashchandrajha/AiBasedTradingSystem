@@ -299,11 +299,25 @@ def run_pulse(
         },
         "open_trades": open_enriched,
         "armed_triggers": portfolio.get("armed_triggers") or [],
+        "armed_exits": portfolio.get("armed_exits") or [],
         "recent_alerts": alerts.get("alerts") or [],
         "unread_alerts": alerts.get("unread_count", 0),
     }
     report["formatted_text"] = _format_pulse_text(report)
     return report
+
+
+def _format_exit_rule_tag(rule: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if rule.get("target_option") is not None:
+        parts.append(f"opt>={rule['target_option']}")
+    if rule.get("spot_target") is not None and rule.get("spot_condition"):
+        parts.append(f"{rule['spot_condition']}_{rule['spot_target']}")
+    if rule.get("activate_profit_inr") is not None:
+        gb_pct = int(round(float(rule.get("giveback_pct") or 0.40) * 100.0))
+        st = "ARMED" if rule.get("_giveback_armed") else f"arm>=₹{int(round(float(rule['activate_profit_inr'])))}"
+        parts.append(f"gb{gb_pct}%({st})")
+    return f"{rule.get('exit_id')} #{rule.get('trade_id')}:{rule.get('action')}[{','.join(parts)}]"
 
 
 def _format_pulse_text(rep: Dict[str, Any]) -> str:
@@ -361,6 +375,8 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
 
     trgs = rep["armed_triggers"]
     lines.append(f"ArmedTriggers ({len(trgs)}): " + (", ".join(f"{x['trigger_id']} {x['contract']} ({x['spot_condition']} {x['spot_trigger']}, maxAsk=₹{x.get('max_ask_price')})" for x in trgs) if trgs else "NONE"))
+    ex_rules = rep.get("armed_exits") or []
+    lines.append(f"ArmedExits ({len(ex_rules)}): " + (", ".join(_format_exit_rule_tag(x) for x in ex_rules) if ex_rules else "NONE"))
     alerts = rep["recent_alerts"]
     if alerts:
         latest = alerts[-1]

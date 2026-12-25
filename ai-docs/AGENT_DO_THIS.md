@@ -47,32 +47,38 @@ If a task is in the second table, **do it directly**. If you see code that
 does it, prefer your own check and write the fact and its source in the
 journal. Do not add a Python module for a job you can do with a search.
 
-## 2A. Web sources for money flow
+## 2A. Web sources for money flow (manual `[MD]` check — zero scrapers)
 
 Use these pages with your own browser or web-search tool. Read them for facts and
-reasons only. They never set a price, stop or size.
+reasons only. They never set a price, stop or size. If a StockEdge/Moneycontrol tab is
+login- or paywall-gated, **say so and use the free fallback** — never guess.
 
-| Source | Page | Use for |
+| Source | Page / Specific Section | Pull Exactly This |
 |---|---|---|
-| Forex Factory | https://www.forexfactory.com/calendar | High-impact US/global macro event times (CPI, PCE, FOMC, NFP, yields) — manual check, no scraper |
-| Moneycontrol | https://www.moneycontrol.com/news/business/markets/ | Global cues, RBI policy, earnings, breaking sector/stock catalysts — manual check, no scraper |
-| StockEdge FII/DII | https://web.stockedge.com/fii-activity | Daywise FII/DII cash, FPI sectoral activity, derivatives and futures OI, options OI |
-| StockEdge Sectors | https://web.stockedge.com/sectors | Sector moves and sector list |
-| StockEdge Deals | https://web.stockedge.com/deals | Bulk and block deals, insider buys and sells |
-| StockEdge Results | https://web.stockedge.com/results | Result date and result calendar |
-| StockEdge Daily Updates | https://web.stockedge.com/daily-updates | Market news, results and announcements |
-| StockEdge Trending Stocks | https://web.stockedge.com/trending-stocks | What is taking attention now |
+| **Forex Factory** | https://www.forexfactory.com/calendar | **RED-folder events only** (USD/EUR/JPY/INR + Fed/ECB/BOJ) in **both** windows: intraday `12:00–15:30 IST` (Europe) **and** tonight `19:00–20:30 IST` (US CPI/PCE/NFP — drives pre-event pinning/hedging) |
+| **Moneycontrol** | https://www.moneycontrol.com/news/business/markets/ | (1) *Global Markets* (GIFT Nifty, Dow/Nasdaq fut, Brent, USD/INR), (2) *Stocks to Watch* (`08:00–08:45 IST`: overnight orders, broker upgrades/downgrades, SEBI/RBI, block deals), (3) *F&O Buzzers* (OI buildup/unwinding) |
+| **ET / Livemint Markets** | https://economictimes.indiatimes.com/markets | Free backup to Moneycontrol *Stocks to Watch* when paywalled or confirming an overnight catalyst |
+| **GIFT Nifty** | `nseix.com` / Investing.com / Moneycontrol | Pre-`09:00` gap cue before NSE Call Auction (`09:00–09:08 IST`) |
+| **Macro Dashboard** | Investing.com / TradingView | **US 10Y yield, DXY, Brent crude, USD/INR, Nikkei/Hang Seng** — primary drivers of FII cash selling and sector rotation |
+| **NSE Official Free Data** | https://www.nseindia.com/ (or `nse_query`) | **F&O Ban List (MWPL ≥ 95%)** and **Participant-wise OI CSV** (exact FII/Client/Pro long-short positioning; free fallback if StockEdge gates) |
+| **StockEdge FII/DII** | https://web.stockedge.com/fii-activity | **5-day FII/DII cash trend** (not just 1 day) + **FII Index Futures Long/Short %** (crowded-short squeeze risk) + FPI sector flows |
+| **StockEdge Sectors / Deals** | https://web.stockedge.com/sectors · `/deals` | Sector leadership list + bulk/block/insider deals |
+| **StockEdge Results / Updates** | https://web.stockedge.com/results · `/daily-updates` | **Today + tomorrow** results / ex-dates (never buy options blindly into earnings/ex-dividend) + breaking announcements |
+| **StockEdge Trending** | https://web.stockedge.com/trending-stocks | What is taking attention now |
 
-If the page does not load or needs a login, say so. Do not guess the data.
+**Noise — DO NOT add or check:** X / Telegram retail tips, YouTube live streams, TradingView
+community ideas, and 2-minute news scrolling *while holding an open trade* (causes panic exits).
 
-## 3. How to make the call
+## 3. How to make the call (separate diagnosis from timing)
+
+**Lag reality:** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, and Dhan L2 depth20 is a one-shot snapshot (`1.5s`) — plus LLM thinking adds `10–30s` (`30–90s` total). **Never use `get_compact_radar()` to market-chase an already-moving bar.** Use it for *side & instrument*, and use `arm_trigger()` for *timing*.
 
 1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
    This is the numbers half of the answer.
 3. `nse_query` — official NSE sector movers, live indices, gainers, volume.
    Use only for facts the radar does not carry.
-4. Web search — the reason half: Forex Factory event times, Moneycontrol macro/earnings, sector news, and StockEdge FII/DII/deals. Record source name and time.
+4. Web search — the reason half: GIFT Nifty, US 10Y/DXY/Brent, Forex Factory RED folders, Moneycontrol *Stocks to Watch*, and FII Index-Fut L/S %. Record source name and time.
 5. **On `E4_BAN` days (stock F&O `<= 4` trading days to expiry):** `Varuma`, `Screener`, and `nse_query` sector movers still guide the entry — they show which constituent leaders (`8 Generals` / Banks / IT) are pulling **`NIFTY`** (#1 liquid choice) or **`BANKNIFTY`** (#2 when Banks lead cleanly). BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:
    - **FLOW NOW:** sector + leader + numbers (the radar facts).

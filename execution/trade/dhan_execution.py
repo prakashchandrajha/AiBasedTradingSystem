@@ -56,6 +56,7 @@ def _format_meta_as_kite_symbol(meta: Dict[str, Any]) -> str:
     opt_type = str(meta.get("option_type") or "").upper()
     exp = str(meta.get("expiry") or "")
     strike = meta.get("strike")
+    exp_flag = str(meta.get("expiry_flag") or "").upper()
     if underlying and exp and opt_type in ("CE", "PE") and strike is not None:
         parts = exp.split("-")
         if len(parts) == 3:
@@ -63,10 +64,10 @@ def _format_meta_as_kite_symbol(meta: Dict[str, Any]) -> str:
             mm = int(parts[1])
             dd = int(parts[2])
             strike_str = str(int(strike)) if float(strike).is_integer() else f"{float(strike):g}"
-            # Weekly/date code fallback (standard NSE weekly/monthly symbol)
             if 1 <= mm <= 12:
                 mon = _MONTH_ABBR[mm]
-                if underlying in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") and dd <= 24:
+                is_weekly = (exp_flag == "W") or (not exp_flag and underlying == "NIFTY" and dd <= 24)
+                if is_weekly:
                     m_code = str(mm) if mm <= 9 else {10: "O", 11: "N", 12: "D"}[mm]
                     return f"{underlying}{yy}{m_code}{dd:02d}{strike_str}{opt_type}"
                 return f"{underlying}{yy}{mon}{strike_str}{opt_type}"
@@ -246,16 +247,20 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             rows = resp.get("data") if isinstance(resp, dict) else resp
             if not isinstance(rows, list):
                 return desired_qty
+            total_nq = 0
+            matched = False
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 if str(row.get("securityId") or "").strip() == str(sec_id):
-                    nq = int(row.get("netQty") or 0)
-                    if expected_side == "LONG":
-                        return max(0, min(desired_qty, nq)) if nq > 0 else 0
-                    return max(0, min(desired_qty, abs(nq))) if nq < 0 else 0
-            # Explicit position list returned, symbol not held (netQty == 0)
-            return 0
+                    matched = True
+                    total_nq += int(row.get("netQty") or 0)
+            if not matched:
+                # Explicit position list returned, symbol not held (netQty == 0)
+                return 0
+            if expected_side == "LONG":
+                return max(0, min(desired_qty, total_nq)) if total_nq > 0 else 0
+            return max(0, min(desired_qty, abs(total_nq))) if total_nq < 0 else 0
         except Exception:
             return desired_qty
 
@@ -853,16 +858,24 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         clamped_qty = self._clamp_dhan_exit_qty(dhan, sec_long, exit_qty, expected_side="LONG")
         if clamped_qty <= 0:
             return None, net_mark, None, "ANTI_SHORT_LOCK:ZERO_LIVE_LONG_POSITION"
+        sl_shrunk_to: Optional[int] = None
         if is_partial and sl_oid:
             rem_qty = max(0, int(trade["quantity"]) - int(clamped_qty))
             if rem_qty > 0:
                 st_mod, _ = self._modify_catastrophe_sl_l(dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]))
                 if st_mod == "ALREADY_TRADED":
                     return str(sl_oid), net_mark, None, "EXCHANGE_SL_ALREADY_TRADED"
+                if st_mod == "MODIFIED":
+                    sl_shrunk_to = rem_qty
 
         try:
             oid, filled_px, _ = self._place_protected_limit(dhan, contract, "SELL", clamped_qty, ref_price=net_mark)
         except Exception as exc:
+            if sl_shrunk_to is not None and sl_oid:
+                try:
+                    self._modify_catastrophe_sl_l(dhan, str(sl_oid), int(trade["quantity"]), float(trade["stop_loss"]))
+                except Exception:
+                    pass
             return None, net_mark, None, str(exc)
         if not is_partial:
             self.ledger.update_exchange_sl_order_id(trade_id, None)

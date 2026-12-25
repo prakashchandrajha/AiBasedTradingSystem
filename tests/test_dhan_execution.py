@@ -490,3 +490,133 @@ def test_dhan_sll_lpp_clamp_retry_and_partial_entry_qty(tmp_path: Path, monkeypa
     assert broker._place_catastrophe_sl_l(dhan, "NIFTY26DEC25450CE", 65, 120.0) is None
     assert "LIVE_SL_L_UNPROTECTED" in alerts_p.read_text(encoding="utf-8")
 
+
+def test_dhan_symbol_formatting_honors_expiry_flag_across_month_boundaries(tmp_path: Path) -> None:
+    from execution.trade.dhan_execution import _format_meta_as_kite_symbol
+
+    rows = [
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "70001",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Feb2026-25500-CE",
+            "SM_EXPIRY_DATE": "2026-02-24",
+            "STRIKE_PRICE": "25500.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "65",
+            "EXPIRY_FLAG": "M",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "70002",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "BANKNIFTY",
+            "SYMBOL_NAME": "BANKNIFTY-Feb2026-52000-CE",
+            "SM_EXPIRY_DATE": "2026-02-24",
+            "STRIKE_PRICE": "52000.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "30",
+            "EXPIRY_FLAG": "M",
+        },
+        {
+            "EXCH_ID": "NSE",
+            "SEGMENT": "D",
+            "SECURITY_ID": "70003",
+            "INSTRUMENT": "OPTIDX",
+            "UNDERLYING_SYMBOL": "NIFTY",
+            "SYMBOL_NAME": "NIFTY-Apr2026-25500-CE",
+            "SM_EXPIRY_DATE": "2026-04-28",
+            "STRIKE_PRICE": "25500.00000",
+            "OPTION_TYPE": "CE",
+            "LOT_SIZE": "65",
+            "EXPIRY_FLAG": "W",
+        },
+    ]
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=rows)
+    assert _format_meta_as_kite_symbol(dfeed.resolve_secid_meta("70001") or {}) == "NIFTY26FEB25500CE"
+    assert _format_meta_as_kite_symbol(dfeed.resolve_secid_meta("70002") or {}) == "BANKNIFTY26FEB52000CE"
+    assert _format_meta_as_kite_symbol(dfeed.resolve_secid_meta("70003") or {}) == "NIFTY2642825500CE"
+    # Legacy metadata stub without expiry_flag still treats BANKNIFTY as monthly-only
+    assert (
+        _format_meta_as_kite_symbol(
+            {"underlying": "BANKNIFTY", "expiry": "2026-02-24", "strike": 52000, "option_type": "CE"}
+        )
+        == "BANKNIFTY26FEB52000CE"
+    )
+
+
+def test_dhan_and_kite_clamp_exit_qty_sums_multiple_product_rows(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [
+            {"securityId": "51234", "productType": "INTRADAY", "netQty": 0},
+            {"securityId": "51234", "productType": "MARGIN", "netQty": 65},
+            {"securityId": "59999", "productType": "INTRADAY", "netQty": 0},
+            {"securityId": "59999", "productType": "MARGIN", "netQty": -65},
+        ],
+    }
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=AIPaperLedger(tmp_path / "clamp.db"),
+        dhan_feed=dfeed,
+        dhan_client=dhan,
+        poll_attempts=1,
+        poll_interval_seconds=0.0,
+    )
+    assert broker._clamp_dhan_exit_qty(dhan, "51234", 130, expected_side="LONG") == 65
+    assert broker._clamp_dhan_exit_qty(dhan, "59999", 130, expected_side="SHORT") == 65
+
+    kite = MagicMock()
+    kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26DEC25450CE", "product": "MIS", "quantity": 0},
+            {"tradingsymbol": "NIFTY26DEC25450CE", "product": "NRML", "quantity": 65},
+        ]
+    }
+    assert LiveKiteExecutionBroker._clamp_live_exit_qty(kite, "NIFTY26DEC25450CE", 130, expected_side="LONG") == 65
+
+
+def test_dhan_partial_exit_sell_failure_restores_resting_sll_qty(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-1"}},
+        {"status": "success", "data": {"orderId": "SL-1"}},
+        RuntimeError("network drop on partial sell"),
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 140.0, "filledQty": 130}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+    ]
+    dhan.modify_order.return_value = {"status": "success", "data": {"orderId": "SL-1"}}
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "productType": "MARGIN", "netQty": 130}],
+    }
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    ledger = AIPaperLedger(tmp_path / "partial_rollback.db")
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger,
+        dhan_feed=dfeed,
+        dhan_client=dhan,
+        poll_attempts=2,
+        poll_interval_seconds=0.0,
+    )
+    ent = broker.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=140.0, sl=120.0, target=190.0, thesis="partial rollback test",
+        clock=_test_clock(), max_risk=2600.0, ticket=18200.0,
+    )
+    trade = next(t for t in ledger.get_open_trades() if t["trade_id"] == ent["trade_id"])
+
+    oid, _, _, err = broker._exit_live_position(dhan, trade, exit_qty=65, net_mark=170.0, short_mark=None, is_partial=True)
+    assert oid is None and err is not None and "network drop on partial sell" in err
+    # SL-L was shrunk to 65 before the partial SELL attempt, then restored back to 130 on failure.
+    mod_qtys = [c.kwargs["quantity"] for c in dhan.modify_order.call_args_list]
+    assert mod_qtys == [65, 130]
+
+

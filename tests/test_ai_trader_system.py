@@ -2273,6 +2273,24 @@ def test_watchdog_restarts_guardian_on_a_stale_heartbeat(
     assert missing[0]["action"] == "RESTART"
     assert len(restarts) == 2
 
+    # 4. Watchdog without injectable restart_fn must terminate pre-existing hung guardian.pid first.
+    pid_p = tmp_path / "guardian.pid"
+    pid_p.write_text("91001\n", encoding="utf-8")
+    killed: List[int] = []
+    monkeypatch.setattr(guardian, "_terminate_pid", lambda pid: killed.append(int(pid)))
+    monkeypatch.setattr(guardian, "_restart_guardian", lambda poll_seconds=4.0: 91002)
+    events_pid = guardian.run_watchdog(
+        interval_seconds=0.5,
+        stale_after_seconds=15.0,
+        poll_seconds=4.0,
+        max_rounds=1,
+        heartbeat_path=hb,
+        pid_path=pid_p,
+    )
+    assert events_pid[0]["action"] == "RESTART" and events_pid[0]["pid"] == 91002
+    assert killed == [91001]
+    assert pid_p.read_text(encoding="utf-8").strip() == "91002"
+
 
 # ==============================================================================
 # 12. Spread legging protocol fault injection

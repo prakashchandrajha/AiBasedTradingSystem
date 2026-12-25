@@ -202,6 +202,17 @@ def _terminate_pid(pid: Optional[int]) -> None:
         pass
 
 
+def _read_pid_file(pid_path: Path) -> Optional[int]:
+    try:
+        if not pid_path.exists():
+            return None
+        raw = pid_path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        pid = int(raw)
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
 def run_watchdog(
     interval_seconds: float = 5.0,
     stale_after_seconds: float = 15.0,
@@ -210,6 +221,7 @@ def run_watchdog(
     heartbeat_path: Optional[Path] = None,
     restart_fn: Optional[Any] = None,
     restart_cooldown_seconds: float = 30.0,
+    pid_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Outside-the-loop watchdog: restarts Guardian when its heartbeat goes stale.
 
@@ -220,6 +232,7 @@ def run_watchdog(
     rounds = 0
     last_restart_ts = 0.0
     last_spawned_pid: Optional[int] = None
+    resolved_pid_path = pid_path or (RUNTIME_DIR / "guardian.pid")
     while True:
         now = time.time()
         age = heartbeat_age_seconds(path=heartbeat_path, now_ts=now)
@@ -233,13 +246,20 @@ def run_watchdog(
                 event.update({"action": "COOLDOWN", "pid": last_spawned_pid})
             else:
                 if restart_fn is None:
-                    _terminate_pid(last_spawned_pid)
+                    stale_pids = {
+                        p
+                        for p in (last_spawned_pid, _read_pid_file(resolved_pid_path))
+                        if p and p > 0 and p != os.getpid()
+                    }
+                    for stale_pid in stale_pids:
+                        _terminate_pid(stale_pid)
                 pid = (restart_fn or _restart_guardian)(poll_seconds=poll_seconds)
                 last_restart_ts = now
                 last_spawned_pid = pid
                 if restart_fn is None and pid:
                     try:
-                        (RUNTIME_DIR / "guardian.pid").write_text(f"{pid}\n", encoding="utf-8")
+                        resolved_pid_path.parent.mkdir(parents=True, exist_ok=True)
+                        resolved_pid_path.write_text(f"{pid}\n", encoding="utf-8")
                     except OSError:
                         pass
                 event.update({"action": "RESTART", "pid": pid})

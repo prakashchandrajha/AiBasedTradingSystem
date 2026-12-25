@@ -605,6 +605,7 @@ class DhanFeed:
                         "expiry": exp_raw,
                         "strike": strike,
                         "option_type": opt_type,
+                        "expiry_flag": exp_flag,
                         "trading_symbol": trading_sym,
                         "segment": dhan_seg,
                     }

@@ -1070,12 +1070,16 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         try:
             pos_payload = kite.positions() or {}
             net_rows = pos_payload.get("net") or []
+            total_q = 0
+            matched = False
             for row in net_rows:
                 if str(row.get("tradingsymbol") or "").upper() == contract.upper():
-                    q = int(row.get("quantity") or 0)
-                    if expected_side == "LONG":
-                        return max(0, min(desired_qty, q)) if q > 0 else 0
-                    return max(0, min(desired_qty, abs(q))) if q < 0 else 0
+                    matched = True
+                    total_q += int(row.get("quantity") or 0)
+            if matched:
+                if expected_side == "LONG":
+                    return max(0, min(desired_qty, total_q)) if total_q > 0 else 0
+                return max(0, min(desired_qty, abs(total_q))) if total_q < 0 else 0
         except Exception:
             pass
         return desired_qty

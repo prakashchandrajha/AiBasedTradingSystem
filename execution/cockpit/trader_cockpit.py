@@ -374,11 +374,11 @@ def append_alert(level: str, code: str, message: str, details: Optional[Dict[str
 
 
 def check_alerts(mark_read: bool = False, limit: int = 25, alerts_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Reads recent Guardian/execution alerts, optionally advancing the unread cursor."""
+    """Reads Guardian/execution alerts (unread-first when unread exist), optionally advancing cursor."""
     path = alerts_path or ALERTS_LOG_PATH
     cursor_path = path.with_name("alerts_cursor.json")
     if not path.exists():
-        return {"unread_count": 0, "total_count": 0, "alerts": []}
+        return {"unread_count": 0, "total_count": 0, "unread_severity_counts": {}, "severity_counts": {}, "alerts": []}
 
     with open(path, "r", encoding="utf-8") as f:
         lines = [ln.strip() for ln in f if ln.strip()]
@@ -389,23 +389,42 @@ def check_alerts(mark_read: bool = False, limit: int = 25, alerts_path: Optional
         last_read_line = 0
 
     parsed: List[Dict[str, Any]] = []
+    sev_all: Dict[str, int] = {}
+    sev_unread: Dict[str, int] = {}
     for idx, ln in enumerate(lines, start=1):
         try:
             item = json.loads(ln)
             item["seq"] = idx
-            item["unread"] = idx > last_read_line
+            is_unr = idx > last_read_line
+            item["unread"] = is_unr
+            lvl = str(item.get("level") or "INFO").upper()
+            sev_all[lvl] = sev_all.get(lvl, 0) + 1
+            if is_unr:
+                sev_unread[lvl] = sev_unread.get(lvl, 0) + 1
             parsed.append(item)
         except Exception:
             continue
 
     unread = [a for a in parsed if a.get("unread")]
+    cap = max(1, int(limit))
+    if unread:
+        # Guarantee ERROR/CRITICAL unread alerts stay visible even when hundreds of WARN/INFO pile up.
+        crit_unread = [a for a in unread if str(a.get("level") or "").upper() in ("ERROR", "CRITICAL")]
+        other_unread = [a for a in unread if str(a.get("level") or "").upper() not in ("ERROR", "CRITICAL")]
+        crit_keep = crit_unread[-cap:]
+        rem = max(0, cap - len(crit_keep))
+        selected = crit_keep + (other_unread[-rem:] if rem else [])
+    else:
+        selected = parsed[-cap:]
     if mark_read and parsed:
         _atomic_write_json(cursor_path, {"last_read_line": len(lines), "updated_ist": datetime.now(IST).isoformat()})
 
     return {
         "unread_count": len(unread),
         "total_count": len(parsed),
-        "alerts": parsed[-max(1, int(limit)):],
+        "unread_severity_counts": sev_unread,
+        "severity_counts": sev_all,
+        "alerts": selected,
     }
 
 

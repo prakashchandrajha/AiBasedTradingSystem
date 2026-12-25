@@ -112,7 +112,19 @@ def build_session_context(
             else "IV percentile cache below 60 sessions; iv_dependent regimes stand aside (IVR_UNKNOWN)"
         ),
         "cooldown_remaining_minutes": round(float(cooldown_remaining_minutes or 0.0), 1),
-        "minutes_to_1455_flat": _minutes_to(hhmm, "14:55"),
+        "minutes_to_entry_cutoff": _minutes_to(
+            hhmm,
+            str(
+                clock.get("entry_cutoff_hhmm")
+                or f"{int(getattr(policy, 'entry_cutoff', (14, 40))[0]):02d}:{int(getattr(policy, 'entry_cutoff', (14, 40))[1]):02d}"
+            ),
+        ),
+        "minutes_to_eod_square_off": _minutes_to(
+            hhmm,
+            str(clock.get("eod_square_off_hhmm") or ("15:20" if is_expiry else "15:25")),
+        ),
+        "minutes_to_1455_flat": _minutes_to(hhmm, "14:55"),  # legacy alias; Guardian flattens at eod_square_off_hhmm
+        "zero_dte_1455_flat_implemented": False,
         "minutes_to_zero_dte_cutoff": _minutes_to(hhmm, cutoff_hhmm) if is_expiry else None,
         "journal_path": journal_path,
         "mistakes_doc": "ai-docs/LESSONS.md",
@@ -329,3 +341,149 @@ def collect_session_context(
         running_broker=broker_name,
         venue_broker_mismatch=mismatch_reason or None,
     )
+
+
+def collect_state_card(
+    cockpit: Any = None,
+    now_ist: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Single compact wake-sync call: phase/mode, venue/broker match, book, triggers, alerts, freshness, decisions."""
+    import time as _time
+    import execution.cockpit.trader_cockpit as trader_cockpit
+    import execution.trade.armed_triggers as armed_triggers
+
+    co = cockpit or trader_cockpit.get_cockpit()
+    now = now_ist or getattr(co, "_current_ist", lambda: None)() or datetime.now(timezone.utc).astimezone(IST)
+    ctx = collect_session_context(cockpit=co, now_ist=now)
+    clk = ctx.get("clock") or {}
+
+    open_rows: List[Dict[str, Any]] = []
+    try:
+        raw_open = co.ledger.get_open_trades()
+        marks = trader_cockpit._read_json_safe(trader_cockpit.RUNTIME_DIR / "last_known_marks.json") or {}
+        for t in raw_open:
+            sym = str(t.get("symbol") or "")
+            mk_raw = marks.get(sym)
+            mk = float(mk_raw.get("mark") if isinstance(mk_raw, dict) else (mk_raw or 0.0)) or None
+            en = float(t.get("entry_price") or 0.0)
+            qty = int(t.get("quantity") or 0)
+            unr = round((mk - en) * qty, 2) if (mk is not None and en > 0 and qty > 0) else None
+            open_rows.append(
+                {
+                    "trade_id": t.get("trade_id"),
+                    "symbol": sym,
+                    "direction": t.get("direction"),
+                    "lots": t.get("lots"),
+                    "entry_price": en,
+                    "stop_loss": t.get("stop_loss"),
+                    "spot_stop_loss": t.get("spot_stop_loss"),
+                    "target": t.get("target"),
+                    "last_mark": mk,
+                    "unrealized_pnl_inr": unr,
+                    "exchange_sl_order_id": t.get("exchange_sl_order_id"),
+                }
+            )
+    except Exception:
+        open_rows = []
+
+    trg_rows: List[Dict[str, Any]] = []
+    try:
+        now_ts = _time.time()
+        for x in armed_triggers.list_triggers(active_only=True):
+            exp_ts = float(x.get("expires_ts") or 0.0)
+            trg_rows.append(
+                {
+                    "trigger_id": x.get("trigger_id"),
+                    "symbol": x.get("symbol"),
+                    "direction": x.get("direction"),
+                    "spot_condition": x.get("spot_condition"),
+                    "spot_trigger": x.get("spot_trigger"),
+                    "contract": x.get("contract"),
+                    "confirm_polls": x.get("confirm_polls"),
+                    "max_2m_rank": x.get("max_2m_rank"),
+                    "ttl_left_s": max(0, int(exp_ts - now_ts)) if exp_ts > 0 else None,
+                }
+            )
+    except Exception:
+        trg_rows = []
+
+    try:
+        al = trader_cockpit.check_alerts(mark_read=False, limit=5)
+        alerts_card = {
+            "unread_count": int(al.get("unread_count") or 0),
+            "severity_counts": al.get("unread_severity_counts") or {},
+            "top5": [
+                {"level": a.get("level"), "code": a.get("code"), "message": str(a.get("message") or "")[:140]}
+                for a in (al.get("alerts") or [])[:5]
+            ],
+        }
+    except Exception:
+        alerts_card = {"unread_count": 0, "severity_counts": {}, "top5": []}
+
+    b_cache = trader_cockpit._read_json_safe(trader_cockpit.BRIEFING_CACHE_PATH) or {}
+    b_ts = float(b_cache.get("generated_ts") or 0.0)
+    b_age = round(max(0.0, _time.time() - b_ts), 1) if b_ts > 0 else None
+    b_dm = b_cache.get("telemetry_macro") or {}
+    ofi_status = b_dm.get("dhan_ofi_status") or ("OK" if b_dm.get("dhan_fut_depth_imb") is not None else "OFI_OFFLINE")
+
+    iv_meta: Dict[str, Any] = {"sessions": 0, "last_date": None, "stale": True}
+    dhan_feed = getattr(co, "dhan_feed", None)
+    if dhan_feed is not None and hasattr(dhan_feed, "get_iv_cache_meta"):
+        try:
+            iv_meta = dhan_feed.get_iv_cache_meta("NIFTY", today=now.astimezone(IST).date())
+        except Exception:
+            pass
+
+    decisions: List[Dict[str, Any]] = []
+    try:
+        raw_dec = co.ledger.get_recent_cio_decisions(limit=3) if hasattr(co.ledger, "get_recent_cio_decisions") else []
+        decisions = [
+            {
+                "id": d.get("id") or d.get("decision_id"),
+                "action": d.get("action"),
+                "underlying": d.get("underlying"),
+                "contract": d.get("contract"),
+                "reasoning": str(d.get("reasoning") or "")[:120],
+            }
+            for d in raw_dec[:3]
+        ]
+    except Exception:
+        decisions = []
+
+    return {
+        "doc": ctx["doc"],
+        "mode": ctx["mode"],
+        "reason": ctx["reason"],
+        "allowed_actions": ctx["allowed_actions"],
+        "forbidden_actions": ctx["forbidden_actions"],
+        "target_venue": ctx["target_venue"],
+        "running_broker": ctx["running_broker"],
+        "venue_broker_mismatch": ctx["venue_broker_mismatch"],
+        "safe_mode": ctx["safe_mode"],
+        "reconciliation_required": ctx["reconciliation_required"],
+        "guardian_heartbeat_age_s": ctx["guardian_heartbeat_age_s"],
+        "watchdog_alive": ctx["watchdog_alive"],
+        "cooldown_remaining_minutes": ctx["cooldown_remaining_minutes"],
+        "clock_minutes": {
+            "hhmm_ist": clk.get("hhmm_ist"),
+            "phase": clk.get("phase"),
+            "is_expiry_day": bool(clk.get("is_expiry_day")),
+            "minutes_to_entry_cutoff": ctx.get("minutes_to_entry_cutoff"),
+            "minutes_to_zero_dte_cutoff": ctx.get("minutes_to_zero_dte_cutoff"),
+            "minutes_to_eod_square_off": ctx.get("minutes_to_eod_square_off"),
+            "zero_dte_1455_flat_implemented": False,
+        },
+        "open_trades": open_rows,
+        "armed_triggers": trg_rows,
+        "alerts": alerts_card,
+        "freshness": {
+            "ofi_status": ofi_status,
+            "briefing_age_s": b_age,
+            "iv_last_date": iv_meta.get("last_date"),
+            "iv_sessions": iv_meta.get("sessions"),
+            "iv_stale": bool(iv_meta.get("stale", True)),
+        },
+        "journal_path": ctx.get("journal_path"),
+        "last_decisions": decisions,
+    }
+

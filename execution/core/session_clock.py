@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-execution/session_clock.py — the session alarm clock (09:16 → 15:35 IST).
+execution/core/session_clock.py — the session alarm clock (09:16 → 15:35 IST).
 
 WHY THIS EXISTS
 ---------------
@@ -37,9 +37,9 @@ On an expiry day the policy returns the earlier flat and this plan moves with it
 nothing here assumes a weekday or an expiry.
 
 Usage:
-    python3 execution/session_clock.py --plan
-    python3 execution/session_clock.py --run [--scan-every 30]
-    python3 execution/session_clock.py --run --at 09:16 radar
+    python3 execution/core/session_clock.py --plan
+    python3 execution/core/session_clock.py --run [--scan-every 30]
+    python3 execution/core/session_clock.py --run --at 09:16 radar
 """
 from __future__ import annotations
 

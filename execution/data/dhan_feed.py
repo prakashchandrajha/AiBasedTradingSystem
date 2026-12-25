@@ -1196,6 +1196,31 @@ class DhanFeed:
             ordered.append(round(float(include_iv), 4))
         return ordered
 
+    def get_iv_cache_meta(
+        self, symbol: str, *, today: Optional[dt.date] = None, max_age_days: int = 3
+    ) -> Dict[str, Any]:
+        """Returns cached IV history session count, last date, age in days, and staleness flag."""
+        daily = self._read_iv_cache(symbol)
+        keys = sorted(daily.keys())
+        last_date = keys[-1] if keys else None
+        age_days: Optional[int] = None
+        stale = True
+        if last_date:
+            try:
+                ref = today or dt.datetime.now(IST).date()
+                age_days = max(0, (ref - dt.date.fromisoformat(last_date)).days)
+                stale = age_days > int(max_age_days)
+            except ValueError:
+                age_days = None
+                stale = True
+        return {
+            "symbol": str(symbol or "").upper().strip(),
+            "sessions": len(keys),
+            "last_date": last_date,
+            "age_days": age_days,
+            "stale": stale,
+        }
+
     def fetch_rolling_iv_history(
         self,
         symbol: str,

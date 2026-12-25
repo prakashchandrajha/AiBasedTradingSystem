@@ -76,11 +76,22 @@ def get_session_context() -> str:
     Phase router. Call this FIRST, and again after any phase change.
     Returns the one `ai-docs` phase doc to read, the mode, the allowed/forbidden actions,
     and the live safety state (safe mode, reconciliation, Guardian/watchdog heartbeats,
-    spread & autonomous flags, IVR status (NOT IMPLEMENTED, there is no IVR reading), entry
-    cooldown, minutes to the 14:55 flat and
-    the 0-DTE cutoff). Honouring `forbidden_actions` is a hard requirement.
+    venue vs running broker mismatch, spread & autonomous flags, IVR cache status, entry
+    cooldown, derived minutes to entry cutoff / EOD flat / 0-DTE cutoff; note 14:55 flat is
+    NOT enforced yet). Honouring `forbidden_actions` is a hard requirement.
     """
-    return _run_silent(session_context.collect_session_context)
+    return _run_silent(session_context.collect_session_context, cockpit=_active_cockpit())
+
+
+@mcp.tool
+def get_state_card() -> str:
+    """
+    One-call wake sync: returns phase/mode/forbidden, target_venue vs running_broker,
+    open trades (mark/SL/trail), armed triggers, exact derived clock minutes, unread
+    alert count + top 5 (ERROR/CRITICAL first), freshness flags (ofi_status, briefing_age_s,
+    iv_last_date), journal path, and last 3 decisions.
+    """
+    return _run_silent(session_context.collect_state_card, cockpit=_active_cockpit())
 
 
 @mcp.tool
@@ -181,12 +192,13 @@ def arm_trigger(
     max_short_bid: Optional[float] = None,
     ttl_minutes: float = 45.0,
     confirm_polls: int = 2,
+    max_2m_rank: Optional[float] = None,
     thesis: str = "",
 ) -> str:
     """
     Arms a persistent Guardian spot-barrier trigger ('GTE' or 'LTE'). Fires via authorize_entry
     ONLY when spot holds beyond spot_trigger across `confirm_polls` consecutive polls (default 2 = ~8s)
-    within max_ask_price / max_short_bid bounds before TTL expires.
+    within max_ask_price / max_short_bid / optional max_2m_rank bounds before TTL expires.
     """
     return _run_silent(
         armed_triggers.arm_trigger,
@@ -204,6 +216,7 @@ def arm_trigger(
         target_option=target_option,
         ttl_minutes=ttl_minutes,
         confirm_polls=confirm_polls,
+        max_2m_rank=max_2m_rank,
         thesis=thesis,
     )
 
@@ -295,7 +308,7 @@ def _run_shortcut(fn: Callable[..., Dict[str, Any]], as_json: bool = False, **kw
 
 @mcp.tool
 def get_compact_radar(top_n: int = 8, force_refresh: bool = True, as_json: bool = False) -> str:
-    """Compact ~20-line live money-flow & candidate radar (avoids 130KB JSON bloat of get_briefing)."""
+    """Compact ~20-line live money-flow & candidate radar (avoids ~196KB JSON bloat of get_briefing)."""
     return _run_shortcut(cio_helper.run_radar, as_json=as_json, top_n=top_n, force_briefing=force_refresh)
 
 
@@ -314,7 +327,7 @@ def audit_sl_sizing(
     lots: int = 1,
     as_json: bool = False,
 ) -> str:
-    """Pre-entry ATR-synced Option SL, ₹3,000 risk cap, and vertical debit spread hurdle calculator."""
+    """Pre-entry ATR-synced Option SL, ₹2,500 risk cap, and vertical debit spread hurdle calculator."""
     return _run_shortcut(
         cio_helper.run_sl_audit,
         as_json=as_json,

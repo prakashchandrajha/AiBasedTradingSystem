@@ -587,7 +587,7 @@ def run_sl_audit(
     lots: int = 1,
     cockpit: Optional[TraderCockpit] = None,
 ) -> Dict[str, Any]:
-    """Deterministically calibrates ATR-synced Option SL, ₹3,000 risk cap, and vertical spread fallback."""
+    """Deterministically calibrates ATR-synced Option SL, ₹2,500 risk cap, and vertical spread fallback."""
     cp = cockpit or get_cockpit()
     sym = str(symbol or "").upper().strip()
     d_upper = str(direction or "CE").upper().strip()

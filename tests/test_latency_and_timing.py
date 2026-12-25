@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Tests for zero-RTT trigger execution, parallel briefing prefetch, two-stage reclaim triggers, and stagnation/breakeven timing."""
+from __future__ import annotations
+
+import dataclasses
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EXECUTION_DIR = PROJECT_ROOT / "execution"
+for _p in (str(PROJECT_ROOT), str(EXECUTION_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import execution.trade.armed_triggers as armed_triggers
+import execution.trade.guardian as guardian
+from execution.core.trading_policy import get_trading_policy
+from tests.test_ai_trader_system import _FakeFeed, _authorize, _make_test_cockpit, _patch_runtime_paths
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def test_reclaim_trigger_blocks_falling_knife_and_fires_on_bounce(tmp_path: Path) -> None:
+    tpath = tmp_path / "triggers.json"
+    bad = armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="CE",
+        spot_condition="GTE",
+        spot_trigger=25390.0,
+        reclaim_from_spot=25400.0,  # invalid for GTE: must be strictly below spot_trigger
+        contract="NIFTY26DEC25400CE",
+        trigger_path=tpath,
+    )
+    assert bad["status"] == "REJECTED"
+    assert "INVALID_RECLAIM_LEVEL" in bad["reason"]
+
+    ok = armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="CE",
+        spot_condition="GTE",
+        spot_trigger=25390.0,
+        reclaim_from_spot=25375.0,
+        confirm_polls=2,
+        contract="NIFTY26DEC25400CE",
+        stop_loss_option=95.0,
+        spot_stop_loss=25350.0,
+        target_option=150.0,
+        trigger_path=tpath,
+        now_ts=1000.0,
+    )
+    assert ok["status"] == "ARMED"
+    assert ok["trigger"]["status_reason"] == "WAITING_RECLAIM_TOUCH"
+
+    fired: List[Dict[str, Any]] = []
+    q = {"NIFTY26DEC25400CE": {"bid": 119.5, "ask": 120.0, "ltp": 119.8}}
+
+    def _exec(**kw: Any) -> Dict[str, Any]:
+        fired.append(kw)
+        return {"status": "OPENED_TRADE", "trade_id": 101}
+
+    # 1. Spot above trigger BEFORE touching reclaim support -> MUST NOT fire early!
+    e1 = armed_triggers.evaluate_triggers_against_quotes({"NIFTY": 25405.0}, q, _exec, now_ts=1004.0, trigger_path=tpath)
+    assert fired == [] and e1 == []
+
+    # 2. Spot dumps through support (falling knife) -> arms reclaim, still MUST NOT buy!
+    e2 = armed_triggers.evaluate_triggers_against_quotes({"NIFTY": 25372.0}, q, _exec, now_ts=1008.0, trigger_path=tpath)
+    assert any(x["event"] == "RECLAIM_ARMED" for x in e2)
+    e3 = armed_triggers.evaluate_triggers_against_quotes({"NIFTY": 25340.0}, q, _exec, now_ts=1012.0, trigger_path=tpath)
+    assert fired == [] and e3 == []
+
+    # 3. Buyers absorb & reclaim 25390 across 2 confirmation polls -> fires right on bounce!
+    e4 = armed_triggers.evaluate_triggers_against_quotes({"NIFTY": 25391.0}, q, _exec, now_ts=1016.0, trigger_path=tpath)
+    assert any(x["event"] == "WAITING_BARRIER_CONFIRM" for x in e4)
+    assert fired == []
+
+    e5 = armed_triggers.evaluate_triggers_against_quotes({"NIFTY": 25393.0}, q, _exec, now_ts=1020.0, trigger_path=tpath)
+    assert len(fired) == 1
+    assert any(x["event"] == "EXECUTED" for x in e5)
+
+
+def test_guardian_trigger_reuses_prefetched_quotes_and_spot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    tpath = tmp_path / "triggers.json"
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    counts = {"quotes": 0, "spots": 0}
+    orig_q = cockpit.feed.fetch_contract_quotes
+    orig_s = cockpit.feed.fetch_spot_ltps
+
+    def _cnt_q(syms: List[str]) -> Dict[str, Dict[str, Any]]:
+        counts["quotes"] += 1
+        return orig_q(syms)
+
+    def _cnt_s(syms: List[str]) -> Dict[str, float]:
+        counts["spots"] += 1
+        return orig_s(syms)
+
+    monkeypatch.setattr(cockpit.feed, "fetch_contract_quotes", _cnt_q)
+    monkeypatch.setattr(cockpit.feed, "fetch_spot_ltps", _cnt_s)
+
+    cockpit.feed.spot_ltps["NIFTY"] = 24520.0
+    armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="CE",
+        spot_condition="GTE",
+        spot_trigger=24510.0,
+        confirm_polls=1,
+        contract="NIFTY26DEC24500CE",
+        lots=1,
+        stop_loss_option=90.0,
+        spot_stop_loss=24470.0,
+        target_option=145.0,
+        thesis="Breakout above VWAP with aligned sector flow and invalidation below 24470.",
+        trigger_path=tpath,
+        now_ts=market_dt.timestamp(),
+    )
+
+    res = guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath)
+    assert any(ev.get("event") == "EXECUTED" for ev in res["trigger_events"])
+    assert counts["quotes"] == 1
+    assert counts["spots"] == 1
+
+
+def test_build_briefing_prefetches_snapshots_in_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    syms = ["RELIANCE", "INFY", "TCS", "HDFCBANK", "ICICIBANK", "SBIN"]
+
+    class _SlowParallelFeed(_FakeFeed):
+        def __init__(self) -> None:
+            super().__init__(universe=syms)
+            self._threads: set[str] = set()
+            self._lock = threading.Lock()
+            for s in syms:
+                self.spot_ltps[s] = 1500.0
+
+        def fetch_spot_and_option_chain(self, symbol: str, num_strikes: int = 6):
+            with self._lock:
+                self._threads.add(threading.current_thread().name)
+            time.sleep(0.10)
+            return super().fetch_spot_and_option_chain(symbol, num_strikes=num_strikes)
+
+    feed = _SlowParallelFeed()
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, feed=feed)
+    cockpit._mc_engine = None
+    # Force fallback spot quotes cleanly for extra symbols in fake breadth
+    t0 = time.monotonic()
+    brief = cockpit.build_briefing(top_n=6, force_refresh=True, include_indices=False)
+    elapsed = time.monotonic() - t0
+
+    assert brief["status"] == "OK"
+    assert len(feed._threads) >= 2  # actually dispatched concurrently
+    # 6 x 0.10s sequential would be >= 0.60s alone; 4-worker parallel cuts RTT roughly in half
+    assert elapsed < 0.48, f"Expected parallel Stage-2 prefetch <0.48s, took {elapsed:.3f}s"
+
+
+def test_guardian_breakeven_unlocks_on_calm_atr_and_emits_stagnation_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    tpath = tmp_path / "triggers.json"
+    guardian._STAGNATION_ALERTED.clear()
+    market_dt = datetime(2026, 12, 23, 10, 0, tzinfo=IST)
+
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=25000.0,
+        max_position_deployment_inr=25000.0,
+        max_single_trade_risk_inr=3000.0,
+        guardian_auto_trail_enabled=True,
+        guardian_auto_trail_breakeven=True,
+        guardian_profit_lock_tiers=((0.15, 0.04), (0.25, 0.12)),
+        max_stagnation_minutes=45.0,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
+    cockpit._mc_engine = None
+    cockpit.feed.spot_ltps["NIFTY"] = 25400.0
+    # Very calm ~6pt 5m bars (~10pt 15m ATR -> ~5-6pt option cushion on Rs 200 option = +3%)
+    cockpit.feed.fetch_spot_atr_15m = lambda _s, days=5: (25400.0, 10.0)  # type: ignore[method-assign]
+    cockpit.feed.contract_quotes["NIFTY26DEC25400CE"] = {
+        "bid": 199.5, "ask": 200.0, "ltp": 200.0, "mark": 199.5,
+    }
+
+    ent = _authorize(
+        cockpit, "NIFTY", "CE", "NIFTY26DEC25400CE",
+        lots=1, stop_loss_option=175.0, spot_stop_loss=25360.0, target_option=250.0, now_ist=market_dt,
+    )
+    assert ent["status"] == "OPENED_TRADE", ent
+    tid = int(ent["trade_id"])
+
+    # 1. Early +8% wiggle (216 vs 200) must NOT move initial SL prematurely (< 15% tier gate protects runners from chop)
+    cockpit.feed.contract_quotes["NIFTY26DEC25400CE"].update({"bid": 216.0, "ask": 216.5, "ltp": 216.0, "mark": 216.0})
+    r0 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=5), trigger_path=tpath)
+    assert r0["trailed_stops"] == []
+    assert float(cockpit.ledger.get_open_trades()[0]["stop_loss"]) == 175.0
+
+    # 2. +16% push (232 vs 200) clears both +15% tier AND ATR cushion; graduated trail walks 175->203.5 > entry 200 immediately!
+    cockpit.feed.contract_quotes["NIFTY26DEC25400CE"].update({"bid": 232.0, "ask": 232.5, "ltp": 232.0, "mark": 232.0})
+    r1 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=10), trigger_path=tpath)
+    assert r1["trailed_stops"], "Expected +16% gain with calm ATR cushion to unlock breakeven"
+    new_sl = float(cockpit.ledger.get_open_trades()[0]["stop_loss"])
+    assert new_sl > 200.0
+
+    # Simulate stagnant second trade open 46m with peak gain +4% (<15%) -> one-time STAGNATION_WARNING alert
+    cockpit.ledger.close_trade(tid, 216.0, "Done")
+    cockpit.feed.contract_quotes["NIFTY26DEC25400CE"].update({"bid": 208.0, "ask": 208.5, "ltp": 208.0, "mark": 208.0})
+    tid2 = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25400CE", "CE", 200.0, 175.0, 250.0,
+        lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    from execution.cockpit.trader_cockpit import check_alerts
+
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=46), trigger_path=tpath)
+    alerts = check_alerts(mark_read=True).get("alerts") or []
+    stag_alerts = [
+        a for a in alerts
+        if a.get("code") == "STAGNATION_WARNING" and (a.get("details") or {}).get("trade_id") == tid2
+    ]
+    assert len(stag_alerts) == 1
+
+    # Next cycle does not spam duplicate STAGNATION_WARNING
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=47), trigger_path=tpath)
+    alerts2 = [a for a in (check_alerts(mark_read=True).get("alerts") or []) if a.get("unread")]
+    assert not any(a.get("code") == "STAGNATION_WARNING" for a in alerts2)

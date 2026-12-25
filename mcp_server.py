@@ -193,12 +193,15 @@ def arm_trigger(
     ttl_minutes: float = 45.0,
     confirm_polls: int = 2,
     max_2m_rank: Optional[float] = None,
+    reclaim_from_spot: Optional[float] = None,
     thesis: str = "",
 ) -> str:
     """
     Arms a persistent Guardian spot-barrier trigger ('GTE' or 'LTE'). Fires via authorize_entry
     ONLY when spot holds beyond spot_trigger across `confirm_polls` consecutive polls (default 2 = ~8s)
     within max_ask_price / max_short_bid / optional max_2m_rank bounds before TTL expires.
+    When reclaim_from_spot is set (e.g. GTE bounce: spot must first touch <= reclaim_from_spot before
+    crossing >= spot_trigger), avoids falling-knife catches and fires on confirmed dip reclaims.
     """
     return _run_silent(
         armed_triggers.arm_trigger,
@@ -217,6 +220,7 @@ def arm_trigger(
         ttl_minutes=ttl_minutes,
         confirm_polls=confirm_polls,
         max_2m_rank=max_2m_rank,
+        reclaim_from_spot=reclaim_from_spot,
         thesis=thesis,
     )
 

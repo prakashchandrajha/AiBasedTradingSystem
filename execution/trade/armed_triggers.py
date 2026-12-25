@@ -100,8 +100,9 @@ def arm_trigger(
     max_spread_pct: Optional[float] = 2.5,
     max_2m_rank: Optional[float] = None,
     confirm_polls: int = 1,
+    reclaim_from_spot: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Arms a persistent conditional entry order on a spot barrier."""
+    """Arms a persistent conditional entry order on a spot barrier (or dip-reclaim / spike-reject two-stage barrier)."""
     sym = str(symbol or "").upper().strip()
     dir_clean = str(direction or "").upper().strip()
     cond = str(spot_condition or "").upper().strip()
@@ -121,18 +122,29 @@ def arm_trigger(
         return {"status": "REJECTED", "reason": "INVALID_SPOT_TRIGGER"}
     if int(lots) <= 0:
         return {"status": "REJECTED", "reason": "INVALID_LOTS"}
+    if reclaim_from_spot is not None:
+        r_lvl = float(reclaim_from_spot)
+        if r_lvl <= 0.0:
+            return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:{r_lvl}"}
+        if cond == "GTE" and r_lvl >= float(spot_trigger):
+            return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:GTE_needs_{r_lvl}<{spot_trigger}"}
+        if cond == "LTE" and r_lvl <= float(spot_trigger):
+            return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:LTE_needs_{r_lvl}>{spot_trigger}"}
 
     ts = float(now_ts if now_ts is not None else time.time())
     ttl_sec = max(60.0, float(ttl_minutes) * 60.0)
     expires_ts = ts + ttl_sec
     tid = f"TRG-{sym}-{uuid.uuid4().hex[:8].upper()}"
 
+    has_reclaim = reclaim_from_spot is not None
     record: Dict[str, Any] = {
         "trigger_id": tid,
         "symbol": sym,
         "direction": dir_clean,
         "spot_condition": cond,
         "spot_trigger": round(float(spot_trigger), 2),
+        "reclaim_from_spot": round(float(reclaim_from_spot), 2) if has_reclaim else None,
+        "_reclaim_armed": not has_reclaim,
         "contract": str(contract or "").upper().strip(),
         "short_contract": str(short_contract or "").upper().strip(),
         "lots": int(lots),
@@ -146,7 +158,7 @@ def arm_trigger(
         "target_option": round(float(target_option), 2) if target_option is not None else None,
         "thesis": str(thesis or f"Armed {dir_clean} spot {cond} {spot_trigger}").strip(),
         "status": "ARMED",
-        "status_reason": "WAITING_SPOT_BARRIER",
+        "status_reason": "WAITING_RECLAIM_TOUCH" if has_reclaim else "WAITING_SPOT_BARRIER",
         "created_ts": ts,
         "created_at_ist": _now_ist_iso(ts),
         "expires_ts": expires_ts,
@@ -302,6 +314,23 @@ def evaluate_triggers_against_quotes(
 
             spot = float(spot_ltps.get(sym) or 0.0)
             if spot <= 0.0:
+                continue
+
+            reclaim_lvl = trg.get("reclaim_from_spot")
+            if reclaim_lvl is not None and not bool(trg.get("_reclaim_armed", True)):
+                cond_str = str(trg["spot_condition"])
+                touched = (spot <= float(reclaim_lvl)) if cond_str == "GTE" else (spot >= float(reclaim_lvl))
+                if touched:
+                    trg["_reclaim_armed"] = True
+                    trg["status_reason"] = "RECLAIM_TOUCHED_WAIT_BOUNCE"
+                    dirty = True
+                    events.append({
+                        "trigger_id": tid,
+                        "symbol": sym,
+                        "event": "RECLAIM_ARMED",
+                        "spot": spot,
+                        "reclaim_from_spot": float(reclaim_lvl),
+                    })
                 continue
 
             if not _condition_met(spot, str(trg["spot_condition"]), float(trg["spot_trigger"])):

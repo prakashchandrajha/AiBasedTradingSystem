@@ -95,6 +95,7 @@ class TradingPolicy:
     low_premium_hard_block: bool = False
     low_premium_index_floor_inr: float = 25.0
     low_premium_stock_floor_inr: float = 30.0
+    max_stagnation_minutes: float = 45.0
 
     @property
     def external_cio_only(self) -> bool:
@@ -291,6 +292,11 @@ def get_trading_policy() -> TradingPolicy:
     if not authorized:
         raise PolicyError("Trading policy must name at least one external decision maker")
 
+    stag_cfg = atm_cfg.get("momentum_time_stop") or {}
+    max_stag_min = float(stag_cfg.get("max_stagnation_minutes", 45.0))
+    if not (5.0 <= max_stag_min <= 240.0):
+        raise PolicyError("max_stagnation_minutes must be within 5..240")
+
     return TradingPolicy(
         execution_mode="EXTERNAL_CIO_ONLY",
         authorized_decision_makers=authorized,
@@ -330,4 +336,5 @@ def get_trading_policy() -> TradingPolicy:
         low_premium_hard_block=str(risk.get("low_premium_hard_block", False)).strip().lower() in ("true", "1", "yes", "on"),
         low_premium_index_floor_inr=max(0.0, float(risk.get("low_premium_index_floor_inr", 25.0))),
         low_premium_stock_floor_inr=max(0.0, float(risk.get("low_premium_stock_floor_inr", 30.0))),
+        max_stagnation_minutes=max_stag_min,
     )

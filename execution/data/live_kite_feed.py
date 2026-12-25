@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,6 +122,7 @@ class LiveKiteFeed:
         # index name -> nearest-expiry NFO-FUT tradingsymbol (e.g. NIFTY -> NIFTY26DECFUT)
         self._index_futs: Dict[str, str] = {}
         self._bars_cache: Dict[str, Tuple[float, Dict[str, List[Any]]]] = {}
+        self._state_lock = threading.RLock()
         self._load_baseline_oi()
 
     def _baseline_oi_path(self) -> Path:
@@ -128,24 +130,26 @@ class LiveKiteFeed:
         return AI_DIR / "runtime" / f"oi_baseline_{today_str}.json"
 
     def _load_baseline_oi(self) -> None:
-        today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-        self._baseline_oi_date = today_str
-        p = self._baseline_oi_path()
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    self._baseline_oi = {str(k): int(v) for k, v in data.items()}
-            except Exception:
-                self._baseline_oi = {}
+        with self._state_lock:
+            today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+            self._baseline_oi_date = today_str
+            p = self._baseline_oi_path()
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self._baseline_oi = {str(k): int(v) for k, v in data.items()}
+                except Exception:
+                    self._baseline_oi = {}
 
     def _save_baseline_oi(self) -> None:
-        try:
-            p = self._baseline_oi_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(self._baseline_oi), encoding="utf-8")
-        except Exception:
-            pass
+        with self._state_lock:
+            try:
+                p = self._baseline_oi_path()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(self._baseline_oi), encoding="utf-8")
+            except Exception:
+                pass
 
     def _load_credentials(self) -> Tuple[str, str]:
         if hasattr(self.bridge, "get_kite_session"):
@@ -375,7 +379,8 @@ class LiveKiteFeed:
         """Fetches recent 5-minute OHLCV bars (cached 60s per symbol)."""
         cache_key = f"{spot_symbol}:{days}"
         now_ts = time.time()
-        cached = self._bars_cache.get(cache_key)
+        with self._state_lock:
+            cached = self._bars_cache.get(cache_key)
         if cached and (now_ts - cached[0]) < 60.0:
             return cached[1]
 
@@ -395,7 +400,8 @@ class LiveKiteFeed:
                 "timestamps": [b["date"].isoformat() if hasattr(b["date"], "isoformat") else str(b["date"]) for b in bars if b.get("close")],
             }
             if parsed["closes"]:
-                self._bars_cache[cache_key] = (now_ts, parsed)
+                with self._state_lock:
+                    self._bars_cache[cache_key] = (now_ts, parsed)
             return parsed
         except Exception:
             return {"closes": [], "highs": [], "lows": [], "volumes": [], "timestamps": []}
@@ -567,9 +573,10 @@ class LiveKiteFeed:
             return None
 
         today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-        if today_str != self._baseline_oi_date:
-            self._baseline_oi.clear()
-            self._load_baseline_oi()
+        with self._state_lock:
+            if today_str != self._baseline_oi_date:
+                self._baseline_oi.clear()
+                self._load_baseline_oi()
 
         sym = meta["symbol"]
         spot_sym = meta["spot_symbol"]
@@ -594,9 +601,10 @@ class LiveKiteFeed:
                 fut_l1 = self._index_fut_l1(sym)
                 if fut_l1 is not None:
                     l1_source, bid_d, ask_d = fut_l1
-            prev_bid_d, prev_ask_d = self._prev_spot_depth.get(spot_sym, ([], []))
-            if bid_d or ask_d:
-                self._prev_spot_depth[spot_sym] = (bid_d, ask_d)
+            with self._state_lock:
+                prev_bid_d, prev_ask_d = self._prev_spot_depth.get(spot_sym, ([], []))
+                if bid_d or ask_d:
+                    self._prev_spot_depth[spot_sym] = (bid_d, ask_d)
         except Exception:
             return None
 
@@ -642,19 +650,18 @@ class LiveKiteFeed:
             ce_oi = int(ce_q.get("oi", 0) or 0)
             pe_oi = int(pe_q.get("oi", 0) or 0)
 
-            ce_chg = 0
-            if ce_tsym and ce_oi > 0:
-                if ce_tsym not in self._baseline_oi:
-                    self._baseline_oi[ce_tsym] = ce_oi
-                    baseline_updated = True
-                ce_chg = ce_oi - self._baseline_oi[ce_tsym]
+            def _oi_chg(tsym: Optional[str], cur_oi: int) -> int:
+                if not tsym or cur_oi <= 0:
+                    return 0
+                nonlocal baseline_updated
+                with self._state_lock:
+                    if tsym not in self._baseline_oi:
+                        self._baseline_oi[tsym] = cur_oi
+                        baseline_updated = True
+                    return cur_oi - self._baseline_oi[tsym]
 
-            pe_chg = 0
-            if pe_tsym and pe_oi > 0:
-                if pe_tsym not in self._baseline_oi:
-                    self._baseline_oi[pe_tsym] = pe_oi
-                    baseline_updated = True
-                pe_chg = pe_oi - self._baseline_oi[pe_tsym]
+            ce_chg = _oi_chg(ce_tsym, ce_oi)
+            pe_chg = _oi_chg(pe_tsym, pe_oi)
 
             ce_bid_d, ce_ask_d = _extract_5level_depth(ce_q.get("depth"))
             pe_bid_d, pe_ask_d = _extract_5level_depth(pe_q.get("depth"))
@@ -752,9 +759,10 @@ class LiveKiteFeed:
         for full_key, q in raw.items():
             short = full_key.replace("NFO:", "", 1)
             bid_d, ask_d = _extract_5level_depth(q.get("depth"))
-            prev_bd, prev_ad = self._prev_opt_depth.get(short, ([], []))
-            if bid_d or ask_d:
-                self._prev_opt_depth[short] = (bid_d, ask_d)
+            with self._state_lock:
+                prev_bd, prev_ad = self._prev_opt_depth.get(short, ([], []))
+                if bid_d or ask_d:
+                    self._prev_opt_depth[short] = (bid_d, ask_d)
             bid = bid_d[0][0] if bid_d else 0.0
             ask = ask_d[0][0] if ask_d else 0.0
             ltp = float(q.get("last_price", 0.0) or 0.0)

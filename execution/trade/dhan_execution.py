@@ -674,6 +674,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         spot_stop_loss: Optional[float] = None,
         short_contract: Optional[str] = None,
         short_exec_px: Optional[float] = None,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         try:
             dhan = self._get_dhan()

@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -2113,11 +2114,28 @@ class TraderCockpit:
             "fut_depth_imb": fut_depth_imb if fut_depth_imb is not None else 0.0,
             "ofi_status": dhan_ofi_status,
         }
+        prefetched_snaps: Dict[str, Optional[LiveMarketSnapshot]] = {}
+        if len(symbols_to_inspect) > 1 and hasattr(self.feed, "fetch_spot_and_option_chain"):
+            def _fetch_snap(s: str) -> Optional[LiveMarketSnapshot]:
+                try:
+                    return self.feed.fetch_spot_and_option_chain(s, num_strikes=6)
+                except Exception:
+                    return None
+
+            with ThreadPoolExecutor(max_workers=min(4, len(symbols_to_inspect))) as pool:
+                futs = [(sym, pool.submit(_fetch_snap, sym)) for sym, _ in symbols_to_inspect]
+                for sym, fut in futs:
+                    try:
+                        prefetched_snaps[sym] = fut.result(timeout=12.0)
+                    except Exception:
+                        prefetched_snaps[sym] = None
+
         setups: List[Dict[str, Any]] = []
         snap_map: Dict[str, LiveMarketSnapshot] = {}
         for sym, b_row in symbols_to_inspect:
             res = self.analyze_symbol_setup(
                 sym,
+                snapshot=prefetched_snaps.get(sym),
                 breadth_row=b_row,
                 screener_intel=screener_intel,
                 _snapshot_out=snap_map,
@@ -2343,11 +2361,16 @@ class TraderCockpit:
         self,
         contract: str,
         short_contract: Optional[str],
+        quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[float, Optional[float], float, str]:
         """Returns (net_exec_px, short_exec_px, spread_pct, err_msg)."""
         syms = [contract] + ([short_contract] if short_contract else [])
-        quotes = self.feed.fetch_contract_quotes(syms) or {}
-        lq = quotes.get(contract)
+        has_all = bool(quotes and all(s in quotes and quotes[s] for s in syms))
+        if has_all and quotes is not None:
+            q_map = quotes
+        else:
+            q_map = self.feed.fetch_contract_quotes(syms) or {}
+        lq = q_map.get(contract)
         if not lq:
             return 0.0, None, 0.0, f"NO_LIVE_QUOTE_FOR_{contract}"
 
@@ -2362,7 +2385,7 @@ class TraderCockpit:
         spread_pct = round(((l_ask - l_bid) / max(0.05, mid)) * 100.0, 2) if (l_ask > 0 and l_bid > 0) else 0.0
 
         if short_contract:
-            sq = quotes.get(short_contract)
+            sq = q_map.get(short_contract)
             if not sq:
                 return 0.0, None, spread_pct, f"NO_LIVE_QUOTE_FOR_{short_contract}"
             s_bid = float(sq.get("bid") or 0.0)
@@ -2392,6 +2415,8 @@ class TraderCockpit:
         now_ist: Optional[datetime] = None,
         ref_price_override: Optional[float] = None,
         allow_cooldown_override: bool = False,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+        prefetched_spot_ltps: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
         """Validates hard safety invariants and executes Master-authorized single or vertical-spread option trade."""
         sym = str(symbol or "").upper().strip()
@@ -2460,7 +2485,19 @@ class TraderCockpit:
         # limits can change between gates (and an injected policy would be silently discarded).
         today_realized = self.ledger.get_today_pnl(date_str=self._session_date_str())
         open_trades = self.ledger.get_open_trades()
-        mtm = self._compute_open_trades_pnl_and_capital(open_trades)
+        open_q = (
+            prefetched_quotes
+            if (
+                prefetched_quotes
+                and all(
+                    str(t["symbol"]) in prefetched_quotes
+                    and (not t.get("short_contract") or str(t["short_contract"]) in prefetched_quotes)
+                    for t in open_trades
+                )
+            )
+            else None
+        )
+        mtm = self._compute_open_trades_pnl_and_capital(open_trades, quotes=open_q)
         total_unrealized = mtm["total_unrealized_pnl_inr"]
         combined_drawdown = round(today_realized + total_unrealized, 2)
         drawdown_limit = -float(self.policy.daily_loss_limit_inr)
@@ -2556,7 +2593,9 @@ class TraderCockpit:
             short_exec_px = None
             spread_pct = 0.5
         else:
-            exec_px, short_exec_px, spread_pct, q_err = self._resolve_live_fill_and_book(long_tsym, short_tsym)
+            exec_px, short_exec_px, spread_pct, q_err = self._resolve_live_fill_and_book(
+                long_tsym, short_tsym, quotes=prefetched_quotes
+            )
             if q_err:
                 return {"status": "REJECTED", "reason": q_err}
             if spread_pct > max_spread_pct:
@@ -2609,10 +2648,15 @@ class TraderCockpit:
                 low_prem_warning,
             )
 
-        spot_map: Optional[Dict[str, float]] = None
+        spot_map: Optional[Dict[str, float]] = (
+            dict(prefetched_spot_ltps)
+            if (prefetched_spot_ltps and float(prefetched_spot_ltps.get(sym) or 0.0) > 0.0)
+            else None
+        )
         required_capital = ticket
         if short_tsym:
-            spot_map = self.feed.fetch_spot_ltps([sym]) or {}
+            if spot_map is None:
+                spot_map = self.feed.fetch_spot_ltps([sym]) or {}
             spot_for_margin = float(spot_map.get(sym) or parse_option_strike(short_tsym) or 0.0)
             margin_est = estimate_spread_margin_inr(
                 spot=spot_for_margin,
@@ -2786,11 +2830,11 @@ class TraderCockpit:
                     stop_loss_pct=sl_pct,
                     entry_bar=entry_bar,
                 )
-                mc0 = sim.simulate(**base_kw, alpha_drift=0.0)
-                mc_res = sim.simulate(**base_kw, alpha_drift=auth_drift) if abs(auth_drift) >= 0.002 else mc0
+                eff_drift = auth_drift if abs(auth_drift) >= 0.002 else 0.0
+                mc_res = sim.simulate(**base_kw, alpha_drift=eff_drift)
                 mc_eval = {
                     "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
-                    "ev_0drift_inr": round(float(mc0["expected_value_inr"]), 2),
+                    "ev_0drift_inr": round(float(mc_res["expected_value_inr"]), 2) if eff_drift == 0.0 else None,
                     "alpha_drift_used": round(auth_drift, 4),
                     "target_pct_used": tgt_pct,
                     "p_win_target": round(float(mc_res["p_win_target"]) * 100, 1),
@@ -2810,7 +2854,7 @@ class TraderCockpit:
             except Exception:
                 mc_eval = None
 
-        result = self.broker.execute_entry(
+        broker_kw: Dict[str, Any] = dict(
             symbol=sym,
             direction=d_upper,
             contract=long_tsym,
@@ -2827,6 +2871,15 @@ class TraderCockpit:
             short_contract=short_tsym,
             short_exec_px=short_exec_px,
         )
+        if prefetched_quotes is not None:
+            import inspect
+            try:
+                sig = inspect.signature(self.broker.execute_entry)
+                if "prefetched_quotes" in sig.parameters:
+                    broker_kw["prefetched_quotes"] = prefetched_quotes
+            except (TypeError, ValueError):
+                pass
+        result = self.broker.execute_entry(**broker_kw)
         if mc_eval is not None:
             result["monte_carlo"] = mc_eval
         if low_prem_warning is not None:

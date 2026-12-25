@@ -82,7 +82,7 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
 
 - **Intraday Flow-Flip Rule (regime transition, e.g. BEARISH -> BULLISH):**
   - On a regime flip, the first positive-EV candidate is almost always the most **overextended** one (index/leader already several ATR beyond VWAP). **Never chase the breakout bar.**
-  - Wait for the first pullback / retest: at least one completed 5m bar holding the flipped side of VWAP, then `arm_trigger` at the retest barrier (e.g. `GTE` VWAP or prior 5m swing) instead of a market entry.
+  - Wait for the first pullback / retest: at least one completed 5m bar holding the flipped side of VWAP, then `arm_trigger` at the retest barrier (e.g. `GTE` prior swing, or set `reclaim_from_spot=<support>` + `spot_trigger=<bounce>` to buy confirmed dip reclaims without catching a falling knife) instead of a market entry.
   - An `OVEREXTENDED` rejection (coiled `Z_VWAP > 1.20 ATR`) on the flip bar is not a signal to relax — it means the payable entry is the retest, later.
   - Cancel any `ARMED` triggers whose direction opposes the new regime.
 

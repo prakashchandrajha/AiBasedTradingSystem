@@ -89,6 +89,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `INVALID_JSON` | The Screener bridge received an invalid JSON payload. | Fix the payload; retry once. |
 | `INVALID_LOTS` | Lots is zero or negative. | Fix the call; never round up. |
 | `INVALID_OPTION_SL` | The option stop is missing, zero or not below the entry. | Re-derive the stop; never place it above entry. |
+| `INVALID_RECLAIM_LEVEL` | Two-stage `reclaim_from_spot` sits on the wrong side of `spot_trigger` (`GTE` needs `< spot_trigger`; `LTE` needs `> spot_trigger`). | Set `reclaim_from_spot` strictly beyond the trigger on the touch side. |
 | `INVALID_SPOT_CONDITION` | The spot condition cannot be parsed. | Re-derive it from a completed bar. |
 | `INVALID_SPOT_SL` | The spot stop sits on the wrong side of the live spot. | Re-derive the spot stop from the bar. |
 | `INVALID_SPOT_TRIGGER` | The spot trigger is not a valid price. | Re-derive it from a completed bar. |
@@ -151,6 +152,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `PRE_MARKET` | Router label: pre-market or opening quarantine. | Follow `01_pre_market.md`; no entries. |
 | `PROMOTER_PLEDGE` | Screener risk flag: promoter pledged a share of the holding. | Smaller size or stand aside. |
 | `RANGEBOUND_STAND_ASIDE` | Regime D: range-bound. | Stand aside; no naked premium. |
+| `RECLAIM_ARMED` | Two-stage trigger event: spot touched `reclaim_from_spot` without buying a falling knife; barrier check is now live. | Wait for `spot_trigger` + `confirm_polls` confirmation bounce/break. |
+| `RECLAIM_TOUCHED_WAIT_BOUNCE` | Armed trigger `status_reason` after `reclaim_from_spot` was touched, awaiting confirmation reclaim across `spot_trigger`. | Wait for buyers/sellers to reclaim `spot_trigger`. |
 | `RECONCILE_NO_LEDGER` | No ledger to reconcile against. | Fix the wiring; do not clear SAFE MODE. |
 | `RECONCILIATION_REQUIRED` | The ledger and the broker book are unreconciled. | Reconcile; no entries until they match. |
 | `RED_LIGHT` | The generals gate says bearish. | Read `02`; CE needs a much stronger case. |
@@ -166,6 +169,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SNIPER_EXHAUSTION_VETO` | Armed sniper saw 2-minute option rank above `max_2m_rank` (chasing spike top). | Keep trigger armed; wait for a pullback inside the rank cap. |
 | `SNIPER_SPREAD_VETO` | Armed sniper saw option bid-ask spread exceed `max_spread_pct` (ask pull). | Keep trigger armed; wait for spread to tighten. |
 | `SPREAD_ASK_SLIPPAGE` | The spread's net debit exceeded the ask cap. | No order; re-arm if the debit returns inside the cap. |
+| `STAGNATION_WARNING` | Open trade exceeded `max_stagnation_minutes` (`45m`, or `25m` on expiry) below `+15%` peak gain. | Review flow via `get_trade_pulse`; cut early via `manage_position(EXIT)` unless flow just turned. |
 | `STALE_DATA` | The data is stale. | Do not act on it; note the age and retry. |
 | `STAND_ASIDE` | A deliberate no-trade decision. | None; journal it and move on. |
 | `STARTUP_RECONCILE` | Guardian startup reconciliation ran. | Read its status; a mismatch latches SAFE MODE. |
@@ -181,6 +185,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `VERTICAL_DELTA_TOO_SMALL` | The spread's net delta is too small to pay. | Wider strikes or a single leg. |
 | `VIX_VETO` | India VIX is outside the viable band. | Stand aside or spreads only. |
 | `WAITING_BARRIER_CONFIRM` | Spot crossed barrier; waiting for `confirm_polls` consecutive holds. | Wait for the next poll; cancels if spot snaps back. |
+| `WAITING_RECLAIM_TOUCH` | Two-stage trigger armed, awaiting initial touch of `reclaim_from_spot` before `spot_trigger` activates. | Wait; prevents falling-knife buys until support/resistance actually tests. |
 | `WAITING_SPOT_BARRIER` | The trigger is armed, waiting for spot. | Wait; re-audit the stop if older than 2 min. |
 | `WARMING_UP` | The scan is still warming up. | Wait for the next cycle. |
 | `WATCHDOG_DEAD` | A dead watchdog: nothing would restart the Guardian. | No entries; start both and say so. |

@@ -10,7 +10,7 @@ STRICT MASTER/SLAVE INVARIANT:
   2. Enforces single-stock E-5 (>=15:10 IST) / E-4 physical delivery exits.
   3. Enforces CAS-aware EOD square-off (`15:15` pre-2026-12-07; `15:20` expiry / `15:25` normal from 2026-12-07).
   4. Fires Master-authorized ARMED triggers via `cockpit.authorize_entry` when exact spot/slippage gates pass.
-  5. Refreshes `cockpit_briefing.json` every ~60s (never forcing a live NSE auction
+  5. Refreshes `cockpit_briefing.json` every ~20s (never forcing a live NSE auction
      call) and hosts `:8776` Screener bridge.
 """
 from __future__ import annotations
@@ -43,6 +43,7 @@ SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
 # Consecutive failed cycles that latch SAFE MODE (new entries blocked).
 SAFE_MODE_FAILURE_THRESHOLD = 3
 _TAPE_LOCK = threading.Lock()
+_STAGNATION_ALERTED: set[int] = set()
 
 for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
@@ -505,6 +506,58 @@ def _maybe_auto_trail_open_trade(
     return None
 
 
+def _check_stagnation_alert(
+    trade: Dict[str, Any],
+    mark: float,
+    now_ts: float,
+    is_expiry_day: bool,
+    policy: Any,
+) -> Optional[Dict[str, Any]]:
+    """Emits a one-time STAGNATION_WARNING when an open trade stalls below +15% past max_stagnation_minutes."""
+    tid = int(trade.get("trade_id") or 0)
+    if tid <= 0 or tid in _STAGNATION_ALERTED:
+        return None
+    entry_px = float(trade.get("entry_price") or 0.0)
+    if entry_px <= 0.0 or mark <= 0.0:
+        return None
+    raw_ts = trade.get("entry_timestamp") or trade.get("entry_ts")
+    if not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw_ts))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        elapsed_min = (float(now_ts) - dt.timestamp()) / 60.0
+    except Exception:
+        return None
+
+    base_limit = float(getattr(policy, "max_stagnation_minutes", 45.0) or 45.0)
+    stag_limit = min(base_limit, 25.0) if is_expiry_day else base_limit
+    if elapsed_min < stag_limit:
+        return None
+
+    peak_px = max(float(mark), float(trade.get("max_mark_seen") or 0.0))
+    max_gain_pct = ((peak_px - entry_px) / entry_px) * 100.0
+    if max_gain_pct >= 15.0:
+        return None
+
+    _STAGNATION_ALERTED.add(tid)
+    msg = (
+        f"STAGNATION_WARNING #{tid} {trade.get('symbol')} open {elapsed_min:.0f}m (>= {stag_limit:.0f}m) "
+        f"with peak gain only {max_gain_pct:+.1f}% (mark ₹{mark:.2f} vs entry ₹{entry_px:.2f}) — evaluate EXIT to stop theta bleed."
+    )
+    payload = {
+        "trade_id": tid,
+        "symbol": trade.get("symbol"),
+        "elapsed_minutes": round(elapsed_min, 1),
+        "stagnation_limit_minutes": round(stag_limit, 1),
+        "max_gain_pct": round(max_gain_pct, 2),
+        "mark": round(mark, 2),
+    }
+    append_alert("WARN", "STAGNATION_WARNING", msg, payload)
+    return payload
+
+
 def run_guardian_cycle(
     cockpit: TraderCockpit,
     now_ist: Optional[datetime] = None,
@@ -623,12 +676,24 @@ def run_guardian_cycle(
             )
             if trailed:
                 trailed_stops.append(trailed)
+            _check_stagnation_alert(
+                trade=trade,
+                mark=mark,
+                now_ts=ts,
+                is_expiry_day=bool(clock.get("is_expiry_day")),
+                policy=cockpit.policy,
+            )
 
     # 3. Evaluate Master-Armed Spot-Barrier Triggers (ONLY fires if entries_allowed or weekend/test check via authorize_entry)
     trigger_events: List[Dict[str, Any]] = []
     if active_triggers:
         def _exec_from_trigger(**kwargs: Any) -> Dict[str, Any]:
-            return cockpit.authorize_entry(**kwargs, now_ist=now_dt)
+            return cockpit.authorize_entry(
+                **kwargs,
+                now_ist=now_dt,
+                prefetched_quotes=quotes,
+                prefetched_spot_ltps=spot_ltps,
+            )
 
         trigger_events = armed_triggers.evaluate_triggers_against_quotes(
             spot_ltps=spot_ltps,
@@ -684,7 +749,7 @@ def run_guardian_cycle(
 
 def run_guardian_loop(
     poll_seconds: float = 4.0,
-    briefing_interval_seconds: float = 60.0,
+    briefing_interval_seconds: float = 20.0,
     screener_port: int = 8776,
     enable_screener_server: bool = True,
     once: bool = False,
@@ -835,7 +900,7 @@ def run_guardian_loop(
 def main() -> None:  # pragma: no cover
     parser = argparse.ArgumentParser(description="AI Trading Guardian Daemon (Safety + Triggers + Screener Bridge)")
     parser.add_argument("--poll", type=float, default=4.0, help="Guardian poll interval in seconds")
-    parser.add_argument("--briefing-interval", type=float, default=60.0, help="Briefing refresh interval in seconds (NSE-free rebuild)")
+    parser.add_argument("--briefing-interval", type=float, default=20.0, help="Briefing refresh interval in seconds (NSE-free rebuild)")
     parser.add_argument("--screener-port", type=int, default=8776, help="Screener Chrome extension bridge port")
     parser.add_argument("--no-screener", action="store_true", help="Disable embedded :8776 Screener HTTP bridge")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")

@@ -152,6 +152,7 @@ class BaseExecutionBroker(ABC):
         spot_stop_loss: Optional[float] = None,
         short_contract: Optional[str] = None,
         short_exec_px: Optional[float] = None,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Executes trade entry (1-leg naked or 2-leg vertical debit spread) and logs decision."""
         raise NotImplementedError
@@ -693,14 +694,20 @@ class PaperExecutionBroker(BaseExecutionBroker):
         spot_stop_loss: Optional[float] = None,
         short_contract: Optional[str] = None,
         short_exec_px: Optional[float] = None,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         qty = lots * lot_size
         fill_px = float(exec_px)
         short_entry = round(float(short_exec_px), 2) if (short_contract and short_exec_px is not None) else None
-        if hasattr(self.feed, "fetch_contract_quotes"):
+        syms = [contract] + ([short_contract] if short_contract else [])
+        has_prefetched = bool(prefetched_quotes and all(s in prefetched_quotes for s in syms))
+        if has_prefetched or hasattr(self.feed, "fetch_contract_quotes"):
             try:
-                syms = [contract] + ([short_contract] if short_contract else [])
-                qmap = self.feed.fetch_contract_quotes(syms) or {}
+                qmap = (
+                    prefetched_quotes
+                    if (has_prefetched and prefetched_quotes is not None)
+                    else (self.feed.fetch_contract_quotes(syms) or {})
+                )
                 if short_contract and short_entry is not None:
                     long_base = float(exec_px) + short_entry
                     long_fill = _simulate_depth_walk_px(qmap.get(contract), "BUY", qty, long_base)
@@ -1090,6 +1097,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         spot_stop_loss: Optional[float] = None,
         short_contract: Optional[str] = None,
         short_exec_px: Optional[float] = None,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         # ------------------------------------------------------------------
         # Spread legging protocol (ai-docs/04_execution_failures.md)

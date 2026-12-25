@@ -35,10 +35,10 @@ answer to both means stand aside.
 |---|---|---|
 | Sector flow reason | Web search + `nse_query` sector indices | No sector-news scraper |
 | News, results, orders, block deals, management, regulatory action | Web search | No news API module |
-| Why a stock or sector moved | Web search, last 5–15 min | No "why moved" engine |
-| Global cues: US close, Asia, crude, dollar, yields | Web search | No macro feed module |
-| FII/DII, bulk and block deals | `nse_query` + StockEdge FII/DII page + web search | No scraper |
-| Event calendar for a symbol (result date, ex-date, expiry event) | Web search | No calendar sync job |
+| Why a stock or sector moved | Trendlyne "What's Happening", NSE filings RSS, web search (last 5–15 min) | No "why moved" engine |
+| Global cues: US close, Asia, crude, dollar, yields | `yfinance` 8-ticker macro check + Trendlyne GIFT Nifty + web search | No macro feed module |
+| FII/DII, bulk and block deals | `nse_query` + Trendlyne FII/DII + StockEdge `/deals` (`obscura`) | No scraper |
+| Event calendar for a symbol (result date, ex-date, expiry event) | Forex Factory JSON + StockEdge `/results` (`obscura`) + web search | No calendar sync job |
 | Fundamentals and news risk | `query_screener` + web search | Do not trust `risk_bucket` alone |
 | Post-market review prose and next-day lessons | `get_eod_review` + journal | No report generator |
 | Handover summary and thesis text | Your own words | No auto-thesis |
@@ -49,36 +49,34 @@ journal. Do not add a Python module for a job you can do with a search.
 
 ## 2A. Web sources for money flow (manual `[MD]` check — zero scrapers)
 
-Use these pages with your own browser or web-search tool. Read them for facts and
-reasons only. They never set a price, stop or size. If a StockEdge/Moneycontrol tab is
-login- or paywall-gated, **say so and use the free fallback** — never guess.
+Use these **verified live/fast** sources via `read_url_content`, **Obscura** (`obscura`), or
+`search_web` in **`08:00–08:55 IST` pre-market** or calm midday catalyst diagnosis. Read
+them for facts and reasons only — they never set a price, stop, or size. If any Pro/login
+tab is gated, **say so and use the free fallback** — never guess.
 
-| Source | Page / Specific Section | Pull Exactly This |
+| Source | Page / Feed & Tool | Pull Exactly This (Pre-Market / Catalyst Only) |
 |---|---|---|
-| **Forex Factory** | https://www.forexfactory.com/calendar | **RED-folder events only** (USD/EUR/JPY/INR + Fed/ECB/BOJ) in **both** windows: intraday `12:00–15:30 IST` (Europe) **and** tonight `19:00–20:30 IST` (US CPI/PCE/NFP — drives pre-event pinning/hedging) |
-| **Moneycontrol** | https://www.moneycontrol.com/news/business/markets/ | (1) *Global Markets* (GIFT Nifty, Dow/Nasdaq fut, Brent, USD/INR), (2) *Stocks to Watch* (`08:00–08:45 IST`: overnight orders, broker upgrades/downgrades, SEBI/RBI, block deals), (3) *F&O Buzzers* (OI buildup/unwinding) |
-| **ET / Livemint Markets** | https://economictimes.indiatimes.com/markets | Free backup to Moneycontrol *Stocks to Watch* when paywalled or confirming an overnight catalyst |
-| **GIFT Nifty** | `nseix.com` / Investing.com / Moneycontrol | Pre-`09:00` gap cue before NSE Call Auction (`09:00–09:08 IST`) |
-| **Macro Dashboard** | Investing.com / TradingView | **US 10Y yield, DXY, Brent crude, USD/INR, Nikkei/Hang Seng** — primary drivers of FII cash selling and sector rotation |
-| **NSE Official Free Data** | https://www.nseindia.com/ (or `nse_query`) | **F&O Ban List (MWPL ≥ 95%)** and **Participant-wise OI CSV** (exact FII/Client/Pro long-short positioning; free fallback if StockEdge gates) |
-| **StockEdge FII/DII** | https://web.stockedge.com/fii-activity | **5-day FII/DII cash trend** (not just 1 day) + **FII Index Futures Long/Short %** (crowded-short squeeze risk) + FPI sector flows |
-| **StockEdge Sectors / Deals** | https://web.stockedge.com/sectors · `/deals` | Sector leadership list + bulk/block/insider deals |
-| **StockEdge Results / Updates** | https://web.stockedge.com/results · `/daily-updates` | **Today + tomorrow** results / ex-dates (never buy options blindly into earnings/ex-dividend) + breaking announcements |
-| **StockEdge Trending** | https://web.stockedge.com/trending-stocks | What is taking attention now |
+| **Trendlyne Markets Today** | https://trendlyne.com/markets-today/ (`read_url_content` or `obscura`) | One-page dashboard: **GIFT Nifty + gap vs Nifty 50**, **Sector Heatmap**, **"What's Happening" timestamped stock catalysts** (orders, blocks, SEBI/policy), + (`obscura`) **Volume Shockers / 52W High-Low**. *(Site footer: NSE `1m` / BSE `5m` delayed → NEVER for live `09:45–14:40` entry timing.)* |
+| **Trendlyne FII/DII History** | https://trendlyne.com/macro-data/fii-dii/latest/cash-pastmonth/ (`read_url_content`) | Exact 30-day **FII/DII Cash Net** (**5-day trend**) **+ FII Index Futures & Index Options Net** (crowded positioning cue) |
+| **Forex Factory JSON** | https://nfs.faireconomy.media/ff_calendar_thisweek.json (`read_url_content`) | **RED-folder (`impact: High`) events only** (USD/EUR/JPY/GBP/INR + Fed/ECB/BOJ) in both `12:00–15:30 IST` (Europe) **and** tonight `19:00–20:30 IST` (US CPI/PCE/NFP) — `~1s` JSON avoids HTML `403` |
+| **Global Macro (`yfinance`)** | Python `yfinance` (`^TNX`, `DX-Y.NYB`, `BZ=F`, `INR=X`, `ES=F`, `NQ=F`, `^N225`, `^HSI`) | **1-call overnight macro cues:** US 10Y yield, DXY, Brent crude, USD/INR, S&P/Nasdaq fut, Nikkei/Hang Seng (`~2–7s`) |
+| **StockEdge (`Obscura`)** | https://web.stockedge.com/results · `/deals` (`obscura`) | **Today + tomorrow** upcoming earnings / ex-dates (never buy options blindly into results) + bulk/block/insider deals *(Angular SPA — requires Obscura JS)* |
+| **NSE Filings & Official Data** | https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml + https://www.nseindia.com/ (or `nse_query`) | Live official **Reg-30 exchange filings RSS** (ahead of portals) + **F&O Ban List (MWPL ≥ 95%)** + Participant-wise OI CSV fallback |
+| **ET / Livemint RSS & Moneycontrol** | `livemint.com/rss/markets` · `economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms` · https://www.moneycontrol.com/news/business/markets/ | Live overnight headlines (*Global Markets*, *Stocks to Watch* `08:00–08:45 IST`, *F&O Buzzers*). *(Do NOT use dead `moneycontrol.com/rss/marketreports.xml`.)* |
 
 **Noise — DO NOT add or check:** X / Telegram retail tips, YouTube live streams, TradingView
 community ideas, and 2-minute news scrolling *while holding an open trade* (causes panic exits).
 
 ## 3. How to make the call (separate diagnosis from timing)
 
-**Lag reality:** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, and Dhan L2 depth20 is a one-shot snapshot (`1.5s`) — plus LLM thinking adds `10–30s` (`30–90s` total). **Never use `get_compact_radar()` to market-chase an already-moving bar.** Use it for *side & instrument*, and use `arm_trigger()` for *timing*.
+**Lag reality:** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, Dhan L2 depth20 is a one-shot snapshot (`1.5s`), and Trendlyne is explicitly `1m` NSE-delayed — plus LLM thinking adds `10–30s` (`30–90s` total). **Never use `get_compact_radar()` or web dashboards to market-chase an already-moving bar.** Use them for *side & instrument*, and use `arm_trigger()` for *timing*.
 
 1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
    This is the numbers half of the answer.
 3. `nse_query` — official NSE sector movers, live indices, gainers, volume.
    Use only for facts the radar does not carry.
-4. Web search — the reason half: GIFT Nifty, US 10Y/DXY/Brent, Forex Factory RED folders, Moneycontrol *Stocks to Watch*, and FII Index-Fut L/S %. Record source name and time.
+4. Web/feed check — the reason half: Trendlyne (`/markets-today/` + FII/DII), `yfinance` macro, Forex Factory JSON RED folders, StockEdge `/results`+`/deals` (`obscura`), and NSE filings RSS. Record source name and time.
 5. **On `E4_BAN` days (stock F&O `<= 4` trading days to expiry):** `Varuma`, `Screener`, and `nse_query` sector movers still guide the entry — they show which constituent leaders (`8 Generals` / Banks / IT) are pulling **`NIFTY`** (#1 liquid choice) or **`BANKNIFTY`** (#2 when Banks lead cleanly). BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:
    - **FLOW NOW:** sector + leader + numbers (the radar facts).
@@ -90,7 +88,7 @@ community ideas, and 2-minute news scrolling *while holding an open trade* (caus
 ## 3A. Reduce the time to find flow
 
 - **Before the open:** build a short list of 2–3 sector leaders from
-  `get_morning_prep`, `nse_query` and your StockEdge/news check. Do not wait for
+  `get_morning_prep`, `nse_query` and your Trendlyne/StockEdge/news check. Do not wait for
   the open to learn the sector names.
 - **Scan faster:** start the session clock with `--scan-every 5` (minimum is 5)
   or `10` instead of 30. Use `get_compact_radar(force_refresh=true)` for the scan;

@@ -212,6 +212,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `WAITING_CONFIRM` | Ignition DSL inside `IGNITE` awaiting `dwell_polls` and CUSUM threshold. | Wait for next poll; aborts automatically on break. |
 | `WAIT_ASK` | Ignition DSL passed confirm checks but option ask is invalid or above `max_ask_price`. | Keep waiting within TTL without burning idempotency key. |
 | `ARMED_EXIT` | Status: CIO exit rule persisted and armed in `execution/runtime/armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`; Guardian enforces every 4s. |
+| `AUTO_EXIT_ARMED_ON_FILL` | Alert: `arm_trigger` fill automatically registered CIO exit rules in `armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`. |
+| `AUTO_EXIT_ARM_FAILED` | Alert: `arm_trigger` fill opened position, but auto-arming its exit plan failed. | Call `arm_exit` / `manage_position` manually right away. |
 | `EXIT_GIVEBACK_ARMED` | Peak open profit cleared `activate_profit_inr`; giveback floor is now active. | Let winner run; Guardian locks floor automatically on pullback. |
 | `EXIT_RULE_EXECUTED` | Armed exit rule fired and executed via broker (`BOOK_PROFIT`/`PARTIAL_BOOK`/`EXIT`/`TRAIL_SL`). | Journal outcome and check `get_session_context`. |
 | `EXIT_RULE_GIVEBACK_LOCK` | Armed exit giveback floor breached after peak profit; profit locked automatically. | Accept fill and journal peak vs locked profit. |

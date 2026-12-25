@@ -19,6 +19,7 @@ from execution.trade.armed_triggers import (
     _trigger_file_lock,
     condition_met,
     load_json_records_unlocked,
+    normalize_spot_condition as _normalize_spot_condition,
     save_json_records_unlocked,
 )
 from execution.trade.broker_execution import resolve_trade_mark_from_quotes
@@ -29,17 +30,6 @@ DEFAULT_EXITS_PATH = RUNTIME_DIR / "armed_exits.json"
 DEFAULT_EXITS_LOCK_PATH = RUNTIME_DIR / "armed_exits.lock"
 
 _VALID_ACTIONS = ("BOOK_PROFIT", "PARTIAL_BOOK", "EXIT", "TRAIL_SL")
-
-
-def _normalize_spot_condition(raw: Optional[str]) -> Optional[str]:
-    if raw is None or not str(raw).strip():
-        return None
-    val = str(raw).upper().strip()
-    if val in (">=", "GTE", "ABOVE"):
-        return "GTE"
-    if val in ("<=", "LTE", "BELOW"):
-        return "LTE"
-    return "__INVALID__"
 
 
 def _resolve_open_trade(trade_id: int, ledger: Optional[Any] = None) -> Optional[Dict[str, Any]]:

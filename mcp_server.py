@@ -195,6 +195,12 @@ def arm_trigger(
     confirm_polls: int = 2,
     max_2m_rank: Optional[float] = None,
     reclaim_from_spot: Optional[float] = None,
+    arm_target_exit: bool = False,
+    exit_giveback_activate_inr: Optional[float] = None,
+    exit_giveback_pct: float = 0.40,
+    exit_giveback_floor_inr: Optional[float] = None,
+    exit_spot_condition: Optional[str] = None,
+    exit_spot_target: Optional[float] = None,
     thesis: str = "",
 ) -> str:
     """
@@ -203,6 +209,8 @@ def arm_trigger(
     within max_ask_price / max_short_bid / optional max_2m_rank bounds before TTL expires.
     When reclaim_from_spot is set (e.g. GTE bounce: spot must first touch <= reclaim_from_spot before
     crossing >= spot_trigger), avoids falling-knife catches and fires on confirmed dip reclaims.
+    Optionally auto-arms an `arm_exit` rule immediately upon fill (`arm_target_exit`, `exit_giveback_activate_inr`,
+    `exit_giveback_pct`, `exit_giveback_floor_inr`, `exit_spot_condition`, `exit_spot_target`).
     """
     return _run_silent(
         armed_triggers.arm_trigger,
@@ -222,6 +230,12 @@ def arm_trigger(
         confirm_polls=confirm_polls,
         max_2m_rank=max_2m_rank,
         reclaim_from_spot=reclaim_from_spot,
+        arm_target_exit=arm_target_exit,
+        exit_giveback_activate_inr=exit_giveback_activate_inr,
+        exit_giveback_pct=exit_giveback_pct,
+        exit_giveback_floor_inr=exit_giveback_floor_inr,
+        exit_spot_condition=exit_spot_condition,
+        exit_spot_target=exit_spot_target,
         thesis=thesis,
     )
 

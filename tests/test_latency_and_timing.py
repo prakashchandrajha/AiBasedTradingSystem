@@ -476,3 +476,87 @@ def test_armed_exit_giveback_lock_scale_invariant_and_inflection_alerts(
     assert any(a.get("code") == "PROFIT_GIVEBACK_WARN" for a in alerts_gb)
 
 
+def test_arm_trigger_auto_arms_exit_plan_on_fill_and_books_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import execution.trade.armed_exits as armed_exits
+    from execution.cockpit.trader_cockpit import check_alerts
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    tpath = tmp_path / "triggers.json"
+    epath = tmp_path / "exits.json"
+    monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", epath)
+    monkeypatch.setattr(armed_triggers, "DEFAULT_TRIGGERS_PATH", tpath)
+
+    real_policy = get_trading_policy()
+    assert len(real_policy.guardian_profit_lock_tiers) == 7
+    assert real_policy.guardian_profit_lock_tiers[-1] == (1.0, 0.8)
+
+    market_dt = datetime(2026, 12, 23, 9, 46, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    # Invalid exit_plan fails closed at arm_trigger() time
+    bad = armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="PE",
+        spot_condition="LTE",
+        spot_trigger=25395.0,
+        contract="NIFTY26DEC25450PE",
+        arm_target_exit=True,  # missing target_option
+        trigger_path=tpath,
+    )
+    assert bad["status"] == "REJECTED"
+    assert "INVALID_EXIT_TARGET" in bad["reason"]
+
+    ok = armed_triggers.arm_trigger(
+        symbol="NIFTY",
+        direction="PE",
+        spot_condition="LTE",
+        spot_trigger=25395.0,
+        contract="NIFTY26DEC25450PE",
+        lots=1,
+        max_ask_price=142.0,
+        stop_loss_option=108.0,
+        spot_stop_loss=25448.0,
+        target_option=190.0,
+        arm_target_exit=True,
+        exit_giveback_activate_inr=900.0,
+        exit_giveback_pct=0.35,
+        exit_giveback_floor_inr=450.0,
+        thesis=(
+            "SETUP: Put wall break; EVIDENCE: Generals BEARISH 2/8 below VWAP; "
+            "INVALIDATION: spot >= 25448.0; TARGET: 190.0 (+50pt); RISK: 2080 INR; HOLD: <= 60m."
+        ),
+        trigger_path=tpath,
+        now_ts=market_dt.timestamp(),
+    )
+    assert ok["status"] == "ARMED"
+    assert ok["trigger"]["exit_plan"]["arm_target_exit"] is True
+
+    # Cycle 1: spot crosses trigger -> opens trade AND auto-arms exit rule immediately
+    cockpit.feed.spot_ltps["NIFTY"] = 25393.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 139.6, "ask": 140.0, "ltp": 139.8}
+    s1 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tpath, exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 1
+    assert s1["trigger_events"][0]["event"] == "EXECUTED"
+    assert s1["trigger_events"][0]["armed_exit"]["status"] == "ARMED_EXIT"
+    assert len(armed_exits.list_exits(active_only=True, exit_path=epath, now_ts=market_dt.timestamp())) == 1
+    alerts_auto = check_alerts(mark_read=True).get("alerts") or []
+    assert any(a.get("code") == "AUTO_EXIT_ARMED_ON_FILL" for a in alerts_auto)
+
+    # Cycle 2: early normal dip to 134 stays open (anti-fear: does not choke opening noise)
+    cockpit.feed.spot_ltps["NIFTY"] = 25402.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 134.0, "ask": 134.4, "ltp": 134.2}
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=20), trigger_path=tpath, exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 1
+
+    # Cycle 3: move reaches 190.2 -> Guardian automatically books full profit at target inside 4s cycle
+    cockpit.feed.spot_ltps["NIFTY"] = 25310.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450PE"] = {"bid": 190.2, "ask": 190.8, "ltp": 190.5}
+    s3 = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(minutes=12), trigger_path=tpath, exit_path=epath)
+    assert len(cockpit.ledger.get_open_trades()) == 0
+    assert s3["exit_rule_events"][-1]["event"] == "EXIT_RULE_EXECUTED"
+    assert s3["exit_rule_events"][-1]["rule_code"] == "EXIT_RULE_TARGET_OPTION_HIT"
+    closed_row = cockpit.ledger.get_all_trades()[0]
+    assert float(closed_row["net_pnl"]) > 3100.0

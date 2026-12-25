@@ -88,6 +88,17 @@ def _save_triggers_unlocked(triggers_path: Path, triggers: List[Dict[str, Any]])
     save_json_records_unlocked(triggers_path, triggers, key="triggers")
 
 
+def normalize_spot_condition(raw: Optional[str]) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return None
+    val = str(raw).upper().strip()
+    if val in (">=", "GTE", "ABOVE"):
+        return "GTE"
+    if val in ("<=", "LTE", "BELOW"):
+        return "LTE"
+    return "__INVALID__"
+
+
 def arm_trigger(
     symbol: str,
     direction: str,
@@ -109,21 +120,23 @@ def arm_trigger(
     max_2m_rank: Optional[float] = None,
     confirm_polls: int = 1,
     reclaim_from_spot: Optional[float] = None,
+    arm_target_exit: bool = False,
+    exit_giveback_activate_inr: Optional[float] = None,
+    exit_giveback_pct: float = 0.40,
+    exit_giveback_floor_inr: Optional[float] = None,
+    exit_spot_condition: Optional[str] = None,
+    exit_spot_target: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Arms a persistent conditional entry order on a spot barrier (or dip-reclaim / spike-reject two-stage barrier)."""
+    """Arms a persistent conditional entry order on a spot barrier (plus optional auto-armed exit plan on fill)."""
     sym = str(symbol or "").upper().strip()
     dir_clean = str(direction or "").upper().strip()
-    cond = str(spot_condition or "").upper().strip()
+    cond = normalize_spot_condition(spot_condition)
 
     if not sym:
         return {"status": "REJECTED", "reason": "MISSING_SYMBOL"}
     if dir_clean not in ("CE", "PE"):
         return {"status": "REJECTED", "reason": f"INVALID_DIRECTION:{dir_clean}"}
-    if cond in (">=", "GTE", "ABOVE"):
-        cond = "GTE"
-    elif cond in ("<=", "LTE", "BELOW"):
-        cond = "LTE"
-    else:
+    if cond in (None, "__INVALID__"):
         return {"status": "REJECTED", "reason": f"INVALID_SPOT_CONDITION:{spot_condition}"}
 
     if float(spot_trigger) <= 0.0:
@@ -138,6 +151,43 @@ def arm_trigger(
             return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:GTE_needs_{r_lvl}<{spot_trigger}"}
         if cond == "LTE" and r_lvl <= float(spot_trigger):
             return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:LTE_needs_{r_lvl}>{spot_trigger}"}
+
+    # Validate optional auto-exit plan so trigger fill immediately protects profit while away
+    exit_plan: Optional[Dict[str, Any]] = None
+    has_exit_gb = exit_giveback_activate_inr is not None
+    has_exit_spot = exit_spot_target is not None
+    if arm_target_exit:
+        tgt_val = float(target_option or 0.0)
+        if tgt_val <= 0.0:
+            return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_val}<=0"}
+        if max_ask_price is not None and float(max_ask_price) > 0.0 and tgt_val <= float(max_ask_price):
+            return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_val}<=max_ask_{max_ask_price}"}
+    if has_exit_gb:
+        act_inr = float(exit_giveback_activate_inr or 0.0)
+        if act_inr <= 0.0:
+            return {"status": "REJECTED", "reason": f"INVALID_ACTIVATE_PROFIT:{exit_giveback_activate_inr}"}
+        if not (0.05 <= float(exit_giveback_pct) <= 0.90):
+            return {"status": "REJECTED", "reason": f"INVALID_GIVEBACK_PCT:{exit_giveback_pct}"}
+        if exit_giveback_floor_inr is not None and float(exit_giveback_floor_inr) >= act_inr:
+            return {"status": "REJECTED", "reason": f"INVALID_FLOOR_PROFIT:{exit_giveback_floor_inr}>={act_inr}"}
+    ex_spot_cond = normalize_spot_condition(exit_spot_condition)
+    if has_exit_spot:
+        if float(exit_spot_target or 0.0) <= 0.0:
+            return {"status": "REJECTED", "reason": f"INVALID_SPOT_TARGET:{exit_spot_target}<=0"}
+        if ex_spot_cond in (None, "__INVALID__"):
+            return {"status": "REJECTED", "reason": f"INVALID_SPOT_CONDITION:{exit_spot_condition}"}
+    elif ex_spot_cond == "__INVALID__":
+        return {"status": "REJECTED", "reason": f"INVALID_SPOT_CONDITION:{exit_spot_condition}"}
+
+    if arm_target_exit or has_exit_gb or has_exit_spot:
+        exit_plan = {
+            "arm_target_exit": bool(arm_target_exit),
+            "activate_profit_inr": round(float(exit_giveback_activate_inr), 2) if has_exit_gb else None,
+            "giveback_pct": round(float(exit_giveback_pct), 4) if has_exit_gb else None,
+            "floor_profit_inr": round(float(exit_giveback_floor_inr), 2) if (has_exit_gb and exit_giveback_floor_inr is not None) else None,
+            "spot_condition": ex_spot_cond if has_exit_spot else None,
+            "spot_target": round(float(exit_spot_target), 2) if has_exit_spot else None,
+        }
 
     ts = float(now_ts if now_ts is not None else time.time())
     ttl_sec = max(60.0, float(ttl_minutes) * 60.0)
@@ -164,6 +214,7 @@ def arm_trigger(
         "stop_loss_option": round(float(stop_loss_option), 2) if stop_loss_option is not None else None,
         "spot_stop_loss": round(float(spot_stop_loss), 2) if spot_stop_loss is not None else None,
         "target_option": round(float(target_option), 2) if target_option is not None else None,
+        "exit_plan": exit_plan,
         "thesis": str(thesis or f"Armed {dir_clean} spot {cond} {spot_trigger}").strip(),
         "status": "ARMED",
         "status_reason": "WAITING_RECLAIM_TOUCH" if has_reclaim else "WAITING_SPOT_BARRIER",
@@ -278,6 +329,8 @@ def evaluate_triggers_against_quotes(
     entry_executor: Callable[..., Dict[str, Any]],
     now_ts: Optional[float] = None,
     trigger_path: Optional[Path] = None,
+    exit_path: Optional[Path] = None,
+    ledger: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """
     Checks all ARMED triggers against latest spot LTPs and option quotes.
@@ -497,6 +550,43 @@ def evaluate_triggers_against_quotes(
 
         opened = str(exec_res.get("status", "")).upper() == "OPENED_TRADE"
         final_status = "EXECUTED" if opened else "REJECTED"
+        armed_exit_res: Optional[Dict[str, Any]] = None
+        if opened and isinstance(trg.get("exit_plan"), dict) and exec_res.get("trade_id"):
+            plan = trg["exit_plan"]
+            actual_entry = float(exec_res.get("entry_price") or 0.0)
+            raw_tgt = exec_res.get("target") or trg.get("target_option")
+            tgt_opt_arg = (
+                float(raw_tgt)
+                if (plan.get("arm_target_exit") and raw_tgt is not None and float(raw_tgt) > actual_entry)
+                else None
+            )
+            has_gb_or_spot = (plan.get("activate_profit_inr") is not None) or (plan.get("spot_target") is not None)
+            if tgt_opt_arg is not None or has_gb_or_spot:
+                try:
+                    import execution.trade.armed_exits as armed_exits
+
+                    armed_exit_res = armed_exits.arm_exit(
+                        trade_id=int(exec_res["trade_id"]),
+                        action="BOOK_PROFIT",
+                        target_option=tgt_opt_arg,
+                        spot_condition=plan.get("spot_condition"),
+                        spot_target=plan.get("spot_target"),
+                        activate_profit_inr=plan.get("activate_profit_inr"),
+                        giveback_pct=float(plan.get("giveback_pct") or 0.40),
+                        floor_profit_inr=plan.get("floor_profit_inr"),
+                        reason=f"[AUTO_EXIT_ON_FILL {tid}] {trg.get('thesis', '')}".strip()[:240],
+                        exit_path=exit_path,
+                        ledger=ledger,
+                        now_ts=ts,
+                    )
+                except Exception as exc:
+                    armed_exit_res = {"status": "REJECTED", "reason": f"AUTO_EXIT_ARM_FAILED:{exc}"}
+            elif plan.get("arm_target_exit"):
+                armed_exit_res = {
+                    "status": "REJECTED",
+                    "reason": f"INVALID_EXIT_TARGET:{raw_tgt}<=entry_{actual_entry}",
+                }
+
         with _trigger_file_lock(path):
             triggers = _load_triggers_unlocked(path)
             for item in triggers:
@@ -505,16 +595,21 @@ def evaluate_triggers_against_quotes(
                     item["status_reason"] = str(exec_res.get("reason") or exec_res.get("status") or final_status)
                     item["trade_id"] = exec_res.get("trade_id")
                     item["execution_result"] = exec_res
+                    if armed_exit_res is not None:
+                        item["armed_exit_result"] = armed_exit_res
                     break
             _save_triggers_unlocked(path, triggers)
 
-        events.append({
+        ev_out: Dict[str, Any] = {
             "trigger_id": tid,
             "symbol": sym,
             "event": final_status,
             "spot": trg.get("triggered_spot"),
             "trade_id": exec_res.get("trade_id"),
             "result": exec_res,
-        })
+        }
+        if armed_exit_res is not None:
+            ev_out["armed_exit"] = armed_exit_res
+        events.append(ev_out)
 
     return events

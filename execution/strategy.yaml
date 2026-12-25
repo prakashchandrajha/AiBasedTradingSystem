@@ -109,6 +109,9 @@ active_trade_management:
       - [0.22, 0.10]   # +22% mark -> lock at least +10% above entry
       - [0.30, 0.18]   # +30% mark -> lock at least +18%
       - [0.40, 0.28]   # +40% mark -> lock at least +28%
+      - [0.55, 0.42]   # +55% mark -> lock at least +42%
+      - [0.75, 0.60]   # +75% mark -> lock at least +60%
+      - [1.00, 0.80]   # +100% mark -> lock at least +80%
   scale_and_trail_engine:
     atr_trail_multiple: 1.25           # Chandelier & breakeven unlock cushion = 1.25 x 15m option ATR (|delta| * 15m ATR)
     graduated_trail_max_step_pct: 0.50 # Max gap closure per single TRAIL_SL step: current_SL + (mark - current_SL) * 0.50

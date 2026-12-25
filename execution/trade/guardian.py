@@ -809,6 +809,8 @@ def run_guardian_cycle(
             entry_executor=_exec_from_trigger,
             now_ts=ts,
             trigger_path=trigger_path,
+            exit_path=exit_path,
+            ledger=cockpit.ledger,
         )
         for ev in trigger_events:
             ev_name = ev.get("event", "")
@@ -823,6 +825,13 @@ def run_guardian_cycle(
             ):
                 level = "INFO" if ev_name == "EXECUTED" else "WARN"
                 append_alert(level, f"TRIGGER_{ev_name}", f"Trigger {ev.get('trigger_id')} ({ev.get('symbol')}): {ev_name}", ev)
+            auto_ex = ev.get("armed_exit")
+            if isinstance(auto_ex, dict):
+                if auto_ex.get("status") == "ARMED_EXIT":
+                    ex_id = (auto_ex.get("exit_rule") or {}).get("exit_id")
+                    append_alert("INFO", "AUTO_EXIT_ARMED_ON_FILL", f"Auto-armed exit {ex_id} on trigger fill #{ev.get('trade_id')} ({ev.get('symbol')})", auto_ex)
+                else:
+                    append_alert("WARN", "AUTO_EXIT_ARM_FAILED", f"Auto-exit failed on trigger fill #{ev.get('trade_id')}: {auto_ex.get('reason')}", auto_ex)
 
     # 4. Periodic Briefing Cache Refresh
     briefing_refreshed = False

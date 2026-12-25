@@ -133,8 +133,10 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 | **GEX Flip to Pin** | `gex_nuvama.gex_regime == "LONG_GAMMA_PINNING"` near `max_pain`. | Take `BOOK_PROFIT` earlier at wall / straddle boundary instead of holding for home runs. |
 | **India VIX Spike (`> 22` or `+10%`)** | `india_vix` surges; spreads widen. | Scale out `>= 50%` of profitable naked longs into the IV pop (`PARTIAL_BOOK`/`BOOK_PROFIT`). New entries = Debit Spreads only. |
 | **IV Crush / Theta Bleed** | Spot flat/slow grind, yet option `live_mark` drops steadily. | `Spot SL` will **not** catch IV crush. If option drops `> 1.25× option_atr_15m` off peak while spot stalls, `PARTIAL_BOOK` or `EXIT`. |
-| **`14:40` & `14:55` Clocks** | `hhmm_ist >= "14:40"` or `EXPIRY_DAY` near `14:55`. | Cancel all remaining `ARMED` triggers at `14:40`. Close ALL 0-DTE index trades manually by `14:55` (`BOOK_PROFIT`/`EXIT`). |
+| **`14:40` & `14:55` Clocks** | `hhmm_ist >= "14:40"` or `EXPIRY_DAY` near `14:55`. | Cancel all remaining `ARMED` triggers at `14:40`. **Note:** automated `14:55` 0-DTE flat is **`NOT IMPLEMENTED (QUEUED)`** (Guardian flattens at `15:20` expiry / `15:25` normal) — close 0-DTE trades manually by `14:55`. |
 | **Stock `E-5` Delivery** | Non-index `trading_days_to_expiry <= 5`. | Close manually before `15:05 IST` (ahead of Guardian's `15:10` `HARD_E5_DELIVERY_EXIT`). |
+
+- **Manual Override Audit & `mark(bid)` Optimism:** Any manual exit/entry outside the desk (`corr=NA` on Dhan or forced exit) must be journaled with `who / why / counterfactual` (example: 24 Dec `10:00` manual scratch `+₹3.25` gross cost `~₹60–₹71` statutory/charge drag). Always treat `Px: mark(bid)` as optimistic on size — expect `₹0.4–₹0.9` pt worse on fills when thin.
 
 ---
 
@@ -150,7 +152,7 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 
 - **Hard-enforced in code:** `authorize_entry()`, `get_trading_authority()`, `get_portfolio()`, and `get_trade_pulse()` all compute **`combined_daily_pnl_inr = today_realized_pnl_inr + total_unrealized_pnl_inr`**. Guardian continuously records `mfe_pct` / `mae_pct` excursions on open trades.
 - **2 consecutive losses within 30m:** `[COOLDOWN_30M_ACTIVE]` triggers and **`authorize_entry()` hard-rejects (`COOLDOWN_30M_ACTIVE`)** new entries/triggers for 30 minutes (`cooldown_50pct_breached` also warns whenever combined loss reaches `>= 50%` of the daily limit).
-- **Combined loss <= daily loss limit (`-10%` of demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).
+- **Combined loss <= daily loss limit (`-12.5%` = `-₹2,500` on `₹20,000` demat budget):** Hard stop for the day (`drawdown_halted = true`, `authorize_entry` blocks new entries).
 
 ## 5A. PORTFOLIO RISK — BOOK, NOT TRADE
 

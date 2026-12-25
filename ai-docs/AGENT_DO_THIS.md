@@ -54,6 +54,8 @@ reasons only. They never set a price, stop or size.
 
 | Source | Page | Use for |
 |---|---|---|
+| Forex Factory | https://www.forexfactory.com/calendar | High-impact US/global macro event times (CPI, PCE, FOMC, NFP, yields) — manual check, no scraper |
+| Moneycontrol | https://www.moneycontrol.com/news/business/markets/ | Global cues, RBI policy, earnings, breaking sector/stock catalysts — manual check, no scraper |
 | StockEdge FII/DII | https://web.stockedge.com/fii-activity | Daywise FII/DII cash, FPI sectoral activity, derivatives and futures OI, options OI |
 | StockEdge Sectors | https://web.stockedge.com/sectors | Sector moves and sector list |
 | StockEdge Deals | https://web.stockedge.com/deals | Bulk and block deals, insider buys and sells |
@@ -65,13 +67,12 @@ If the page does not load or needs a login, say so. Do not guess the data.
 
 ## 3. How to make the call
 
-1. `get_session_context()` — which doc, what is forbidden.
+1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
    This is the numbers half of the answer.
 3. `nse_query` — official NSE sector movers, live indices, gainers, volume.
    Use only for facts the radar does not carry.
-4. Web search — the reason half: sector news, catalyst, global cues, FII/DII
-   (StockEdge FII/DII page first for FII/DII and deals). Record source name and time.
+4. Web search — the reason half: Forex Factory event times, Moneycontrol macro/earnings, sector news, and StockEdge FII/DII/deals. Record source name and time.
 5. **On `E4_BAN` days (stock F&O `<= 4` trading days to expiry):** `Varuma`, `Screener`, and `nse_query` sector movers still guide the entry — they show which constituent leaders (`8 Generals` / Banks / IT) are pulling **`NIFTY`** (#1 liquid choice) or **`BANKNIFTY`** (#2 when Banks lead cleanly). BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:
    - **FLOW NOW:** sector + leader + numbers (the radar facts).

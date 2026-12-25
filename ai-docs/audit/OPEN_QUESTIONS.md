@@ -47,3 +47,11 @@ any more.
    `l1_imb`, and FINNIFTY is never a briefing snapshot (`build_briefing` inspects NIFTY and
    BANKNIFTY only). The next step is to add the index future to the *existing* batched
    `fetch_spot_ltps` quote (no extra Kite request) and let `_record_tape` store its depth.
+
+## Open owner decisions from Step 1 audit (2026-12-25 — safest defaults active)
+
+| # | Question | Safe default currently active | Owner decision needed |
+|---:|---|---|---|
+| 10 | Remove `1.05×` tolerance (`₹2,625`) on `max_single_trade_risk_inr` (`₹2,500`)? | Existing `1.05×` check unchanged; regression tests confirm `#20` (`₹3,685.50`) and 2-lot BNF ATM reject. | Strict `₹2,500.00` vs keep `1.05×` (`₹2,625`). |
+| 11 | Low-premium floor (`₹25` index / `₹30` stock): shadow warning or hard block? | `low_premium_hard_block: false` in `strategy.yaml` (emits `LOW_PREMIUM_DRAG_WARN`). | Flip `low_premium_hard_block: true` or keep shadow? |
+| 12 | `14:55` 0-DTE mandatory flat & trading-host AC uptime? | `14:55` marked `NOT IMPLEMENTED (QUEUED)` (Guardian flattens at `15:20` expiry / `15:25` normal). `23 Dec 14:23:05` `journalctl` proved lid-close suspend killed all daemons. | Wire hard `14:55` flat into Guardian? Confirm laptop stays awake on AC (`systemd-inhibit`/lid sleep off) for `09:00–15:45 IST`. |

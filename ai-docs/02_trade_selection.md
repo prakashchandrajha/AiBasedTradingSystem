@@ -44,7 +44,7 @@ or minutes — which sector, which name. The radar gives the numbers. You supply
 with your own web search and `nse_query` per `AGENT_DO_THIS.md`; never wait for code to
 classify a sector or read news.
 
-Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (130 KB JSON). Verify freshness, then check flow (`FlowNow`, `5m`/`15m` flow deltas `d5`/`d15`, `OFI`/`Imb`, Pro `marketmovers`, `mc_ev_0drift_inr`):
+Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (~196 KB JSON). Verify freshness, then check flow (`FlowNow`, `5m`/`15m` flow deltas `d5`/`d15`, `OFI`/`Imb`, Pro `marketmovers`, `mc_ev_0drift_inr`):
 
 | Signal Field | Bullish (`CE`) | Bearish (`PE`) | Neutral / Skip |
 | :--- | :--- | :--- | :--- |
@@ -147,7 +147,7 @@ in the thesis TARGET line.
 
 ## 4. EXECUTION ACTION
 
-- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). On a `₹20k` book, fast scalp velocity target is typically `+₹1,500–₹2,000` into the next OI wall unless runner momentum holds. For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
+- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, max_2m_rank=None, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). Pass `max_2m_rank` (e.g. `0.85`) when you want the trigger to refuse chasing the top of a 2m spike. On a `₹20k` book, fast scalp velocity target is typically `+₹1,500–₹2,000` into the next OI wall unless runner momentum holds. For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
 - **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(...)`.
 - **No clean edge / `LONG_GAMMA_PINNING` / Caution band:** `log_stand_aside(symbol=..., reason=...)`.
 
@@ -168,7 +168,8 @@ An `ARMED` trigger is a **hypothesis with an expiry**, not a standing order. Its
 
 - **Loss-streak quality gate:** After **3 consecutive stopped-out entries** in one session, only **A+ setups** may be taken for the rest of the day: all hard vetoes pass + all 3 evidence pillars pass + recalibrated MC EV `> 0` with `p_win_target >= 15%` + flow alignment. If no A+ setup exists, the correct P&L for the day is **no more trades**. Waiting is not a wasted cycle; forced trades in no-payoff regimes are the fastest way to convert a small red day into a deep one.
 - **Entry frequency cap:** Do not exceed **3 discretionary entries before 13:00 IST** unless every entry met the full §2 audit at arm/fire time. A pattern of entries that fail the audit *moments later* (instant `OVEREXTENDED`, wall too close, spread blowout) means the radar filter is degraded — stop, re-verify data freshness, and re-run `get_morning_prep` / Screener before the next attempt.
-- **Every stand-aside is journalable evidence:** `log_stand_aside` entries should name the *pillar that failed* so the EOD review (`eod-review`) can score filter quality, not just PnL.
+- **Every stand-aside is journalable evidence (no-trade credit):** Standing aside cleanly on a choppy/negative-edge session counts as a **winning discipline decision** — `log_stand_aside` should name the *pillar that failed* so `eod-review` scores filter quality, not just PnL.
+- **Anti-revenge self-check:** Before re-entering after any red trade or owner override, write one line confirming: *(1) is this a fresh structure (≥2 completed 5m bars since exit), (2) am I sizing normally inside `₹2,500`, and (3) would I take this trade if today's P&L were `₹0`?* If any answer is no → `log_stand_aside`.
 - **Never negotiate with a veto:** If a hard veto (liquidity, wall headroom, overextension) blocks a trade you "feel" is good, the answer is a **different strike/spread or no trade** — never a wider SL, a bigger target "to make the EV work", or a FORCE.
 
 ## 5A. THESIS SCHEMA — BEFORE EVERY `authorize_entry`
@@ -182,14 +183,16 @@ An `ARMED` trigger is a **hypothesis with an expiry**, not a standing order. Its
 - **NEVER** auto-author a thesis, and never edit one after the entry.
 
 ```
-SETUP:       <coiled | flow breakout | retest> on <underlying>, <strike><CE|PE>
-DIRECTION:   <CE | PE> because <generals / breadth / VWAP / wall / GEX>
-FOR:         <2–4 facts with numbers>
-AGAINST:     <1–2 facts that argue the other way>
+SETUP:        <coiled | flow breakout | retest> on <underlying>, <strike><CE|PE>
+DIRECTION:    <CE | PE> because <generals / breadth / VWAP / wall / GEX>
+CONFIDENCE:   <0–100>% (tracked for Brier calibration in EOD review)
+SOURCE:       <radar + inspect + web source name & HH:MM, or "tape-only">
+FOR:          <2–4 facts with numbers>
+COUNTER-FACT: <1–2 strongest facts arguing the other way>
 INVALIDATION: spot <level> (and/or option mark <level>) — thesis is dead below/above it
-TARGET:      <option mark> (+<points> option pts, spot <level> = +<points> spot pts) by <time>
-MAX HOLD:    <minutes> (and the 14:40 / 14:55 clock still wins)
-NEXT REVIEW: <HH:MM or "on the next 5m close">
+TARGET:       <option mark> (+<points> option pts, spot <level> = +<points> spot pts) by <time>
+MAX HOLD:     <minutes> (and the 14:40 / EOD clock still wins)
+NEXT REVIEW:  <HH:MM or "on the next 5m close">
 ```
 
 Accepted example (passes every gate):

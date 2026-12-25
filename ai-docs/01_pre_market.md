@@ -61,10 +61,11 @@ leaders, the clock, the watchlist, and anything that failed.
   3. **NSE MCP (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers`.
      - **NSE is the exception, not the heartbeat.** Live price / quote / VWAP / 5 m bars come from **Kite** (`live_kite_feed`, 60 s cache), while **Dhan Pro** supplies `marketmovers`, `newsheadline`, and 20-level depth/OFI (`dhan_feed`). NSE is used only where nothing else can supply the fact: pre-open call-auction `ATO`/`IEP` (`cmmkt`), delivery % / OI baseline (`bhavcopy`), and open bell / mood / sector movers (cached 60–120 s). The async guardian briefing refresh never forces a live auction call (`build_briefing(allow_live_auction=False)`); only an explicit `./run_trader.sh radar` or `get_morning_prep(force_refresh_nse=true)` may, and `get_call_auction` caches for **90 s**.
   4. **Screener (`screener`) & Dhan News:** Cached `top_candidates` (avoid `risk_bucket == "BLOCKED"`) + overnight Dhan `newsheadline`.
-  5. **Your own web check (do it yourself, no code):** open StockEdge FII/DII
-     (https://web.stockedge.com/fii-activity) for FII/DII cash and FPI sector activity,
-     and StockEdge Sectors, Deals and Results (`AGENT_DO_THIS.md` §2A). Check the news
-     catalyst for the top sectors. Write the source and time in the journal.
+  5. **Your own web check (do it yourself, no scrapers/extensions):**
+     - **Forex Factory** (`forexfactory.com/calendar`) — today's high-impact US/global macro event times (CPI, PCE, FOMC, NFP).
+     - **Moneycontrol** (`moneycontrol.com/news/business/markets/`) — global cues, RBI, earnings, breaking sector catalysts.
+     - **StockEdge** (`web.stockedge.com/fii-activity`, `/sectors`, `/deals`, `/results`) — FII/DII cash, FPI sectors, bulk/block deals, result dates (`AGENT_DO_THIS.md` §2A).
+     - Write source + time in today's journal. Also verify `niftyIVR` `last=<date>` in preflight (if `STALE`, run `./run_trader.sh dhan-iv-backfill`).
 
 ---
 
@@ -79,7 +80,7 @@ leaders, the clock, the watchlist, and anything that failed.
 | `12:00 – 13:30` | `PRE_EUROPE_SWEEP` / `EUROPEAN_PRE_MARKET` | YES | DST-aware Frankfurt/Europe flow pickup. |
 | `13:30 – 14:40` | `EUROPEAN_CASH_EXPANSION` | YES | LSE/Xetra trend expansion up to cutoff. |
 | `14:40+` | `ENTRY_CUTOFF_MANAGEMENT` | NO | Hard entry halt. Cancel all remaining `ARMED` triggers (`cancel_trigger`). |
-| `14:55` (Expiry) | **0-DTE Rule (`EXPIRY_DAY`)** | NO | AI manually closes all 0-DTE index positions before pin/ITM STT risk. |
+| `14:55` (Expiry) | **0-DTE Rule (`EXPIRY_DAY`)** | NO | Manual CIO rule only — auto-enforcement is **`NOT IMPLEMENTED (QUEUED)`** (Guardian flattens at `15:20` expiry). |
 | `15:10` (Stock E-5) | **Delivery Rule** | NO | AI closes stock trades with `trading_days_to_expiry <= 5` before Guardian `15:10` auto-exit. |
 | `eod_square_off` | `EOD_SQUARE_OFF` | NO | Guardian auto-squares all open trades (`15:15` pre-`2026-12-07`; `15:20` expiry / `15:25` normal from `2026-12-07`). |
 | `15:30+` | `POST_MARKET_CLOSED` | NO | Run MCP `get_eod_review()` or `./run_trader.sh eod-review` to audit PnL, friction, hold times & triggers. |

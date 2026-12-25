@@ -39,9 +39,12 @@ report it, do not improvise. `./run_trader.sh selftest` fails on doc drift.
 0. Check the clocks: `./run_trader.sh status` and the last line of
    `execution/runtime/session_clock.log`. Fix a stopped clock before trading
    (`AGENT_DO_THIS.md` §5).
-1. `get_session_context` — which doc, which mode, what is forbidden.
+1. **`get_state_card()`** — 1-call wake sync: phase doc, mode, forbidden actions,
+   `target_venue` vs `running_broker` mismatch, open trades, armed triggers, derived clock
+   minutes, unread alerts (ERROR/CRITICAL first), freshness (`ofi_status`, `briefing_age_s`,
+   `iv_last_date`), journal path, and last 3 decisions.
 2. Read today's journal `ai-docs/journal/YYYY-MM-DD.md`.
-3. `get_portfolio` + `check_alerts` — reconcile ledger and broker book.
+3. Only if positions/triggers exist or alerts need detail: `get_portfolio` + `check_alerts`.
 4. Re-validate every open thesis with `inspect_symbol` and `get_trade_pulse`.
 5. Only then `manage_position`.
 6. New entries only through `02_trade_selection.md`.
@@ -55,6 +58,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 
 | Question | Use | Never |
 |---|---|---|
+| Wake / sync state? | `get_state_card` | 5–6 manual wake calls |
 | Which doc now? | `get_session_context` | Guess from the clock |
 | Can I enter? | `authorize_entry` | A direct order path |
 | What is open? | `get_portfolio` | The session's memory |
@@ -68,23 +72,24 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 
 | Tool | What it does | Cost | Use when |
 |---|---|---|---|
+| `get_state_card` | 1-call wake sync (phase, venue/broker match, book, triggers, alerts, freshness, last 3 decisions) | Tiny | First call on every wake or handover |
 | `get_session_context` | Phase doc, mode, allowed/forbidden actions, safe mode, heartbeats, flags, cooldown, clocks | Tiny | Start of session and after any phase change |
 | `get_trading_authority` | Authority contract, venue, budget and caps, session clock, Guardian rules | Small | Pre-market and before sizing |
 | `get_morning_prep` | Local telemetry pulse + regime, Varuma delivery leaders, NSE open bell, Screener cache, Dhan news | Medium (NSE on force) | 09:00–09:14, once |
-| `get_briefing` | Breadth + top-N deep synthesis | Heavy (≈130 KB) | Once for a full picture |
+| `get_briefing` | Breadth + top-N deep synthesis | Heavy (≈196 KB) | Once for a full picture |
 | `get_compact_radar` | ~20-line money flow (`FlowNow`, `d5`/`d15`, Dhan `OFI`/`Imb`, Pro movers, `mc_ev_0drift_inr`) | Light | Every selection cycle |
-| `inspect_symbol` | Full chain, walls, GEX, friction, MC proxy for one symbol | Medium | Deep audit of one candidate |
+| `inspect_symbol` | Full chain, walls, GEX, friction, MC proxy for one symbol (inherits cached `macro_flow_ctx`) | Medium | Deep audit of one candidate |
 | `query_screener` | Screener cache, company page or screen | Medium | Fundamental context |
-| Web search (your own tool) | Sector news, catalyst, global cues, why a name moved, FII/DII (StockEdge) | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
-| `audit_sl_sizing` | ATR-synced option SL, risk cap, spread alternative | Light | Before every entry |
+| Web search (your own tool) | Forex Factory, Moneycontrol, StockEdge FII/DII, news, global cues | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
+| `audit_sl_sizing` | ATR-synced option SL, `₹2,500` risk cap, spread alternative | Light | Before every entry |
 | `authorize_entry` | The only entry path: every gate, then routing | Medium | A ready entry |
-| `arm_trigger` | Persistent spot barrier that fires `authorize_entry` | Light | Waiting for a level |
+| `arm_trigger` | Persistent spot barrier (`confirm_polls`, optional `max_2m_rank`) that fires `authorize_entry` | Light | Waiting for a level |
 | `cancel_trigger` | Cancels armed triggers | Light | 14:40, or a regime flip |
 | `list_triggers` | Lists armed triggers | Light | Before arming or cancelling |
 | `manage_position` | `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, `EXIT` | Medium | Every open position |
 | `get_trade_pulse` | Compact in-trade monitoring + position math | Light | Every 2–4 min in trade |
 | `get_portfolio` | MTM, book risk, portfolio greeks, decisions | Medium | Before any new risk |
-| `check_alerts` | Guardian/execution alerts | Light | After any fill, stop or fault |
+| `check_alerts` | Guardian/execution alerts (unread-first, `ERROR`/`CRITICAL` pinned) | Light | After any fill, stop or fault |
 | `log_stand_aside` | Journals an explicit no-trade decision | Tiny | Whenever you skip |
 | `nse_query` | Official NSE MCP passthrough | Medium | Only facts nothing else supplies |
 | `get_eod_review` | Post-market review | Medium | After 15:15 |
@@ -93,7 +98,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 
 | Term | Meaning |
 |---|---|
-| **0-DTE** | A contract expiring today; fastest gamma, and the 14:55 flat rule. |
+| **0-DTE** | A contract expiring today; fastest gamma. `14:30` new-entry cutoff is enforced; `14:55` hard flat is `NOT IMPLEMENTED (QUEUED)` (Guardian flattens at `15:20`). |
 | **ATR cushion** | Move the mark must make before a trail/breakeven is allowed (`atr_trail_multiple`). |
 | **arm (trigger)** | Persist a spot barrier that later fires `authorize_entry`; it has a TTL. |
 | **book risk** | Sum of every open trade's remaining loss at its **current** stop. |

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 @dataclass
@@ -91,22 +91,41 @@ class TechnicalLensEngine:
             series.append(round(ema, 2))
         return series
 
-    @staticmethod
+    @classmethod
     def calculate_atr_and_vol(
+        cls,
         closes: List[float],
         highs: Optional[List[float]] = None,
         lows: Optional[List[float]] = None,
         period: int = 14,
+        timestamps: Optional[Sequence[str]] = None,
     ) -> Tuple[float, float]:
-        """Returns `(atr_5m, annualized_realized_vol)` from 5m OHLCV bars."""
+        """Returns `(atr_5m, annualized_realized_vol)` from 5m OHLCV bars, excluding overnight gaps when timestamps are present."""
         if not closes or len(closes) < 3:
             return 0.0, 0.22
 
+        n = len(closes)
         true_ranges: List[float] = []
-        has_hl = bool(highs and lows and len(highs) == len(closes) and len(lows) == len(closes))
-        for i in range(1, len(closes)):
+        has_hl = bool(highs and lows and len(highs) == n and len(lows) == n)
+        bar_dates: Optional[List[Optional[str]]] = None
+        if timestamps is not None and len(timestamps) == n:
+            bar_dates = [(cls._parse_15m_bucket(ts) or (None,))[0] for ts in timestamps]
+
+        def _is_gap(idx: int) -> bool:
+            return bool(
+                bar_dates is not None
+                and bar_dates[idx - 1] is not None
+                and bar_dates[idx] is not None
+                and bar_dates[idx] != bar_dates[idx - 1]
+            )
+
+        for i in range(1, n):
             prev_c = closes[i - 1]
-            if has_hl:
+            if _is_gap(i):
+                if has_hl and highs is not None and lows is not None:
+                    true_ranges.append(max(0.0, highs[i] - lows[i]))
+                continue
+            if has_hl and highs is not None and lows is not None:
                 tr = max(
                     highs[i] - lows[i],
                     abs(highs[i] - prev_c),
@@ -120,7 +139,9 @@ class TechnicalLensEngine:
         atr = sum(recent_trs) / len(recent_trs) if recent_trs else 0.0
 
         log_rets: List[float] = []
-        for i in range(max(1, len(closes) - 45), len(closes)):
+        for i in range(max(1, n - 45), n):
+            if _is_gap(i):
+                continue
             if closes[i - 1] > 0 and closes[i] > 0:
                 log_rets.append(math.log(closes[i] / closes[i - 1]))
         if len(log_rets) >= 5:
@@ -251,6 +272,7 @@ class TechnicalLensEngine:
         require_real_history: bool = False,
         high_history: Optional[List[float]] = None,
         low_history: Optional[List[float]] = None,
+        timestamps: Optional[Sequence[str]] = None,
     ) -> TechnicalIndicators:
         """
         Analyzes the Core Technical Setup normalized to current intraday ATR/volatility:
@@ -292,7 +314,9 @@ class TechnicalLensEngine:
         ema_20 = round(ema20_series[-1], 2) if ema20_series else cls.calculate_ema(price_history, 20)
         ema_40 = cls.calculate_ema(price_history, 40)
 
-        atr_5m, rv_ann = cls.calculate_atr_and_vol(price_history, high_history, low_history)
+        atr_5m, rv_ann = cls.calculate_atr_and_vol(
+            price_history, high_history, low_history, timestamps=timestamps
+        )
         atr_safe = max(atr_5m, current_price * 0.001)
         atr_pct = round((atr_5m / current_price * 100.0), 3) if current_price > 0 else 0.0
 

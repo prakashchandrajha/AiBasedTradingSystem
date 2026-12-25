@@ -206,6 +206,47 @@ def _p_first(spot: float, upper: float, lower: float, sigma_annual: float, t_yea
     return max(0.0, min(1.0, pa / (pa + pb)))
 
 
+def adverse_option_move_pts(
+    spot: float,
+    strike: float,
+    t_years: float,
+    iv: float,
+    spot_move_pts: float,
+    option_type: str = "CE",
+    *,
+    delta_fallback: Optional[float] = None,
+    short_strike: Optional[float] = None,
+    short_iv: Optional[float] = None,
+) -> float:
+    """Exact BSM adverse premium drop for an unfavourable spot swing of `spot_move_pts`.
+
+    For long options (and long-debit verticals), positive convexity cushions adverse moves,
+    so exact BSM repricing avoids the wrong-sign `+0.5 * Gamma * dS^2` Taylor blow-up near 0-DTE.
+    Falls back to `spot_move_pts * |delta_fallback|` only when BSM inputs are unavailable.
+    """
+    ds = max(0.0, float(spot_move_pts or 0.0))
+    if ds <= 0.0:
+        return 0.0
+    if spot > 0.0 and strike > 0.0 and iv > 0.0 and t_years > 0.0:
+        opt = "CE" if str(option_type).upper().startswith("C") else "PE"
+        adverse_spot = max(1e-6, spot - ds) if opt == "CE" else (spot + ds)
+        cur_long = bs_price(spot, strike, t_years, iv, opt)
+        adv_long = bs_price(adverse_spot, strike, t_years, iv, opt)
+        if short_strike is not None and float(short_strike) > 0.0:
+            s_iv = float(short_iv) if (short_iv is not None and float(short_iv) > 0.0) else iv
+            cur_short = bs_price(spot, float(short_strike), t_years, s_iv, opt)
+            adv_short = bs_price(adverse_spot, float(short_strike), t_years, s_iv, opt)
+            cur_net = cur_long - cur_short
+            adv_net = adv_long - adv_short
+            if cur_net > 0.0:
+                return max(0.0, min(cur_net, cur_net - adv_net))
+        elif cur_long > 0.0:
+            return max(0.0, min(cur_long, cur_long - adv_long))
+    if delta_fallback is not None:
+        return ds * max(0.05, abs(float(delta_fallback)))
+    return 0.0
+
+
 def one_sigma_option_move_pts(
     spot: float,
     strike: float,
@@ -214,25 +255,23 @@ def one_sigma_option_move_pts(
     spot_sigma_pts: float,
     option_type: str = "CE",
 ) -> Dict[str, float]:
-    """One-sigma premium move from a one-sigma spot move, delta AND gamma included.
+    """One-sigma premium move from a one-sigma spot move, using exact adverse BSM convexity.
 
-    delta-only ("|Δ| x ATR") systematically understates noise for ATM / short-dated strikes,
-    where the second-order term 0.5*Gamma*dS^2 is of the same order as the first. Stops sized
-    on the delta-only number sit closer than the option's own swing.
+    delta-only ("|Δ| x ATR") overstates adverse loss on long options (convexity helps) and can
+    distort ATM / short-dated risk gates; `delta_pts`/`gamma_pts` remain exposed for telemetry.
     """
     g = bs_greeks(spot, strike, t_years, iv, option_type)
     ds = max(0.0, float(spot_sigma_pts))
     delta_pts = abs(g["delta"]) * ds
     gamma_pts = 0.5 * abs(g["gamma"]) * ds * ds
-    # Exact BSM adverse move (not the Taylor expansion delta+gamma). For a long option gamma
-    # is favourable on adverse moves, so the 2nd-order Taylor term OVERSTATES the loss there;
-    # near 0-DTE this made the noise gate impossible to pass (half-1sigma > entire premium).
-    # `delta_pts`/`gamma_pts` are kept as the Taylor components for telemetry.
-    is_call = str(option_type).upper().startswith("C")
-    adverse_spot = (spot - ds) if is_call else (spot + ds)
-    current_prem = bs_price(spot, strike, t_years, iv, option_type)
-    adverse_prem = bs_price(adverse_spot, strike, t_years, iv, option_type)
-    adverse_move = max(0.0, current_prem - adverse_prem)
+    adverse_move = adverse_option_move_pts(
+        spot=spot,
+        strike=strike,
+        t_years=t_years,
+        iv=iv,
+        spot_move_pts=ds,
+        option_type=option_type,
+    )
     one_sigma = adverse_move if adverse_move > 0 else delta_pts
     return {
         "delta_pts": round(delta_pts, 3),

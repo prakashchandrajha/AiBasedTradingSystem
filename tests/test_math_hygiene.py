@@ -128,3 +128,149 @@ def test_authorize_entry_populates_enriched_entry_context_json(tmp_path: Path, m
     assert ctx["phase"] == "MORNING_FLOW"
     assert ctx["thesis_chars"] >= 40
     assert ctx["max_risk_inr"] == 1625.0
+
+
+def test_calculate_atr_and_vol_skips_overnight_gap() -> None:
+    from execution.analytics.technical_lens import TechnicalLensEngine
+
+    closes, highs, lows, ts = [], [], [], []
+    px = 25000.0
+    for i in range(45):
+        day = "2026-12-23" if i < 35 else "2026-12-24"
+        bar_idx = i if i < 35 else (i - 35)
+        hh = 9 + (15 + bar_idx * 5) // 60
+        mm = (15 + bar_idx * 5) % 60
+        if i == 35:
+            px *= 1.012  # +1.2% overnight gap inside both 14-bar ATR and 45-bar RV windows
+        else:
+            px *= 1.0005 if i % 2 == 0 else 0.9995
+        closes.append(round(px, 2))
+        highs.append(round(px + 8.0, 2))
+        lows.append(round(px - 8.0, 2))
+        ts.append(f"{day}T{hh:02d}:{mm:02d}:00+05:30")
+
+    atr_no_ts, rv_no_ts = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows)
+    atr_ts, rv_ts = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows, timestamps=ts)
+    assert rv_no_ts > 0.20  # un-timestamped gap contaminates RV
+    assert rv_ts < 0.14     # session boundary filtered out
+    assert atr_ts < atr_no_ts
+    assert atr_ts == pytest.approx(20.0, abs=1.5)
+
+
+def test_0dte_mc_uses_calendar_dte_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from execution.analytics.greeks_gex import calendar_session_dte
+    from execution.analytics.options_analytics import OptionStrikeData
+    from execution.data.live_kite_feed import LiveMarketSnapshot
+    from tests.test_ai_trader_system import _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    dt_0dte = datetime(2026, 12, 8, 9, 45, tzinfo=IST)  # Tuesday 0-DTE expiry
+    cockpit = _make_test_cockpit(tmp_path, now_dt=dt_0dte)
+    cockpit.feed.expiry = "2026-12-08"
+    cockpit.feed.spot_ltps["NIFTY"] = 25300.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25300CE"] = {
+        "bid": 41.0, "ask": 41.5, "ltp": 41.3, "mark": 41.3, "oi": 1_500_000,
+    }
+
+    seen_dtes: list[float] = []
+
+    class _CapSim:
+        class cfg:
+            eod_bar = 73
+
+        def simulate(self, **kwargs):
+            seen_dtes.append(float(kwargs["days_to_expiry"]))
+            return {
+                "expected_value_inr": 120.0,
+                "p_win_target": 0.55,
+                "p_breakeven_scratch": 0.10,
+                "p_loss_hard_stop": 0.25,
+                "p_intrabar_wick_stop": 0.05,
+                "cvar5_inr": -1200.0,
+                "profit_factor": 1.35,
+                "win_loss_ratio": 1.4,
+                "gpu_execution_ms": 1.0,
+            }
+
+    cap = _CapSim()
+    cockpit._mc_engine = cap
+    cockpit._mc_engines = {75: cap, 78: cap}
+
+    expected_cal = calendar_session_dte(0, now_ist=dt_0dte)
+    chain = [
+        OptionStrikeData(
+            strike=25300.0, call_oi=1_500_000, put_oi=1_500_000,
+            call_ltp=41.3, call_bid=41.0, call_ask=41.5, call_delta=0.50,
+            put_ltp=40.0, put_bid=39.5, put_ask=40.2, put_delta=-0.50,
+        )
+    ]
+    bars = [{"open": 25295.0, "high": 25305.0, "low": 25290.0, "close": 25300.0, "volume": 10000} for _ in range(45)]
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25300.0,
+        vwap_live=25295.0,
+        prev_close=25280.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-08",
+        chain=chain,
+        contract_map={(25300.0, "CE"): "NIFTY26DEC25300CE", (25300.0, "PE"): "NIFTY26DEC25300PE"},
+        price_history=[25300.0] * 45,
+        volume_history=[10000] * 45,
+        fetched_at=time.time(),
+    )
+    setup = cockpit.analyze_symbol_setup("NIFTY", snapshot=snap, hist_bars=bars)
+    assert setup is not None and setup["effective_dte_days"] >= 0.85
+    assert seen_dtes and all(d == pytest.approx(expected_cal, abs=1e-4) for d in seen_dtes)
+
+    seen_dtes.clear()
+    cockpit.feed.contract_quotes["NIFTY26DEC25300CE"]["ask"] = 41.5
+    cockpit.feed.contract_quotes["NIFTY26DEC25300CE"]["bid"] = 41.0
+    res = cockpit.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=28.0, spot_stop_loss=25250.0, target_option=62.0,
+        thesis="0-DTE calendar-clock Monte Carlo verification setup.",
+    )
+    assert res["status"] == "OPENED_TRADE", res
+    assert seen_dtes and all(d == pytest.approx(expected_cal, abs=1e-4) for d in seen_dtes)
+
+
+def test_trail_and_sl_audit_use_exact_bsm_convexity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from execution.analytics.greeks_gex import FrontierAnalyticsEngine, effective_dte_days
+    from tests.test_ai_trader_system import _FakeFeed, _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    spot, strike, atr_15m, iv, dte = 25300.0, 25300.0, 50.0, 0.16, 0.26
+    prem = position_math.bs_price(spot, strike, dte / 365.0, iv, "CE")
+    greeks = FrontierAnalyticsEngine.calculate_greeks(spot, strike, dte, iv=iv)
+    adv_move = position_math.adverse_option_move_pts(
+        spot=spot, strike=strike, t_years=dte / 365.0, iv=iv, spot_move_pts=atr_15m, option_type="CE",
+    )
+    assert 0.0 < adv_move < atr_15m * abs(greeks.delta_call)
+    assert adv_move <= prem
+
+    # Check broker_execution.compute_trail_context vs cio_helper._calibrate_contract parity
+    dt = datetime(2026, 11, 30, 11, 0, tzinfo=IST)
+    feed = _FakeFeed(universe=["NIFTY"], expiry="2026-12-01")
+    feed.spot_ltps["NIFTY"] = 25800.0
+    feed.fetch_spot_atr_15m = lambda _s, days=5: (25800.0, 45.0)  # type: ignore[method-assign]
+    q = {"bid": 136.0, "ask": 136.5, "ltp": 136.2, "mark": 136.2, "spread_pts": 0.5, "tradingsymbol": "NIFTY26D0125800CE", "strike": 25800.0, "premium": 136.5, "lot_size": 65, "direction": "CE"}
+    feed.contract_quotes["NIFTY26D0125800CE"] = q
+
+    cockpit = _make_test_cockpit(tmp_path, now_dt=dt, feed=feed)
+    eff_dte = effective_dte_days(10)  # matches _FakeFeed.get_symbol_meta dte_days=10
+    cal = cio_helper._calibrate_contract(
+        q, spot=25800.0, spot_sl=25740.0, atr_15m=45.0, dte_days=eff_dte, lots=1, policy=get_trading_policy(),
+    )
+    trail = cockpit.broker.compute_trail_context(
+        {"underlying": "NIFTY", "symbol": "NIFTY26D0125800CE", "direction": "CE", "entry_price": 136.5, "stop_loss": 100.0},
+        mark=136.2,
+        quotes={"NIFTY26D0125800CE": q},
+    )
+    assert trail["gamma_contribution_pts"] <= 0.0  # convexity cushions long-option downside
+    assert trail["option_atr_15m"] == pytest.approx(cal["option_atr_15m"], abs=0.25)
+    assert trail["atr_cushion"] == pytest.approx(cal["atr_cushion"], abs=0.35)
+

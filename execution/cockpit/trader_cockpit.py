@@ -49,7 +49,12 @@ from execution.trade.broker_execution import (  # noqa: E402
     resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
-from execution.analytics.greeks_gex import FrontierAnalyticsEngine, compute_session_vrp, effective_dte_days  # noqa: E402
+from execution.analytics.greeks_gex import (  # noqa: E402
+    FrontierAnalyticsEngine,
+    calendar_session_dte,
+    compute_session_vrp,
+    effective_dte_days,
+)
 from execution.core.regime_router import ivr_label, resolve_ivr_percentile  # noqa: E402
 from execution.data.dhan_feed import DhanFeed  # noqa: E402
 from execution.data.live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
@@ -872,7 +877,7 @@ class TraderCockpit:
         strike = float(contract_info.get("strike") or spot_px)
         ask_px = float(contract_info.get("ask") or contract_info.get("premium") or 1.0)
         lot_sz = int(contract_info.get("lot_size") or snap.lot_size or 1)
-        dte = max(0.02, float(t_days))
+        dte = max(0.005, float(t_days))
 
         valid_cw = float(call_wall) if (call_wall is not None and float(call_wall) > spot_px) else None
         valid_pw = float(put_wall) if (put_wall is not None and float(put_wall) < spot_px) else None
@@ -1491,10 +1496,16 @@ class TraderCockpit:
         raw_dte = t_days if t_days is not None else meta.get("dte_days")
         sess_minutes = self.policy.get_session_minutes(now_ist.date())
         eff_dte = effective_dte_days(raw_dte, now_ist=now_ist, session_minutes=sess_minutes)
+        cal_dte = calendar_session_dte(raw_dte, now_ist=now_ist, session_minutes=sess_minutes)
         delivery_blocked, _ = is_delivery_restricted_stock(sym, expiry, today=now_ist.date())
 
         bars = _snapshot_to_bars(snap, hist_bars=hist_bars)
         coiled_eval = self.coiled.evaluate(sym, bars, vwap_live=snap.vwap_live) if len(bars) >= 42 else None
+        snap_ts = getattr(snap, "bar_timestamps", None) or (
+            [str(b.get("date") or b.get("timestamp") or "") for b in hist_bars]
+            if (hist_bars and len(hist_bars) == len(snap.price_history))
+            else None
+        )
 
         tech = TechnicalLensEngine.analyze_technicals(
             symbol=sym,
@@ -1504,6 +1515,7 @@ class TraderCockpit:
             vwap_override=snap.vwap_live or None,
             high_history=snap.high_history or None,
             low_history=snap.low_history or None,
+            timestamps=snap_ts,
         )
 
         atr_5m = float(coiled_eval.atr_5m if coiled_eval and coiled_eval.atr_5m > 0 else max(tech.atr_5m, snap.spot_price * 0.002))
@@ -1511,7 +1523,7 @@ class TraderCockpit:
             closes=snap.price_history,
             highs=snap.high_history or None,
             lows=snap.low_history or None,
-            timestamps=getattr(snap, "bar_timestamps", None) or None,
+            timestamps=snap_ts,
             period=14,
         )
         if atr_15m <= 0:
@@ -1720,7 +1732,7 @@ class TraderCockpit:
                     call_wall=sensi.call_wall_strike if sensi else None,
                     put_wall=sensi.put_wall_strike if sensi else None,
                     atr_5m=atr_5m,
-                    t_days=eff_dte,
+                    t_days=cal_dte,
                     realized_vol_annual=tech.realized_vol_annual if len(snap.price_history) >= 20 else None,
                     alpha_drift=flow_drift,
                 )
@@ -2658,6 +2670,7 @@ class TraderCockpit:
 
         sess_minutes = self.policy.get_session_minutes(ref_date)
         dte = effective_dte_days(t_days, now_ist=active_now, session_minutes=sess_minutes)
+        cal_dte = calendar_session_dte(t_days, now_ist=active_now, session_minutes=sess_minutes)
         real_spot = live_spot
         vwap_val = real_spot
         rv_daily: Optional[float] = None
@@ -2667,12 +2680,19 @@ class TraderCockpit:
             try:
                 hist_bars = self.feed.fetch_historical_5m_bars(sym, days=2, use_cache=True) or []
                 if len(hist_bars) >= 12:
-                    closes = [float(b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
-                    highs = [float(b.get("high") or b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
-                    lows = [float(b.get("low") or b.get("close") or 0.0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
-                    vols = [int(b.get("volume") or 0) for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    valid_bars = [b for b in hist_bars if float(b.get("close") or 0.0) > 0]
+                    closes = [float(b.get("close") or 0.0) for b in valid_bars]
+                    highs = [float(b.get("high") or b.get("close") or 0.0) for b in valid_bars]
+                    lows = [float(b.get("low") or b.get("close") or 0.0) for b in valid_bars]
+                    vols = [int(b.get("volume") or 0) for b in valid_bars]
+                    bar_ts = [str(b.get("date") or b.get("timestamp") or "") for b in valid_bars]
                     if len(closes) >= 12:
-                        atr_5m_hist, rv_ann = TechnicalLensEngine.calculate_atr_and_vol(closes, highs, lows)
+                        atr_5m_hist, rv_ann = TechnicalLensEngine.calculate_atr_and_vol(
+                            closes,
+                            highs,
+                            lows,
+                            timestamps=bar_ts if any(bar_ts) else None,
+                        )
                         atr_15m_hist = round(atr_5m_hist * math.sqrt(3.0), 2) if atr_5m_hist > 0 else 0.0
                         if rv_ann > 0.04:
                             rv_daily = round(max(0.0025, rv_ann / math.sqrt(252.0)), 6)
@@ -2756,7 +2776,7 @@ class TraderCockpit:
                     spot=sim_spot,
                     strike=strike_val,
                     option_type=d_upper,
-                    days_to_expiry=dte,
+                    days_to_expiry=cal_dte,
                     entry_premium=exec_px,
                     vwap=sim_vwap,
                     daily_vol=rv_daily,

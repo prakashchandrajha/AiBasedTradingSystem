@@ -24,6 +24,7 @@ except Exception:  # pragma: no cover
     IST = timezone.utc
 
 from execution.analytics.greeks_gex import FrontierAnalyticsEngine, effective_dte_days
+from execution.analytics.position_math import adverse_option_move_pts
 from execution.data.live_kite_feed import LiveKiteFeed
 from execution.trade.paper_ledger import AIPaperLedger
 from execution.analytics.technical_lens import TechnicalLensEngine
@@ -242,7 +243,16 @@ class BaseExecutionBroker(ABC):
         strike_long = parse_option_strike(long_sym)
 
         if spot_px <= 0 or strike_long <= 0:
-            return {"delta_abs": 0.20 if short_sym else 0.50, "gamma": 0.0, "iv_long": 0.0}
+            return {
+                "delta_abs": 0.20 if short_sym else 0.50,
+                "gamma": 0.0,
+                "iv_long": 0.0,
+                "strike_long": strike_long,
+                "strike_short": None,
+                "iv_short": 0.0,
+                "dte_days": 2.0,
+                "opt_type": opt_type,
+            }
 
         dte_days = effective_dte_days(2.0)
         if hasattr(self.feed, "get_symbol_meta"):
@@ -293,13 +303,32 @@ class BaseExecutionBroker(ABC):
                     "delta_abs": round(max(0.05, min(0.95, abs(delta_long - delta_short))), 3),
                     "gamma": float(greeks_long.gamma - greeks_short.gamma),
                     "iv_long": float(iv_long),
+                    "strike_long": strike_long,
+                    "strike_short": strike_short,
+                    "iv_short": float(iv_short),
+                    "dte_days": float(dte_days),
+                    "opt_type": opt_type,
                 }
-            return {"delta_abs": 0.20, "gamma": 0.0, "iv_long": float(iv_long)}
+            return {
+                "delta_abs": 0.20,
+                "gamma": 0.0,
+                "iv_long": float(iv_long),
+                "strike_long": strike_long,
+                "strike_short": None,
+                "iv_short": 0.0,
+                "dte_days": float(dte_days),
+                "opt_type": opt_type,
+            }
 
         return {
             "delta_abs": round(max(0.15, min(0.95, delta_long)), 3),
             "gamma": float(greeks_long.gamma),
             "iv_long": float(iv_long),
+            "strike_long": strike_long,
+            "strike_short": None,
+            "iv_short": 0.0,
+            "dte_days": float(dte_days),
+            "opt_type": opt_type,
         }
 
     def _estimate_effective_delta(
@@ -350,11 +379,19 @@ class BaseExecutionBroker(ABC):
         gamma_term = 0.0
 
         if atr_15m > 0:
-            # Second-order term. Only for a single leg: a vertical's net gamma is small and of
-            # either sign, and its debit is already the bound on loss.
-            if short_sym is None:
-                gamma_term = 0.5 * abs(gamma_eff) * atr_15m * atr_15m
-            option_atr_15m = round(max(spread_width, atr_15m * delta_eff + gamma_term), 2)
+            opt_move = adverse_option_move_pts(
+                spot=spot_px,
+                strike=float(greeks_ctx.get("strike_long") or 0.0),
+                t_years=max(0.02, float(greeks_ctx.get("dte_days") or 2.0)) / 365.0,
+                iv=float(greeks_ctx.get("iv_long") or 0.0),
+                spot_move_pts=atr_15m,
+                option_type=str(greeks_ctx.get("opt_type") or "CE"),
+                delta_fallback=delta_eff,
+                short_strike=greeks_ctx.get("strike_short"),
+                short_iv=greeks_ctx.get("iv_short"),
+            )
+            gamma_term = opt_move - (atr_15m * delta_eff)
+            option_atr_15m = round(max(spread_width, opt_move), 2)
         else:
             option_atr_15m = round(max(spread_width, entry_px * 0.05), 2)
 

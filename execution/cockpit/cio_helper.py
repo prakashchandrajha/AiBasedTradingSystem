@@ -35,6 +35,7 @@ from execution.trade.paper_ledger import AIPaperLedger  # noqa: E402
 import execution.data.screener_bridge as screener_bridge  # noqa: E402
 import execution.core.trading_calendar as trading_calendar  # noqa: E402
 from execution.analytics.position_math import (  # noqa: E402
+    adverse_option_move_pts,
     estimate_spread_margin_inr,
     one_sigma_option_move_pts,
     spot_sigma_15m_from_atr,
@@ -379,6 +380,7 @@ def _compute_sl_cushion_and_viability(
     direction: str,
     policy: Any,
     max_loss_frac: float = 0.65,
+    option_atr_15m_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Shared SL/ATR cushion/risk math aligned deterministically with broker_execution.compute_trail_context."""
     atr_mult = float(getattr(policy, "atr_trail_multiple", 1.25))
@@ -386,7 +388,12 @@ def _compute_sl_cushion_and_viability(
     is_ce = direction.upper() == "CE"
     spot_sl_valid = (spot_sl < spot) if (spot > 0 and is_ce) else ((spot_sl > spot) if spot > 0 else True)
 
-    opt_atr_15m = round(max(spread_w, atr_15m * delta_eff), 2) if atr_15m > 0 else round(max(spread_w, entry_px * 0.05), 2)
+    if option_atr_15m_override is not None and option_atr_15m_override > 0:
+        opt_atr_15m = round(max(spread_w, float(option_atr_15m_override)), 2)
+    elif atr_15m > 0:
+        opt_atr_15m = round(max(spread_w, atr_15m * delta_eff), 2)
+    else:
+        opt_atr_15m = round(max(spread_w, entry_px * 0.05), 2)
     atr_cushion = round(max(atr_mult * opt_atr_15m, spread_mult * spread_w), 2)
     delta_sl_pts = round(delta_eff * abs(spot - spot_sl), 2) if spot_sl_valid else 0.0
     required_room = max(atr_cushion, delta_sl_pts)
@@ -444,6 +451,19 @@ def _calibrate_contract(
         if 0.01 <= bs_delta <= 0.99:
             delta_abs = round(max(0.15, min(0.95, bs_delta)), 3)
 
+    exact_opt_atr = (
+        adverse_option_move_pts(
+            spot=spot,
+            strike=strike_val,
+            t_years=eff_dte / 365.0,
+            iv=solved_iv,
+            spot_move_pts=atr_15m,
+            option_type=direction,
+            delta_fallback=delta_abs,
+        )
+        if atr_15m > 0
+        else None
+    )
     m = _compute_sl_cushion_and_viability(
         entry_px=entry_ask,
         spread_w=spread_w,
@@ -456,6 +476,7 @@ def _calibrate_contract(
         direction=direction,
         policy=policy,
         max_loss_frac=0.65,
+        option_atr_15m_override=exact_opt_atr,
     )
     # One-sigma premium swing (delta + gamma). A stop closer than half of this is inside noise:
     # `authorize_entry` rejects it (STOP_INSIDE_OPTION_NOISE), so size the stop from this number.
@@ -542,6 +563,21 @@ def _calibrate_vertical_spread(
     short_spread = float(spread_hint.get("short_spread_pts") or 0.0)
     spread_w = round(long_spread + short_spread, 2)
 
+    exact_spread_atr = (
+        adverse_option_move_pts(
+            spot=spot,
+            strike=long_strike,
+            t_years=dte / 365.0,
+            iv=iv_long,
+            spot_move_pts=atr_15m,
+            option_type=opt_t,
+            delta_fallback=net_delta,
+            short_strike=short_strike,
+            short_iv=iv_short,
+        )
+        if atr_15m > 0
+        else None
+    )
     m = _compute_sl_cushion_and_viability(
         entry_px=net_debit,
         spread_w=spread_w,
@@ -554,6 +590,7 @@ def _calibrate_vertical_spread(
         direction=direction,
         policy=policy,
         max_loss_frac=0.70,
+        option_atr_15m_override=exact_spread_atr,
     )
     qty = int(lots) * int(lot_size)
     fric_4leg = AIPaperLedger.calculate_vertical_spread_friction(

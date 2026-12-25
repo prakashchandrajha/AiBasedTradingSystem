@@ -291,6 +291,7 @@ class _FakeNseMcp:
 def _patch_runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(trader_cockpit, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(trader_cockpit, "BRIEFING_CACHE_PATH", tmp_path / "cockpit_briefing.json")
+    monkeypatch.setattr(trader_cockpit, "DHAN_DEPTH_STREAM_PATH", tmp_path / "dhan_depth_stream.json")
     monkeypatch.setattr(trader_cockpit, "MORNING_PREP_PATH", tmp_path / "morning_prep.json")
     monkeypatch.setattr(trader_cockpit, "NSE_MOVERS_CACHE_PATH", tmp_path / "nse_movers_cache.json")
     monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")

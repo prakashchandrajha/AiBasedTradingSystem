@@ -277,6 +277,8 @@ class DhanFeed:
         self._oc_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
         self._bars_cache: Dict[Tuple[str, int], Tuple[float, List[Dict[str, Any]]]] = {}
         self._depth20_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._movers_cache: Dict[Tuple[Any, ...], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._news_cache: Dict[Tuple[Any, ...], Tuple[float, List[Dict[str, Any]]]] = {}
 
         self._fno_index: Optional[Dict[Tuple[Any, ...], Tuple[str, str]]] = None
         self._eq_index: Dict[str, Tuple[str, str]] = {}
@@ -1000,22 +1002,41 @@ class DhanFeed:
         """Fetch Dhan Pro Market Movers (/v2/data/marketmovers), fail-safe empty list."""
         if not self.is_configured():
             return []
+        seg = str(exchange_segment).upper()
+        inst_list = [str(instrument).upper()] if isinstance(instrument, str) else [str(x).upper() for x in instrument]
+        cat = str(category).upper()
+        lim = max(1, min(100, int(limit)))
+        univ = str(universe).upper() if (universe and inst_list == ["EQUITY"]) else ""
+        exp_s = str(expiry) if expiry else ""
+        ttl = max(0.0, float(cache_ttl_s))
+        ck = (seg, tuple(inst_list), cat, univ, lim, exp_s)
+        if ttl > 0.0:
+            now = time.time()
+            with self._lock:
+                hit = self._movers_cache.get(ck)
+                if hit and (now - hit[0]) <= ttl:
+                    return [dict(r) if isinstance(r, dict) else r for r in hit[1]]
+
         payload: Dict[str, Any] = {
-            "exchangeSegment": str(exchange_segment).upper(),
-            "instrument": [str(instrument).upper()] if isinstance(instrument, str) else list(instrument),
-            "category": str(category).upper(),
-            "limit": max(1, min(100, int(limit))),
+            "exchangeSegment": seg,
+            "instrument": inst_list,
+            "category": cat,
+            "limit": lim,
         }
-        if universe and str(instrument).upper() == "EQUITY":
-            payload["universe"] = str(universe).upper()
-        if expiry:
-            payload["expiry"] = str(expiry)
+        if univ:
+            payload["universe"] = univ
+        if exp_s:
+            payload["expiry"] = exp_s
         resp = self._request("POST", "/data/marketmovers", payload)
         if not resp.get("ok"):
             return []
         body = resp.get("body") or {}
         rows = body.get("data") if isinstance(body, dict) else []
-        return list(rows) if isinstance(rows, list) else []
+        out = [dict(r) if isinstance(r, dict) else r for r in rows] if isinstance(rows, list) else []
+        if ttl > 0.0:
+            with self._lock:
+                self._movers_cache[ck] = (time.time(), [dict(r) if isinstance(r, dict) else r for r in out])
+        return out
 
     def fetch_news_headlines(
         self,
@@ -1023,17 +1044,30 @@ class DhanFeed:
         categories: Sequence[str] = ("EQUITY_MARKETS", "INDIAN_ECONOMY", "GLOBAL_ECONOMY", "COMPANIES"),
         limit: int = 10,
         stock_security_ids: Optional[Sequence[str]] = None,
+        cache_ttl_s: float = 120.0,
     ) -> List[Dict[str, Any]]:
         """Fetch latest Dhan Pro News Headlines (/v2/data/newsheadline), fail-safe empty list."""
         if not self.is_configured():
             return []
+        cats = tuple(str(c).upper() for c in (categories or ("ALL",)))
+        lim = max(1, min(50, int(limit)))
+        sids = tuple(str(s) for s in (stock_security_ids or ()))
+        ttl = max(0.0, float(cache_ttl_s))
+        ck = (cats, lim, sids)
+        if ttl > 0.0:
+            now = time.time()
+            with self._lock:
+                hit = self._news_cache.get(ck)
+                if hit and (now - hit[0]) <= ttl:
+                    return [dict(r) if isinstance(r, dict) else r for r in hit[1]]
+
         sessions = self._iter_sessions()
         cid = str(sessions[0]["client_id"]) if sessions else ""
         payload: Dict[str, Any] = {
             "dhanClientId": cid,
-            "categories": [str(c).upper() for c in (categories or ("ALL",))],
-            "limit": max(1, min(50, int(limit))),
-            "stockList": list(stock_security_ids or []),
+            "categories": list(cats),
+            "limit": lim,
+            "stockList": list(sids),
         }
         resp = self._request("POST", "/data/newsheadline", payload)
         if not resp.get("ok"):
@@ -1041,7 +1075,11 @@ class DhanFeed:
         body = resp.get("body") or {}
         data = self._unwrap_data_dict(resp) if isinstance(body, dict) else {}
         latest = data.get("latestNews") or data.get("nextNews") or []
-        return list(latest) if isinstance(latest, list) else []
+        out = [dict(r) if isinstance(r, dict) else r for r in latest] if isinstance(latest, list) else []
+        if ttl > 0.0:
+            with self._lock:
+                self._news_cache[ck] = (time.time(), [dict(r) if isinstance(r, dict) else r for r in out])
+        return out
 
     def fetch_spot_and_option_chain_readonly(
         self,

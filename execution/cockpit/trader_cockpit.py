@@ -58,7 +58,8 @@ from execution.analytics.greeks_gex import (  # noqa: E402
     effective_dte_days,
 )
 from execution.core.regime_router import ivr_label, resolve_ivr_percentile  # noqa: E402
-from execution.data.dhan_feed import DhanFeed  # noqa: E402
+from execution.data.dhan_feed import DhanFeed, summarize_depth_20  # noqa: E402
+from execution.analytics.microstructure import compute_book_features  # noqa: E402
 from execution.data.live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
 from execution.trade.paper_ledger import AIPaperLedger  # noqa: E402
 from execution.analytics.position_math import (  # noqa: E402
@@ -84,6 +85,7 @@ from modules.varuma.engine import NseOfficialMcpClient, VarumaEngine  # noqa: E4
 INDEX_UNDERLYINGS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"})
 
 BRIEFING_CACHE_PATH = RUNTIME_DIR / "cockpit_briefing.json"
+DHAN_DEPTH_STREAM_PATH = RUNTIME_DIR / "dhan_depth_stream.json"
 MORNING_PREP_PATH = RUNTIME_DIR / "morning_prep.json"
 NSE_MOVERS_CACHE_PATH = RUNTIME_DIR / "nse_movers_cache.json"
 ALERTS_LOG_PATH = RUNTIME_DIR / "alerts.jsonl"
@@ -94,30 +96,127 @@ _FLOW_HIST_LOCK = threading.RLock()
 _ALERTS_LOCK = threading.RLock()
 
 
+def _level_qty(lvl: Any) -> float:
+    if isinstance(lvl, dict):
+        return float(lvl.get("quantity") or lvl.get("qty") or 0.0)
+    if isinstance(lvl, (tuple, list)) and len(lvl) >= 2:
+        return float(lvl[1] or 0.0)
+    return 0.0
+
+
 def _compute_depth_imbalance(depth_snap: Optional[Dict[str, Any]]) -> Optional[float]:
     """Computes decay-weighted L2 bid/ask imbalance in [-1, +1] from 20-level or 5-level depth."""
     if not isinstance(depth_snap, dict):
         return None
-    if depth_snap.get("imbalance") is not None and not (depth_snap.get("bids") or depth_snap.get("asks")):
-        try:
-            return round(max(-1.0, min(1.0, float(depth_snap["imbalance"]))), 4)
-        except (TypeError, ValueError):
-            return None
     bids = list(depth_snap.get("bids") or [])
     asks = list(depth_snap.get("asks") or [])
     if not bids and not asks:
+        for key in ("imbalance", "l2_decay_imb_20", "l2_imb_20", "l2_imb_5"):
+            if depth_snap.get(key) is not None:
+                try:
+                    return round(max(-1.0, min(1.0, float(depth_snap[key]))), 4)
+                except (TypeError, ValueError):
+                    return None
         return None
     w_bid = 0.0
     w_ask = 0.0
     for idx, wt in enumerate(_DEPTH_DECAY_WEIGHTS):
         if idx < len(bids):
-            w_bid += wt * float(bids[idx].get("quantity") or bids[idx].get("qty") or 0.0)
+            w_bid += wt * _level_qty(bids[idx])
         if idx < len(asks):
-            w_ask += wt * float(asks[idx].get("quantity") or asks[idx].get("qty") or 0.0)
+            w_ask += wt * _level_qty(asks[idx])
     denom = w_bid + w_ask
     if denom <= 0.0:
         return None
     return round(max(-1.0, min(1.0, (w_bid - w_ask) / denom)), 4)
+
+
+def publish_depth_stream_snapshot(
+    depth_stream: Any,
+    *,
+    symbols: Sequence[str] = ("NIFTY", "BANKNIFTY", "FINNIFTY"),
+    prev_books: Optional[Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]], float]]] = None,
+    path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist fresh DhanDepthStream CKS OFI, L2 20-depth summary, and spoof metrics to disk."""
+    if depth_stream is None or not hasattr(depth_stream, "get_latest"):
+        return None
+    ref = float(now_ts if now_ts is not None else time.time())
+    sym_entries: Dict[str, Any] = {}
+    for sym in symbols:
+        lbl = str(sym or "").upper().strip()
+        if not lbl:
+            continue
+        res = depth_stream.get_latest(lbl, now_ts=ref)
+        frame = res.get("frame") if isinstance(res, dict) else None
+        if not isinstance(res, dict) or res.get("stale") or not isinstance(frame, dict):
+            continue
+        raw_bids = [(float(px), int(qty)) for px, qty in (frame.get("bids") or []) if float(px) > 0 and int(qty) > 0]
+        raw_asks = [(float(px), int(qty)) for px, qty in (frame.get("asks") or []) if float(px) > 0 and int(qty) > 0]
+        if not raw_bids and not raw_asks:
+            continue
+        bids_d = [{"price": px, "quantity": qty} for px, qty in raw_bids]
+        asks_d = [{"price": px, "quantity": qty} for px, qty in raw_asks]
+        d20 = summarize_depth_20(bids_d, asks_d)
+        d20["fetched_at"] = float(frame.get("ts") or ref)
+        d20["source"] = "dhan_depth_stream"
+        imb = _compute_depth_imbalance(d20)
+        ofi = frame.get("ofi") if isinstance(frame.get("ofi"), dict) else {}
+
+        prev_b: Optional[List[Tuple[float, int]]] = None
+        prev_a: Optional[List[Tuple[float, int]]] = None
+        frame_ts = float(frame.get("ts") or ref)
+        if prev_books is not None:
+            cached_prev = prev_books.get(lbl)
+            if cached_prev is not None:
+                prev_b, prev_a, prev_ts = cached_prev
+                if frame_ts <= prev_ts:
+                    prev_b, prev_a = None, None
+            if cached_prev is None or frame_ts > cached_prev[2]:
+                prev_books[lbl] = (raw_bids, raw_asks, frame_ts)
+
+        book_feats = compute_book_features(raw_bids, raw_asks, prev_bids=prev_b, prev_asks=prev_a)
+        sym_entries[lbl] = {
+            "ts": frame_ts,
+            "age_s": res.get("age_s"),
+            "dhan_fut_depth_imb": imb,
+            "cks_ofi_norm": round(float(ofi.get("ofi_norm") or 0.0), 4),
+            "cks_ofi_weighted": round(float(ofi.get("ofi_weighted") or 0.0), 2),
+            "pulled_bid_ratio": book_feats.get("pulled_bid_ratio"),
+            "pulled_ask_ratio": book_feats.get("pulled_ask_ratio"),
+            "iceberg_reload_score": book_feats.get("iceberg_reload_score"),
+            "depth_20": d20,
+        }
+    if not sym_entries:
+        return None
+    payload = {"updated_ts": ref, "symbols": sym_entries}
+    _atomic_write_json(path or DHAN_DEPTH_STREAM_PATH, payload)
+    return payload
+
+
+def load_fresh_depth_stream_entry(
+    symbol: str = "NIFTY",
+    *,
+    max_age_s: float = 12.0,
+    path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load non-stale continuous DhanDepthStream entry from runtime JSON if active."""
+    data = _read_json_safe(path or DHAN_DEPTH_STREAM_PATH)
+    if not isinstance(data, dict):
+        return None
+    ref = float(now_ts if now_ts is not None else time.time())
+    updated_ts = float(data.get("updated_ts") or 0.0)
+    if updated_ts <= 0.0 or (ref - updated_ts) > max(1.0, float(max_age_s)):
+        return None
+    entry = (data.get("symbols") or {}).get(str(symbol or "").upper().strip())
+    if not isinstance(entry, dict):
+        return None
+    frame_ts = float(entry.get("ts") or 0.0)
+    if frame_ts <= 0.0 or (ref - frame_ts) > max(1.0, float(max_age_s)):
+        return None
+    return entry
 
 
 def _update_flow_history_and_deltas(
@@ -1111,34 +1210,57 @@ class TraderCockpit:
             return None
 
     def _fetch_dhan_pro_movers(self, limit: int = 5) -> Dict[str, List[Dict[str, Any]]]:
-        """Fetches cached Dhan Pro F&O gainers/losers turnover leaders (never raises)."""
+        """Fetches cached Dhan Pro F&O price/OI movers concurrently (never raises)."""
         if self.dhan_feed is None or not hasattr(self.dhan_feed, "fetch_market_movers"):
             return {}
         try:
-            gainers = self.dhan_feed.fetch_market_movers(
-                category="PRICE_GAINERS", universe="FNO_STOCKS", limit=limit
-            ) or []
-            losers = self.dhan_feed.fetch_market_movers(
-                category="PRICE_LOSERS", universe="FNO_STOCKS", limit=limit
-            ) or []
+            def _pull(cat: str) -> List[Dict[str, Any]]:
+                try:
+                    rows = self.dhan_feed.fetch_market_movers(
+                        category=cat, universe="FNO_STOCKS", limit=limit
+                    )
+                    return list(rows) if rows else []
+                except Exception:
+                    return []
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fg = pool.submit(_pull, "PRICE_GAINERS")
+                fl = pool.submit(_pull, "PRICE_LOSERS")
+                foi = pool.submit(_pull, "OI_GAINERS")
+                gainers = fg.result(timeout=5.0)
+                losers = fl.result(timeout=5.0)
+                oi_raw = foi.result(timeout=5.0)
 
             def _fmt(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-                return [
-                    {
+                out_rows: List[Dict[str, Any]] = []
+                for m in rows[:limit]:
+                    if not m.get("tradingSymbol"):
+                        continue
+                    item: Dict[str, Any] = {
                         "symbol": m.get("tradingSymbol"),
                         "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
                         "ltp": m.get("ltp"),
                         "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
                     }
-                    for m in rows[:limit]
-                    if m.get("tradingSymbol")
-                ]
+                    oi_val = m.get("oiChangePercent") if m.get("oiChangePercent") is not None else m.get("oiChange")
+                    if oi_val is not None:
+                        item["oi_chg"] = round(float(oi_val), 2)
+                    out_rows.append(item)
+                return out_rows
 
             g_fmt = _fmt(gainers)
             l_fmt = _fmt(losers)
-            if not g_fmt and not l_fmt:
+            oi_has_fields = any(
+                k in r for r in oi_raw if isinstance(r, dict)
+                for k in ("oiChange", "openInterest", "oiChangePercent")
+            )
+            oi_fmt = _fmt(oi_raw) if (oi_raw and (oi_has_fields or (oi_raw != losers and oi_raw != gainers))) else []
+            if not g_fmt and not l_fmt and not oi_fmt:
                 return {}
-            return {"gainers": g_fmt, "losers": l_fmt}
+            res: Dict[str, List[Dict[str, Any]]] = {"gainers": g_fmt, "losers": l_fmt}
+            if oi_fmt:
+                res["oi_gainers"] = oi_fmt
+            return res
         except Exception:
             return {}
 
@@ -2082,23 +2204,38 @@ class TraderCockpit:
             pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp") or 0.0
         )
         fut_depth_imb: Optional[float] = None
+        dhan_fut_cks_ofi: Optional[float] = None
+        dhan_fut_spoof_bid: Optional[float] = None
+        dhan_fut_spoof_ask: Optional[float] = None
+        dhan_depth_source: Optional[str] = None
         dhan_ofi_status = "OFI_OFFLINE"
         if (
             self.dhan_feed is not None
             and clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED")
-            and hasattr(self.dhan_feed, "fetch_depth_20_snapshot")
-            and hasattr(self.dhan_feed, "resolve_index_future_id")
         ):
-            try:
-                fut_info = self.dhan_feed.resolve_index_future_id("NIFTY")
-                if fut_info:
-                    d20 = self.dhan_feed.fetch_depth_20_snapshot("NIFTY", timeout_s=1.5, cache_ttl_s=4.0)
-                    fut_depth_imb = _compute_depth_imbalance(d20)
-                    if fut_depth_imb is not None:
-                        dhan_ofi_status = "OK"
-            except Exception:
-                fut_depth_imb = None
-                dhan_ofi_status = "OFI_OFFLINE"
+            stream_entry = load_fresh_depth_stream_entry("NIFTY", max_age_s=12.0)
+            if stream_entry is not None and stream_entry.get("dhan_fut_depth_imb") is not None:
+                fut_depth_imb = float(stream_entry["dhan_fut_depth_imb"])
+                dhan_fut_cks_ofi = stream_entry.get("cks_ofi_norm")
+                dhan_fut_spoof_bid = stream_entry.get("pulled_bid_ratio")
+                dhan_fut_spoof_ask = stream_entry.get("pulled_ask_ratio")
+                dhan_depth_source = "stream_20"
+                dhan_ofi_status = "OK"
+            elif (
+                hasattr(self.dhan_feed, "fetch_depth_20_snapshot")
+                and hasattr(self.dhan_feed, "resolve_index_future_id")
+            ):
+                try:
+                    fut_info = self.dhan_feed.resolve_index_future_id("NIFTY")
+                    if fut_info:
+                        d20 = self.dhan_feed.fetch_depth_20_snapshot("NIFTY", timeout_s=1.5, cache_ttl_s=4.0)
+                        fut_depth_imb = _compute_depth_imbalance(d20)
+                        if fut_depth_imb is not None:
+                            dhan_depth_source = "ws_snapshot"
+                            dhan_ofi_status = "OK"
+                except Exception:
+                    fut_depth_imb = None
+                    dhan_ofi_status = "OFI_OFFLINE"
 
         flow_acc = _update_flow_history_and_deltas(
             now_ts=time.time(),
@@ -2235,6 +2372,10 @@ class TraderCockpit:
                 "nifty_fut_ofi_z": eff_ofi_z,
                 "dhan_fut_depth_imb": fut_depth_imb,
                 "dhan_fut_ofi_z": flow_acc.get("dhan_fut_ofi_z"),
+                "dhan_fut_cks_ofi": dhan_fut_cks_ofi,
+                "dhan_fut_spoof_bid": dhan_fut_spoof_bid,
+                "dhan_fut_spoof_ask": dhan_fut_spoof_ask,
+                "dhan_depth_source": dhan_depth_source,
                 "dhan_ofi_status": dhan_ofi_status,
                 "nifty_aggressor_imb_z": nifty_tide.get("aggressor_imb_z"),
                 "nifty_basis": nifty_tide.get("basis"),
@@ -2324,14 +2465,26 @@ class TraderCockpit:
         dhan_ready = bool(self.dhan_feed is not None and self.dhan_feed.is_configured())
         need_nse = bool(query_nse_mcp and sym not in INDEX_UNDERLYINGS)
         need_depth = bool(dhan_ready and include_dhan_depth)
+        stream_d20: Optional[Dict[str, Any]] = None
+        if need_depth and sym in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+            stream_entry = load_fresh_depth_stream_entry(sym, max_age_s=12.0)
+            if isinstance(stream_entry, dict) and isinstance(stream_entry.get("depth_20"), dict):
+                stream_d20 = dict(stream_entry["depth_20"])
+                if stream_entry.get("cks_ofi_norm") is not None:
+                    stream_d20["cks_ofi_norm"] = stream_entry.get("cks_ofi_norm")
+                if stream_entry.get("pulled_bid_ratio") is not None:
+                    stream_d20["pulled_bid_ratio"] = stream_entry.get("pulled_bid_ratio")
+                if stream_entry.get("pulled_ask_ratio") is not None:
+                    stream_d20["pulled_ask_ratio"] = stream_entry.get("pulled_ask_ratio")
 
         # Overlap independent network I/O (parallel NSE stock queries + Dhan 20-depth WS)
         # with primary Kite bar/chain fetch + CUDA MC setup evaluation.
-        side_pool = ThreadPoolExecutor(max_workers=2) if (need_nse or need_depth) else None
+        need_ws_depth = bool(need_depth and stream_d20 is None and self.dhan_feed is not None)
+        side_pool = ThreadPoolExecutor(max_workers=2) if (need_nse or need_ws_depth) else None
         nse_fut = side_pool.submit(self._fetch_nse_deep_context, sym) if (side_pool and need_nse) else None
         depth_fut = (
             side_pool.submit(self.dhan_feed.fetch_depth_20_snapshot, sym, timeout_s=2.0)
-            if (side_pool and need_depth and self.dhan_feed is not None)
+            if (side_pool and need_ws_depth and self.dhan_feed is not None)
             else None
         )
 
@@ -2350,7 +2503,7 @@ class TraderCockpit:
             )
 
             dhan_meta: Optional[Dict[str, Any]] = None
-            depth_20: Optional[Dict[str, Any]] = None
+            depth_20: Optional[Dict[str, Any]] = stream_d20
             data_source = "kite"
             cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
             b_gen = cached_b.get("six_generals") or {}
@@ -3393,11 +3546,13 @@ class TraderCockpit:
         ad_tag = f" d15={ad_d15:+.2f}" if ad_d15 is not None else ""
         ofi_val = dm.get("nifty_fut_ofi_z")
         fut_imb = dm.get("dhan_fut_depth_imb")
+        cks_val = dm.get("dhan_fut_cks_ofi")
         ofi_s = f" | FutOFI={ofi_val}" if ofi_val is not None else ""
         fimb_s = f" FutImb={fut_imb:+.2f}" if fut_imb is not None else ""
+        cks_s = f" CKS={cks_val:+.2f}" if cks_val is not None else ""
         lines = [
             f"=== TRADER BRIEFING ({s['hhmm_ist']} IST | {s['phase']} | EOD={s['eod_square_off_hhmm']}) ===",
-            f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']}{ad_tag}){ofi_s}{fimb_s}",
+            f"Macro: Nifty {dm['nifty_ltp']} | BNF {dm['banknifty_ltp']} | VIX {dm['india_vix']} | Regime {dm['macro_regime']} | Breadth {mb['advances']}A/{mb['declines']}D (AD={mb['ad_ratio']}{ad_tag}){ofi_s}{fimb_s}{cks_s}",
             f"Book: Open={ps['open_count']} | Unrealized=₹{ps['unrealized_pnl']} | Today Realized=₹{ps['today_realized_pnl']} | Triggers={ps['active_triggers']} | Alerts={ps['unread_alerts']}",
         ]
         gen = b.get("six_generals") or {}
@@ -3497,9 +3652,17 @@ class TraderCockpit:
             if enr.get("oi_change_hydrated"):
                 d_parts.append(f"HydratedOI={enr['oi_change_hydrated']}")
             if d20:
+                cks_s = f" CKS={d20['cks_ofi_norm']:+.2f}" if d20.get("cks_ofi_norm") is not None else ""
+                pb = d20.get("pulled_bid_ratio")
+                pa = d20.get("pulled_ask_ratio")
+                spoof_s = (
+                    f" PullB={pb:.2f}/A={pa:.2f}"
+                    if (pb is not None and pa is not None and (float(pb) >= 0.45 or float(pa) >= 0.45))
+                    else ""
+                )
                 d_parts.append(
                     f"Depth20: Imb20={d20.get('l2_imb_20')} (Top5={d20.get('l2_imb_5')}) "
-                    f"Bid20={d20.get('bid_qty20')} Ask20={d20.get('ask_qty20')}"
+                    f"Bid20={d20.get('bid_qty20')} Ask20={d20.get('ask_qty20')}{cks_s}{spoof_s}"
                 )
                 dbw = d20.get("deep_bid_wall") or {}
                 daw = d20.get("deep_ask_wall") or {}

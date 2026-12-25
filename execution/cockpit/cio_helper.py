@@ -900,6 +900,8 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         ofi = f"Imb:{dm.get('dhan_fut_depth_imb'):+.2f}(Dhan)"
     else:
         ofi = dm.get("dhan_ofi_status") or "OFI_OFFLINE"
+    if dm.get("dhan_fut_cks_ofi") is not None and ofi != "OFI_OFFLINE":
+        ofi = f"{ofi}/CKS:{float(dm['dhan_fut_cks_ofi']):+.2f}"
     gen_d15 = gen.get("delta_15m_pct")
     gen_turn_s = f" d15={gen_d15:+.2f}%({gen.get('turning')})" if gen_d15 is not None else ""
     sec_str = " | ".join(f"{k}:{v['avg_chg_pct']:+}%(₹{v['turnover_cr']:.0f}Cr)" for k, v in secs.items())
@@ -915,11 +917,16 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
     dm_movers = rep.get("dhan_movers") or {}
     g_list = dm_movers.get("gainers") or []
     l_list = dm_movers.get("losers") or []
+    oi_list = dm_movers.get("oi_gainers") or []
     t_list = rep.get("top_turnover") or []
-    if g_list or l_list:
+    if g_list or l_list or oi_list:
         g_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in g_list[:3])
         l_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in l_list[:3])
-        lines.append(f"ProMovers: +[{g_s or '-'}] | -[{l_s or '-'}]")
+        oi_tag = ""
+        if oi_list:
+            oi_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}%)" for x in oi_list[:3])
+            oi_tag = f" | OI+[{oi_s}]"
+        lines.append(f"ProMovers: +[{g_s or '-'}] | -[{l_s or '-'}]{oi_tag}")
     elif t_list:
         t_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in t_list[:4])
         lines.append(f"TopTurn: {t_s}")

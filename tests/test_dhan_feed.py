@@ -586,3 +586,160 @@ def test_dhan_session_retry_on_invalid_token_fundlimit_and_holiday_dte(
     assert pol.max_single_trade_risk_inr == 2500.0
     assert pol.live_broker == "dhan"
     assert pol.guardian_auto_trail_enabled is True
+
+
+def test_dhan_pro_movers_and_news_ttl_caching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed = DhanFeed(client_id="cid1", access_token="tok1", scrip_cache_path=tmp_path / "scrips.csv")
+    calls: List[str] = []
+
+    def _fake_req(method: str, path: str, payload: Any = None, **_k: Any) -> Dict[str, Any]:
+        calls.append(f"{method}:{path}:{(payload or {}).get('category', '')}")
+        if path == "/data/marketmovers":
+            return {
+                "ok": True,
+                "body": {
+                    "data": [
+                        {
+                            "tradingSymbol": "BEL",
+                            "changePercent": 3.4,
+                            "ltp": 312.5,
+                            "tradedValue": 9e8,
+                            "oiChange": 14.2,
+                        }
+                    ]
+                },
+            }
+        return {
+            "ok": True,
+            "body": {"data": {"latestNews": [{"headline": "BEL wins defence order", "stock": "BEL"}]}},
+        }
+
+    monkeypatch.setattr(feed, "_request", _fake_req)
+    monkeypatch.setattr(feed, "is_configured", lambda **_k: True)
+
+    m1 = feed.fetch_market_movers(category="OI_GAINERS", cache_ttl_s=45.0)
+    m1[0]["tradingSymbol"] = "MUTATED"
+    m2 = feed.fetch_market_movers(category="OI_GAINERS", cache_ttl_s=45.0)
+    assert len(calls) == 1
+    assert m2[0]["tradingSymbol"] == "BEL"
+
+    # Bypass cache when cache_ttl_s <= 0
+    feed.fetch_market_movers(category="OI_GAINERS", cache_ttl_s=0.0)
+    assert len(calls) == 2
+
+    n1 = feed.fetch_news_headlines(limit=5, cache_ttl_s=120.0)
+    n2 = feed.fetch_news_headlines(limit=5, cache_ttl_s=120.0)
+    assert len(n1) == 1 and n2[0]["stock"] == "BEL"
+    assert len(calls) == 3
+
+    feed.fetch_news_headlines(limit=5, cache_ttl_s=0.0)
+    assert len(calls) == 4
+
+
+def test_dhan_depth_stream_publish_cockpit_reuse_and_oi_movers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as _t
+    import execution.cockpit.trader_cockpit as tc
+    from execution.data.dhan_depth_stream import DhanDepthStream
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+
+    # Verify _compute_depth_imbalance reads summarize_depth_20 output keys directly
+    assert tc._compute_depth_imbalance({"l2_decay_imb_20": 0.37}) == 0.37
+
+    now = _t.time()
+    stream = DhanDepthStream(enabled=False, stale_after_s=8.0)
+    stream.register_instrument("NIFTY", "NSE_FNO", "13")
+
+    def _pkt(code: int, prices: List[float], qtys: List[int]) -> bytes:
+        body = b"".join(struct.pack("<dII", p, q, 3) for p, q in zip(prices, qtys))
+        return struct.pack("<hBBiI", 12 + len(body), code, 2, 13, 0) + body
+
+    # Build two consecutive packets in the stream ring buffer to trigger CKS OFI & ask-pull spoof detection
+    pkt_b1 = _pkt(41, [25000.0 - i * 0.5 for i in range(20)], [500] * 20)
+    pkt_a1 = _pkt(51, [25001.0 + i * 0.5 for i in range(20)], [600] * 20)
+    stream.ingest_packet(pkt_b1, recv_ts=now - 1.5)
+    stream.ingest_packet(pkt_a1, recv_ts=now - 1.5)
+
+    prev_books: Dict[str, Any] = {}
+    p1 = tc.publish_depth_stream_snapshot(stream, symbols=("NIFTY",), prev_books=prev_books, now_ts=now - 1.2)
+    assert p1 is not None and "NIFTY" in p1["symbols"]
+
+    pkt_b2 = _pkt(41, [25000.0 - i * 0.5 for i in range(20)], [950] * 20)
+    pkt_a2 = _pkt(51, [25001.0 + i * 0.5 for i in range(20)], [200] * 20)
+    stream.ingest_packet(pkt_b2, recv_ts=now - 0.3)
+    stream.ingest_packet(pkt_a2, recv_ts=now - 0.3)
+
+    p2 = tc.publish_depth_stream_snapshot(stream, symbols=("NIFTY",), prev_books=prev_books, now_ts=now)
+    assert p2 is not None
+    n_entry = p2["symbols"]["NIFTY"]
+    assert n_entry["cks_ofi_norm"] > 0.0
+    assert n_entry["dhan_fut_depth_imb"] > 0.0
+    assert n_entry["pulled_ask_ratio"] > 0.45
+
+    fresh = tc.load_fresh_depth_stream_entry("NIFTY", max_age_s=12.0, now_ts=now)
+    assert fresh is not None and fresh["depth_20"]["source"] == "dhan_depth_stream"
+    assert tc.load_fresh_depth_stream_entry("NIFTY", max_age_s=12.0, now_ts=now + 25.0) is None
+
+    class _StreamAwareDhanStub:
+        ws_calls = 0
+
+        def is_configured(self, **_k: Any) -> bool:
+            return True
+
+        def resolve_index_future_id(self, symbol: str = "NIFTY"):
+            return ("13", "NSE_FNO") if symbol == "NIFTY" else None
+
+        def fetch_depth_20_snapshot(self, *_a: Any, **_k: Any):
+            self.ws_calls += 1
+            return None
+
+        def enrich_snapshot(self, _snap: Any) -> Dict[str, Any]:
+            return {"spot_skew_pct": 0.1, "oi_change_hydrated": 12}
+
+        def fetch_market_movers(self, *, category: str = "", **_k: Any) -> List[Dict[str, Any]]:
+            if category == "PRICE_GAINERS":
+                return [{"tradingSymbol": "HAL", "changePercent": 2.8, "ltp": 4200.0, "tradedValue": 8e8}]
+            if category == "OI_GAINERS":
+                return [{"tradingSymbol": "BEL", "changePercent": 1.9, "ltp": 310.0, "tradedValue": 6e8, "oiChange": 15.0}]
+            return [{"tradingSymbol": "INFY", "changePercent": -1.4, "ltp": 1500.0, "tradedValue": 5e8}]
+
+        def fetch_news_headlines(self, **_k: Any) -> List[Dict[str, Any]]:
+            return []
+
+    stub_dhan = _StreamAwareDhanStub()
+    cockpit = TraderCockpit(
+        bridge=_FakeBridge(),
+        feed=_FakeFeed(),
+        ledger=AIPaperLedger(db_path=tmp_path / "ledger.db"),
+        nse_mcp=_FakeNseMcp(),
+        dhan_feed=stub_dhan,
+        now_fn=lambda: datetime(2026, 4, 15, 10, 30, tzinfo=IST),
+    )
+
+    movers = cockpit._fetch_dhan_pro_movers(limit=5)
+    assert movers["gainers"][0]["symbol"] == "HAL"
+    assert movers["losers"][0]["symbol"] == "INFY"
+    assert movers["oi_gainers"][0]["symbol"] == "BEL"
+    assert movers["oi_gainers"][0]["oi_chg"] == 15.0
+
+    briefing = cockpit.build_briefing(force_refresh=True)
+    dm = briefing["telemetry_macro"]
+    assert stub_dhan.ws_calls == 0  # Continuous stream reused; zero ad-hoc WS opened
+    assert dm["dhan_ofi_status"] == "OK"
+    assert dm["dhan_depth_source"] == "stream_20"
+    assert dm["dhan_fut_cks_ofi"] > 0.0
+    assert dm["dhan_fut_spoof_ask"] > 0.45
+    assert "CKS=" in briefing["formatted_text"]
+
+    radar = cio_helper.run_radar(cockpit=cockpit, force_briefing=False)
+    assert "OI+[BEL(" in radar["formatted_text"]
+    assert "/CKS:" in radar["formatted_text"]
+
+    insp = cockpit.inspect_symbol("NIFTY", query_nse_mcp=False, include_dhan_depth=True)
+    assert stub_dhan.ws_calls == 0  # inspect_symbol also reuses 0 ms stream_d20
+    assert insp["dhan"]["depth_20"]["source"] == "dhan_depth_stream"
+    assert "CKS=" in insp["formatted_text"]
+    assert "PullB=" in insp["formatted_text"]
+

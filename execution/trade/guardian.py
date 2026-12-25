@@ -64,6 +64,7 @@ from execution.cockpit.trader_cockpit import (  # noqa: E402
     compute_trading_days_to_expiry,
     evaluate_session_clock,
     get_cockpit,
+    publish_depth_stream_snapshot,
 )
 
 
@@ -965,6 +966,7 @@ def run_guardian_loop(
     briefing_interval_seconds: float = 20.0,
     screener_port: int = 8776,
     enable_screener_server: bool = True,
+    enable_depth_stream: bool = True,
     once: bool = False,
 ) -> None:
     cockpit = get_cockpit()
@@ -1007,6 +1009,37 @@ def run_guardian_loop(
         tape = TapeRecorder(RUNTIME_DIR / "tape", flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
     except Exception:
         tape = None
+
+    # Continuous 20-level L2 WebSocket stream on front-month index futures (CKS OFI + spoof pull).
+    # Optional and strictly fail-safe: disabled in --once mode, tests, or closed sessions.
+    depth_stream = None
+    depth_prev_books: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]], float]] = {}
+    if enable_depth_stream and not once and cockpit.dhan_feed is not None:
+        try:
+            init_clock = evaluate_session_clock(cockpit.policy)
+            if (
+                init_clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED")
+                and hasattr(cockpit.dhan_feed, "is_configured")
+                and cockpit.dhan_feed.is_configured(require_today=True)
+                and hasattr(cockpit.dhan_feed, "resolve_index_future_id")
+            ):
+                from execution.data.dhan_depth_stream import DhanDepthStream
+
+                ds = DhanDepthStream(
+                    enabled=True,
+                    stale_after_s=8.0,
+                    session_provider=cockpit.dhan_feed._resolve_session,
+                )
+                reg_count = 0
+                for idx_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+                    fut_info = cockpit.dhan_feed.resolve_index_future_id(idx_sym)
+                    if fut_info and len(fut_info) >= 2:
+                        ds.register_instrument(idx_sym, str(fut_info[1]), str(fut_info[0]))
+                        reg_count += 1
+                if reg_count > 0 and ds.start():
+                    depth_stream = ds
+        except Exception:
+            depth_stream = None
 
     last_briefing_ts = 0.0
     consecutive_failures = 0
@@ -1071,6 +1104,11 @@ def run_guardian_loop(
 
         while not stop_requested:
             now_ts = time.time()
+            if depth_stream is not None:
+                try:
+                    publish_depth_stream_snapshot(depth_stream, prev_books=depth_prev_books, now_ts=now_ts)
+                except Exception:
+                    pass
             should_refresh = (now_ts - last_briefing_ts) >= max(5.0, briefing_interval_seconds)
             if (not once) and should_refresh and (briefing_thread is None or not briefing_thread.is_alive()):
                 last_briefing_ts = now_ts
@@ -1101,6 +1139,11 @@ def run_guardian_loop(
                 briefing_thread.join(timeout=1.0)
             except Exception:
                 pass
+        if depth_stream is not None:
+            try:
+                depth_stream.stop()
+            except Exception:
+                pass
         if tape is not None:
             try:
                 tape.close()
@@ -1116,6 +1159,7 @@ def main() -> None:  # pragma: no cover
     parser.add_argument("--briefing-interval", type=float, default=20.0, help="Briefing refresh interval in seconds (NSE-free rebuild)")
     parser.add_argument("--screener-port", type=int, default=8776, help="Screener Chrome extension bridge port")
     parser.add_argument("--no-screener", action="store_true", help="Disable embedded :8776 Screener HTTP bridge")
+    parser.add_argument("--no-depth-stream", action="store_true", help="Disable continuous Dhan 20-level L2 WebSocket stream")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")
     parser.add_argument(
         "--watchdog",
@@ -1143,6 +1187,7 @@ def main() -> None:  # pragma: no cover
         briefing_interval_seconds=args.briefing_interval,
         screener_port=args.screener_port,
         enable_screener_server=not args.no_screener,
+        enable_depth_stream=not args.no_depth_stream,
         once=args.once,
     )
 

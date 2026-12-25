@@ -131,6 +131,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `NO_PREVIOUS_POLL` | No previous tape poll to compare with. | Wait for the next poll. |
 | `NO_UNIVERSE` | No F&O universe returned. | Report the feed; no entries. |
 | `OFFLINE_NO_LIVE_FEED` | The live feed is offline. | No orders; read `08_safe_mode.md`. |
+| `OFI_OFFLINE` | Dhan futures 20-level L2 depth snapshot was unavailable (not a zero imbalance). | Treat OFI as unknown (never 0.0 drift); rely on spot/breadth/EMA pillars or retry after feed recovers. |
 | `OPENED_TRADE` | The entry filled and is open. | Switch to `03_trade_management.md`. |
 | `OPEN_TRADE_NOT_FOUND` | No open trade for that id. | Re-read `get_portfolio`; do not invent one. |
 | `OUTSIDE_ENTRY_WINDOW` | The entry would fall outside the session window. | No order; wait for the window. |

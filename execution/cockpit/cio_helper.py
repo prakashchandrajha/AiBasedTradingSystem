@@ -826,7 +826,7 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
     elif dm.get("dhan_fut_depth_imb") is not None:
         ofi = f"Imb:{dm.get('dhan_fut_depth_imb'):+.2f}(Dhan)"
     else:
-        ofi = "OFFLINE"
+        ofi = dm.get("dhan_ofi_status") or "OFI_OFFLINE"
     gen_d15 = gen.get("delta_15m_pct")
     gen_turn_s = f" d15={gen_d15:+.2f}%({gen.get('turning')})" if gen_d15 is not None else ""
     sec_str = " | ".join(f"{k}:{v['avg_chg_pct']:+}%(₹{v['turnover_cr']:.0f}Cr)" for k, v in secs.items())

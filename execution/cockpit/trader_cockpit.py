@@ -1942,6 +1942,7 @@ class TraderCockpit:
             pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp") or 0.0
         )
         fut_depth_imb: Optional[float] = None
+        dhan_ofi_status = "OFI_OFFLINE"
         if (
             self.dhan_feed is not None
             and clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED")
@@ -1951,10 +1952,13 @@ class TraderCockpit:
             try:
                 fut_info = self.dhan_feed.resolve_index_future_id("NIFTY")
                 if fut_info:
-                    d20 = self.dhan_feed.fetch_depth_20_snapshot("NIFTY_FUT", timeout_s=0.8, cache_ttl_s=4.0)
+                    d20 = self.dhan_feed.fetch_depth_20_snapshot("NIFTY", timeout_s=1.5, cache_ttl_s=4.0)
                     fut_depth_imb = _compute_depth_imbalance(d20)
+                    if fut_depth_imb is not None:
+                        dhan_ofi_status = "OK"
             except Exception:
                 fut_depth_imb = None
+                dhan_ofi_status = "OFI_OFFLINE"
 
         flow_acc = _update_flow_history_and_deltas(
             now_ts=time.time(),
@@ -2013,7 +2017,8 @@ class TraderCockpit:
             "gen_weighted_avg": gen_weighted_avg,
             "gen_delta_15m": flow_acc.get("gen_delta_15m") or flow_acc.get("gen_delta_5m") or 0.0,
             "ad_ratio": float(breadth.get("ad_ratio") or 1.0),
-            "fut_depth_imb": fut_depth_imb or 0.0,
+            "fut_depth_imb": fut_depth_imb if fut_depth_imb is not None else 0.0,
+            "ofi_status": dhan_ofi_status,
         }
         setups: List[Dict[str, Any]] = []
         snap_map: Dict[str, LiveMarketSnapshot] = {}
@@ -2065,6 +2070,7 @@ class TraderCockpit:
                 "nifty_fut_ofi_z": eff_ofi_z,
                 "dhan_fut_depth_imb": fut_depth_imb,
                 "dhan_fut_ofi_z": flow_acc.get("dhan_fut_ofi_z"),
+                "dhan_ofi_status": dhan_ofi_status,
                 "nifty_aggressor_imb_z": nifty_tide.get("aggressor_imb_z"),
                 "nifty_basis": nifty_tide.get("basis"),
                 "nifty_vwap_bps": nifty_tide.get("vwap_bps"),

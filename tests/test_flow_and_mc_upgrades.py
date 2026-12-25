@@ -247,3 +247,39 @@ def test_mcp_arm_trigger_defaults_confirm_polls_2(
     data = json.loads(raw)
     assert data["status"] == "ARMED"
     assert data["trigger"]["confirm_polls"] == 2
+
+
+def test_dhan_resolve_index_future_accepts_fut_alias() -> None:
+    from execution.data.dhan_feed import DhanFeed
+
+    df = DhanFeed.__new__(DhanFeed)
+    df._scrip_loaded = True
+    df._ensure_scrip_index = lambda: True  # type: ignore[method-assign]
+    df._index_futures = {"NIFTY": (9999999999, "53219")}
+    assert df.resolve_index_future_id("NIFTY") == ("53219", "NSE_FNO")
+    assert df.resolve_index_future_id("NIFTY_FUT") == ("53219", "NSE_FNO")
+    assert df.resolve_index_future_id("nifty_fut") == ("53219", "NSE_FNO")
+    assert df.resolve_index_future_id("BANKNIFTY_FUT") is None
+
+
+def test_briefing_calls_nifty_key_and_reports_ofi_offline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 12, 24, 10, 0, tzinfo=IST))
+    called_syms: List[str] = []
+
+    class _FakeDhanDepth:
+        def resolve_index_future_id(self, sym: str):
+            return ("53219", "NSE_FNO") if sym == "NIFTY" else None
+
+        def fetch_depth_20_snapshot(self, sym: str, timeout_s: float = 1.5, cache_ttl_s: float = 4.0):
+            called_syms.append(sym)
+            return None  # simulate offline socket
+
+    cockpit.dhan_feed = _FakeDhanDepth()  # type: ignore[assignment]
+    brief = cockpit.build_briefing(top_n=2, force_refresh=True)
+    assert called_syms == ["NIFTY"]
+    assert brief["telemetry_macro"]["dhan_ofi_status"] == "OFI_OFFLINE"
+    assert brief["telemetry_macro"]["dhan_fut_depth_imb"] is None
+

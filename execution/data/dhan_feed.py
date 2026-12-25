@@ -689,6 +689,8 @@ class DhanFeed:
     def resolve_index_future_id(self, symbol: str) -> Optional[Tuple[str, str]]:
         """Resolve a front-month NSE index future `(security_id, 'NSE_FNO')` for L2 depth."""
         sym = str(symbol or "").strip().upper()
+        if sym.endswith("_FUT"):
+            sym = sym[:-4]
         if not self._ensure_scrip_index():
             return None
         hit = self._index_futures.get(sym)

@@ -1110,6 +1110,38 @@ class TraderCockpit:
         except Exception:
             return None
 
+    def _fetch_dhan_pro_movers(self, limit: int = 5) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetches cached Dhan Pro F&O gainers/losers turnover leaders (never raises)."""
+        if self.dhan_feed is None or not hasattr(self.dhan_feed, "fetch_market_movers"):
+            return {}
+        try:
+            gainers = self.dhan_feed.fetch_market_movers(
+                category="PRICE_GAINERS", universe="FNO_STOCKS", limit=limit
+            ) or []
+            losers = self.dhan_feed.fetch_market_movers(
+                category="PRICE_LOSERS", universe="FNO_STOCKS", limit=limit
+            ) or []
+
+            def _fmt(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                return [
+                    {
+                        "symbol": m.get("tradingSymbol"),
+                        "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
+                        "ltp": m.get("ltp"),
+                        "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
+                    }
+                    for m in rows[:limit]
+                    if m.get("tradingSymbol")
+                ]
+
+            g_fmt = _fmt(gainers)
+            l_fmt = _fmt(losers)
+            if not g_fmt and not l_fmt:
+                return {}
+            return {"gainers": g_fmt, "losers": l_fmt}
+        except Exception:
+            return {}
+
     def build_morning_prep(self, force_refresh_nse: bool = False) -> Dict[str, Any]:
         """Combines Telemetry morning_intel + daily_regime + Varuma delivery + NSE Open Bell + Screener."""
         clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
@@ -1161,38 +1193,9 @@ class TraderCockpit:
                 telemetry_macro["india_vix"] = kite_vix
                 telemetry_macro["india_vix_source"] = "LIVE_KITE_FALLBACK"
         screener_age_h = screener_bridge.screener_intel_age_hours(screener)
-        dhan_movers: Dict[str, Any] = {}
+        dhan_movers = self._fetch_dhan_pro_movers(limit=6)
         dhan_news: List[Dict[str, Any]] = []
         if self.dhan_feed is not None:
-            try:
-                gainers = self.dhan_feed.fetch_market_movers(
-                    category="PRICE_GAINERS", universe="FNO_STOCKS", limit=6
-                )
-                losers = self.dhan_feed.fetch_market_movers(
-                    category="PRICE_LOSERS", universe="FNO_STOCKS", limit=6
-                )
-                dhan_movers = {
-                    "gainers": [
-                        {
-                            "symbol": m.get("tradingSymbol"),
-                            "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
-                            "ltp": m.get("ltp"),
-                            "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
-                        }
-                        for m in gainers[:6]
-                    ],
-                    "losers": [
-                        {
-                            "symbol": m.get("tradingSymbol"),
-                            "chg_pct": round(float(m.get("changePercent") or 0.0), 2),
-                            "ltp": m.get("ltp"),
-                            "turnover_cr": round(float(m.get("tradedValue") or 0.0) / 1e7, 1),
-                        }
-                        for m in losers[:6]
-                    ],
-                }
-            except Exception:
-                dhan_movers = {}
             try:
                 raw_news = self.dhan_feed.fetch_news_headlines(limit=6)
                 for item in raw_news[:6]:
@@ -1940,13 +1943,13 @@ class TraderCockpit:
         self,
         top_n: int = 8,
         force_refresh: bool = False,
-        max_cache_age_s: float = 12.0,
+        max_cache_age_s: float = 25.0,
         include_indices: bool = True,
         allow_live_auction: bool = False,
     ) -> Dict[str, Any]:
         """
         Builds a compact, pre-move ready market & setup briefing:
-        1. Returns fresh cached briefing (<12s) unless `force_refresh=True`.
+        1. Returns fresh cached briefing (<=25s, aligned with Guardian 20s rebuild) unless `force_refresh=True`.
         2. Stage 1: single ~80ms batched LiveKiteFeed breadth scan across F&O universe + Telemetry + NSE sectors.
         3. Stage 2: deep module scoring (Coiled EMA + Sensibull + GEX + Telemetry friction) ONLY on top finalists.
         4. NSE is never polled here unless `allow_live_auction=True`: this rebuild is a
@@ -2039,20 +2042,41 @@ class TraderCockpit:
             "ENERGY": ["RELIANCE", "ONGC", "BPCL", "NTPC"],
             "PHARMA": ["SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB"],
             "FINANCE": ["BAJFINANCE", "JIOFIN", "PFC", "RECLTD", "IRFC"],
+            "PSU_BANKS": ["SBIN", "BANKBARODA", "PNB", "CANBK"],
         }
+        sector_index_map = {
+            "BANKING": "NIFTY BANK",
+            "IT": "NIFTY IT",
+            "AUTO": "NIFTY AUTO",
+            "METALS": "NIFTY METAL",
+            "ENERGY": "NIFTY ENERGY",
+            "PHARMA": "NIFTY PHARMA",
+            "FINANCE": "NIFTY FIN SERVICE",
+            "PSU_BANKS": "NIFTY PSU BANK",
+        }
+        indices_snap = breadth.get("indices") or {}
         sector_summary: Dict[str, Dict[str, Any]] = {}
         sector_avgs: Dict[str, float] = {}
         for sec_name, sec_syms in sector_defs.items():
             sec_moves = [by_sym[s]["chg_pct"] for s in sec_syms if s in by_sym and "chg_pct" in by_sym[s]]
             sec_turnover = sum(float(by_sym[s].get("turnover_cr", 0.0) or 0.0) for s in sec_syms if s in by_sym)
-            if sec_moves:
+            idx_row = indices_snap.get(sector_index_map.get(sec_name, "")) or {}
+            has_idx = float(idx_row.get("ltp") or 0.0) > 0.0
+            if has_idx:
+                avg_move = round(float(idx_row.get("chg_pct") or 0.0), 2)
+                src_tag = "KITE_INDEX"
+            elif sec_moves:
                 avg_move = round(sum(sec_moves) / len(sec_moves), 2)
-                sector_avgs[sec_name] = avg_move
-                sector_summary[sec_name] = {
-                    "avg_chg_pct": avg_move,
-                    "turnover_cr": round(sec_turnover, 2),
-                    "bias": "BULLISH" if avg_move >= 0.25 else ("BEARISH" if avg_move <= -0.25 else "NEUTRAL"),
-                }
+                src_tag = "STOCK_BASKET"
+            else:
+                continue
+            sector_avgs[sec_name] = avg_move
+            sector_summary[sec_name] = {
+                "avg_chg_pct": avg_move,
+                "turnover_cr": round(sec_turnover, 2),
+                "bias": "BULLISH" if avg_move >= 0.25 else ("BEARISH" if avg_move <= -0.25 else "NEUTRAL"),
+                "source": src_tag,
+            }
 
         nifty_spot_cur = float(
             pulse.nifty_ltp or ((breadth.get("indices") or {}).get("NIFTY 50") or {}).get("ltp") or 0.0
@@ -2184,6 +2208,14 @@ class TraderCockpit:
             else []
         )
         eff_ofi_z = nifty_tide.get("fut_ofi_z") if (pulse.is_fresh and nifty_tide.get("fut_ofi_z") is not None) else flow_acc.get("dhan_fut_ofi_z")
+        dhan_movers = (
+            self._fetch_dhan_pro_movers(limit=5)
+            if clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED")
+            else {}
+        )
+        top_turnover = list(breadth.get("top_turnover") or [])[:5]
+        if not top_turnover and moves:
+            top_turnover = sorted(moves, key=lambda x: float(x.get("turnover_cr") or 0.0), reverse=True)[:5]
 
         briefing = {
             "status": "OK",
@@ -2236,6 +2268,8 @@ class TraderCockpit:
                 "history_samples": flow_acc.get("history_samples", 0),
             },
             "sector_heatmap": sector_summary,
+            "dhan_movers": dhan_movers,
+            "top_turnover": top_turnover,
             "nse_sector_snapshot": nse_sectors.get("index_movers"),
             "nse_live_indices": nse_sectors.get("live_indices"),
             "coiled_ready": coiled_ready,
@@ -2257,6 +2291,25 @@ class TraderCockpit:
     # ------------------------------------------------------------------
     # 5. Deep Single-Symbol Inspection
     # ------------------------------------------------------------------
+    def _fetch_nse_deep_context(self, sym: str) -> Dict[str, Any]:
+        """Fetches all 5 NSE stock context calls concurrently (bounded timeout, fail-safe)."""
+        calls = (
+            ("quote", self.nse_mcp.get_stock_quote, {"symbol": sym}),
+            ("relative_vs_nifty", self.nse_mcp.get_stock_vs_index, {"symbol": sym}),
+            ("volume_profile", self.nse_mcp.get_volume_analysis, {"symbol": sym, "days": 20}),
+            ("corporate_actions", self.nse_mcp.get_corporate_actions, {"symbol": sym}),
+            ("range_52w", self.nse_mcp.get_52w_range, {"symbol": sym}),
+        )
+        out: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            futs = {key: pool.submit(fn, **kwargs) for key, fn, kwargs in calls}
+            for key, fut in futs.items():
+                try:
+                    out[key] = fut.result(timeout=6.0)
+                except Exception:
+                    out[key] = None
+        return out
+
     def inspect_symbol(
         self,
         symbol: str,
@@ -2268,76 +2321,88 @@ class TraderCockpit:
         if not sym:
             return {"status": "ERROR", "error": "INVALID_SYMBOL"}
 
-        hist_bars: Optional[List[Dict[str, Any]]] = None
-        if hasattr(self.feed, "fetch_historical_5m_bars"):
-            try:
-                hist_bars = self.feed.fetch_historical_5m_bars(sym, days=15, use_cache=True)
-            except Exception:
-                hist_bars = None
+        dhan_ready = bool(self.dhan_feed is not None and self.dhan_feed.is_configured())
+        need_nse = bool(query_nse_mcp and sym not in INDEX_UNDERLYINGS)
+        need_depth = bool(dhan_ready and include_dhan_depth)
 
-        sc_intel = (
-            screener_bridge.query_company(sym)
-            if (query_screener_live and sym not in INDEX_UNDERLYINGS)
-            else screener_bridge.load_latest_screener_intel(symbol=sym)
+        # Overlap independent network I/O (parallel NSE stock queries + Dhan 20-depth WS)
+        # with primary Kite bar/chain fetch + CUDA MC setup evaluation.
+        side_pool = ThreadPoolExecutor(max_workers=2) if (need_nse or need_depth) else None
+        nse_fut = side_pool.submit(self._fetch_nse_deep_context, sym) if (side_pool and need_nse) else None
+        depth_fut = (
+            side_pool.submit(self.dhan_feed.fetch_depth_20_snapshot, sym, timeout_s=2.0)
+            if (side_pool and need_depth and self.dhan_feed is not None)
+            else None
         )
 
-        dhan_meta: Optional[Dict[str, Any]] = None
-        depth_20: Optional[Dict[str, Any]] = None
-        data_source = "kite"
-        cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
-        b_gen = cached_b.get("six_generals") or {}
-        b_mb = cached_b.get("market_breadth") or {}
-        b_dm = cached_b.get("telemetry_macro") or {}
-        macro_flow_ctx = {
-            "gen_weighted_avg": float(b_gen.get("weighted_avg_chg_pct") or 0.0),
-            "gen_delta_15m": float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
-            "ad_ratio": float(b_mb.get("ad_ratio") or 1.0),
-            "fut_depth_imb": float(b_dm.get("dhan_fut_depth_imb") or 0.0),
-            "ofi_status": b_dm.get("dhan_ofi_status") or ("OK" if b_dm.get("dhan_fut_depth_imb") is not None else "OFI_OFFLINE"),
-        }
-        if self.dhan_feed is not None and self.dhan_feed.is_configured():
-            snap = self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
-            if snap is not None:
+        try:
+            hist_bars: Optional[List[Dict[str, Any]]] = None
+            if hasattr(self.feed, "fetch_historical_5m_bars"):
                 try:
-                    dhan_meta = self.dhan_feed.enrich_snapshot(snap)
+                    hist_bars = self.feed.fetch_historical_5m_bars(sym, days=15, use_cache=True)
                 except Exception:
-                    dhan_meta = None
-            else:
-                try:
-                    snap = self.dhan_feed.fetch_spot_and_option_chain_readonly(sym, num_strikes=6)
-                    if snap is not None:
-                        data_source = "dhan_readonly"
-                        if not hist_bars:
-                            hist_bars = self.dhan_feed.fetch_intraday_5m_bars(sym, days=5)
-                except Exception:
-                    snap = None
-            setup = self.analyze_symbol_setup(
-                sym, snapshot=snap, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
-            )
-            if setup and include_dhan_depth:
-                try:
-                    depth_20 = self.dhan_feed.fetch_depth_20_snapshot(sym, timeout_s=2.0)
-                except Exception:
-                    depth_20 = None
-        else:
-            setup = self.analyze_symbol_setup(
-                sym, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
+                    hist_bars = None
+
+            sc_intel = (
+                screener_bridge.query_company(sym)
+                if (query_screener_live and sym not in INDEX_UNDERLYINGS)
+                else screener_bridge.load_latest_screener_intel(symbol=sym)
             )
 
-        if not setup:
-            nse_deep: Dict[str, Any] = {}
-            if query_nse_mcp and sym not in INDEX_UNDERLYINGS:
-                for key, fn, kwargs in (
-                    ("quote", self.nse_mcp.get_stock_quote, {"symbol": sym}),
-                    ("relative_vs_nifty", self.nse_mcp.get_stock_vs_index, {"symbol": sym}),
-                    ("volume_profile", self.nse_mcp.get_volume_analysis, {"symbol": sym, "days": 20}),
-                    ("corporate_actions", self.nse_mcp.get_corporate_actions, {"symbol": sym}),
-                    ("range_52w", self.nse_mcp.get_52w_range, {"symbol": sym}),
-                ):
+            dhan_meta: Optional[Dict[str, Any]] = None
+            depth_20: Optional[Dict[str, Any]] = None
+            data_source = "kite"
+            cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+            b_gen = cached_b.get("six_generals") or {}
+            b_mb = cached_b.get("market_breadth") or {}
+            b_dm = cached_b.get("telemetry_macro") or {}
+            macro_flow_ctx = {
+                "gen_weighted_avg": float(b_gen.get("weighted_avg_chg_pct") or 0.0),
+                "gen_delta_15m": float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
+                "ad_ratio": float(b_mb.get("ad_ratio") or 1.0),
+                "fut_depth_imb": float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+                "ofi_status": b_dm.get("dhan_ofi_status") or ("OK" if b_dm.get("dhan_fut_depth_imb") is not None else "OFI_OFFLINE"),
+            }
+            if dhan_ready and self.dhan_feed is not None:
+                snap = self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
+                if snap is not None:
                     try:
-                        nse_deep[key] = fn(**kwargs)
+                        dhan_meta = self.dhan_feed.enrich_snapshot(snap)
                     except Exception:
-                        nse_deep[key] = None
+                        dhan_meta = None
+                else:
+                    try:
+                        snap = self.dhan_feed.fetch_spot_and_option_chain_readonly(sym, num_strikes=6)
+                        if snap is not None:
+                            data_source = "dhan_readonly"
+                            if not hist_bars:
+                                hist_bars = self.dhan_feed.fetch_intraday_5m_bars(sym, days=5)
+                    except Exception:
+                        snap = None
+                setup = self.analyze_symbol_setup(
+                    sym, snapshot=snap, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
+                )
+            else:
+                setup = self.analyze_symbol_setup(
+                    sym, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
+                )
+
+            nse_deep: Dict[str, Any] = {}
+            if nse_fut is not None:
+                try:
+                    nse_deep = nse_fut.result(timeout=8.0) or {}
+                except Exception:
+                    nse_deep = {}
+            if setup and depth_fut is not None:
+                try:
+                    depth_20 = depth_fut.result(timeout=3.0)
+                except Exception:
+                    depth_20 = None
+        finally:
+            if side_pool is not None:
+                side_pool.shutdown(wait=False)
+
+        if not setup:
             offline_brief = {
                 "status": "OFFLINE_NO_LIVE_FEED",
                 "symbol": sym,
@@ -2348,20 +2413,6 @@ class TraderCockpit:
             }
             offline_brief["formatted_text"] = self._format_symbol_inspection(offline_brief)
             return offline_brief
-
-        nse_deep: Dict[str, Any] = {}
-        if query_nse_mcp and sym not in INDEX_UNDERLYINGS:
-            for key, fn, kwargs in (
-                ("quote", self.nse_mcp.get_stock_quote, {"symbol": sym}),
-                ("relative_vs_nifty", self.nse_mcp.get_stock_vs_index, {"symbol": sym}),
-                ("volume_profile", self.nse_mcp.get_volume_analysis, {"symbol": sym, "days": 20}),
-                ("corporate_actions", self.nse_mcp.get_corporate_actions, {"symbol": sym}),
-                ("range_52w", self.nse_mcp.get_52w_range, {"symbol": sym}),
-            ):
-                try:
-                    nse_deep[key] = fn(**kwargs)
-                except Exception:
-                    nse_deep[key] = None
 
         setup["status"] = "OK"
         setup["data_source"] = data_source
@@ -2439,6 +2490,13 @@ class TraderCockpit:
         allow_cooldown_override: bool = False,
         prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
         prefetched_spot_ltps: Optional[Dict[str, float]] = None,
+        arm_target_exit: bool = False,
+        exit_giveback_activate_inr: Optional[float] = None,
+        exit_giveback_pct: float = 0.40,
+        exit_giveback_floor_inr: Optional[float] = None,
+        exit_spot_condition: Optional[str] = None,
+        exit_spot_target: Optional[float] = None,
+        exit_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Validates hard safety invariants and executes Master-authorized single or vertical-spread option trade."""
         sym = str(symbol or "").upper().strip()
@@ -2452,6 +2510,21 @@ class TraderCockpit:
             return {"status": "REJECTED", "reason": "MISSING_SYMBOL_OR_CONTRACT"}
         if int(lots) <= 0:
             return {"status": "REJECTED", "reason": "INVALID_LOTS"}
+
+        import execution.trade.armed_exits as armed_exits
+
+        exit_plan, exit_plan_err = armed_exits.validate_exit_plan(
+            target_option=target_option,
+            reference_entry_px=ref_price_override,
+            arm_target_exit=arm_target_exit,
+            exit_giveback_activate_inr=exit_giveback_activate_inr,
+            exit_giveback_pct=exit_giveback_pct,
+            exit_giveback_floor_inr=exit_giveback_floor_inr,
+            exit_spot_condition=exit_spot_condition,
+            exit_spot_target=exit_spot_target,
+        )
+        if exit_plan_err:
+            return {"status": "REJECTED", "reason": exit_plan_err}
 
         # 0. Hard entry blocks, checked before any risk arithmetic so nothing can slip past them:
         #    SAFE MODE (a component died), an unreconciled legging event, and spread entries
@@ -2723,6 +2796,8 @@ class TraderCockpit:
                 ),
             }
 
+        if exit_plan and exit_plan.get("arm_target_exit") and (target_option is None or float(target_option) <= exec_px):
+            return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{target_option}<=entry_{exec_px}"}
         tgt_px = round_nse_tick(float(target_option)) if (target_option and float(target_option) > exec_px) else round_nse_tick(exec_px + (2.2 * risk_per_share))
 
         if spot_map is None:
@@ -2980,6 +3055,23 @@ class TraderCockpit:
                 except Exception:
                     pass
             append_alert("INFO", "TRADE_OPENED", f"Opened #{result.get('trade_id')} {long_tsym} @ ₹{exec_px:.2f} SL ₹{sl_px:.2f}", result)
+            if exit_plan is not None and result.get("trade_id"):
+                auto_ex = armed_exits.apply_exit_plan_on_fill(
+                    trade_id=int(result["trade_id"]),
+                    actual_entry_price=float(result.get("entry_price") or exec_px),
+                    target_option=result.get("target") or tgt_px,
+                    plan=exit_plan,
+                    source_tag=f"[AUTO_EXIT_ON_ENTRY] {thesis_text}".strip(),
+                    exit_path=exit_path,
+                    ledger=self.ledger,
+                )
+                if isinstance(auto_ex, dict):
+                    result["armed_exit"] = auto_ex
+                    if auto_ex.get("status") == "ARMED_EXIT":
+                        ex_id = (auto_ex.get("exit_rule") or {}).get("exit_id")
+                        append_alert("INFO", "AUTO_EXIT_ARMED_ON_FILL", f"Auto-armed exit {ex_id} on entry #{result.get('trade_id')} ({sym})", auto_ex)
+                    else:
+                        append_alert("WARN", "AUTO_EXIT_ARM_FAILED", f"Auto-exit failed on entry #{result.get('trade_id')}: {auto_ex.get('reason')}", auto_ex)
         return result
 
     # ------------------------------------------------------------------

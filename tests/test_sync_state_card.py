@@ -70,7 +70,7 @@ def test_get_state_card_mcp_and_derived_clock_minutes(tmp_path: Path, monkeypatc
         assert card["venue_broker_mismatch"] is None
         assert card["clock_minutes"]["minutes_to_entry_cutoff"] == 40
         assert card["clock_minutes"]["minutes_to_eod_square_off"] == 85
-        assert card["clock_minutes"]["zero_dte_1455_flat_implemented"] is False
+        assert card["clock_minutes"]["zero_dte_1455_flat_implemented"] is True
         assert card["freshness"]["iv_last_date"] == "2026-12-22"
         assert card["freshness"]["ofi_status"] == "OFI_OFFLINE"
         assert len(card["last_decisions"]) == 1

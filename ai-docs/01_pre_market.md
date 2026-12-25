@@ -82,7 +82,7 @@ leaders, the clock, the watchlist, and anything that failed.
 | `12:00 – 13:30` | `PRE_EUROPE_SWEEP` / `EUROPEAN_PRE_MARKET` | YES | DST-aware Frankfurt/Europe flow pickup. |
 | `13:30 – 14:40` | `EUROPEAN_CASH_EXPANSION` | YES | LSE/Xetra trend expansion up to cutoff. |
 | `14:40+` | `ENTRY_CUTOFF_MANAGEMENT` | NO | Hard entry halt. Cancel all remaining `ARMED` triggers (`cancel_trigger`). |
-| `14:55` (Expiry) | **0-DTE Rule (`EXPIRY_DAY`)** | NO | Manual CIO rule only — auto-enforcement is **`NOT IMPLEMENTED (QUEUED)`** (Guardian flattens at `15:20` expiry). |
+| `14:55` (Expiry) | **0-DTE Rule (`EXPIRY_DAY`)** | NO | Hard Guardian flat (`EXPIRY_DAY_FLAT_1455` / `HARD_EOD_1455`) closes active 0-DTE positions at `14:55`. |
 | `15:10` (Stock E-5) | **Delivery Rule** | NO | AI closes stock trades with `trading_days_to_expiry <= 5` before Guardian `15:10` auto-exit. |
 | `eod_square_off` | `EOD_SQUARE_OFF` | NO | Guardian auto-squares all open trades (`15:15` pre-`2026-12-07`; `15:20` expiry / `15:25` normal from `2026-12-07`). |
 | `15:30+` | `POST_MARKET_CLOSED` | NO | Run MCP `get_eod_review()` or `./run_trader.sh eod-review` to audit PnL, friction, hold times & triggers. |

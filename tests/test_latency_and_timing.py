@@ -560,3 +560,202 @@ def test_arm_trigger_auto_arms_exit_plan_on_fill_and_books_target(
     assert s3["exit_rule_events"][-1]["rule_code"] == "EXIT_RULE_TARGET_OPTION_HIT"
     closed_row = cockpit.ledger.get_all_trades()[0]
     assert float(closed_row["net_pnl"]) > 3100.0
+
+
+def test_authorize_entry_atomic_exit_plan_validation_and_fill_arming(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import mcp_server
+    import execution.trade.armed_exits as armed_exits
+    from execution.cockpit.trader_cockpit import check_alerts
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    epath = tmp_path / "exits.json"
+    monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", epath)
+
+    market_dt = datetime(2026, 12, 23, 10, 15, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit.feed.spot_ltps["NIFTY"] = 25450.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 139.5, "ask": 140.0, "ltp": 139.8}
+
+    mcp_server.set_cockpit(cockpit)
+    try:
+        thesis = (
+            "SETUP: Breakout; EVIDENCE: 6/8 Generals + flow aligned; "
+            "INVALIDATION: spot <= 25395; TARGET: 185.0 (+45pt); RISK: 2080 INR; HOLD: <= 45m."
+        )
+        # 1. Fails closed BEFORE placing order when target_option <= live ask
+        bad = json.loads(
+            mcp_server.authorize_entry(
+                symbol="NIFTY",
+                direction="CE",
+                contract="NIFTY26DEC25450CE",
+                lots=1,
+                stop_loss_option=108.0,
+                spot_stop_loss=25395.0,
+                target_option=139.5,
+                arm_target_exit=True,
+                thesis=thesis,
+            )
+        )
+        assert bad["status"] == "REJECTED"
+        assert "INVALID_EXIT_TARGET" in bad["reason"]
+        assert cockpit.ledger.get_open_trades() == []
+
+        # 2. Valid atomic exit_plan opens AND arms Guardian exit rule on fill
+        ok = json.loads(
+            mcp_server.authorize_entry(
+                symbol="NIFTY",
+                direction="CE",
+                contract="NIFTY26DEC25450CE",
+                lots=1,
+                stop_loss_option=108.0,
+                spot_stop_loss=25395.0,
+                target_option=185.0,
+                arm_target_exit=True,
+                exit_giveback_activate_inr=900.0,
+                exit_giveback_pct=0.35,
+                exit_giveback_floor_inr=450.0,
+                thesis=thesis,
+            )
+        )
+        assert ok["status"] == "OPENED_TRADE"
+        assert ok["armed_exit"]["status"] == "ARMED_EXIT"
+        rules = armed_exits.list_exits(active_only=True, exit_path=epath, now_ts=market_dt.timestamp())
+        assert len(rules) == 1 and rules[0]["trade_id"] == ok["trade_id"]
+        alerts = check_alerts(mark_read=True).get("alerts") or []
+        assert any(a.get("code") == "AUTO_EXIT_ARMED_ON_FILL" for a in alerts)
+
+        # 3. Spike hits target_option -> Guardian closes in 4s loop
+        cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 185.4, "ask": 185.9, "ltp": 185.6}
+        ev = guardian.run_guardian_cycle(cockpit, now_ist=market_dt + timedelta(seconds=12), exit_path=epath)
+        assert cockpit.ledger.get_open_trades() == []
+        assert ev["exit_rule_events"][-1]["rule_code"] == "EXIT_RULE_TARGET_OPTION_HIT"
+    finally:
+        mcp_server.set_cockpit(None)
+
+
+def test_mcp_pulse_and_radar_reuse_warm_cache_with_pro_movers_and_kite_sector_indices(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import mcp_server
+    import execution.cockpit.trader_cockpit as tc
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 20, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450CE", "CE", 140.0, 108.0, 185.0,
+        lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+
+    class _DhanMoversStub:
+        def fetch_market_movers(self, category: str = "PRICE_GAINERS", universe: str = "FNO_STOCKS", limit: int = 5):
+            if category == "PRICE_GAINERS":
+                return [{"tradingSymbol": "INFY", "changePercent": 2.45, "ltp": 1910.0, "tradedValue": 850_00_00_000.0}]
+            return [{"tradingSymbol": "TATASTEEL", "changePercent": -1.85, "ltp": 145.0, "tradedValue": 420_00_00_000.0}]
+
+    cockpit.dhan_feed = _DhanMoversStub()  # type: ignore[assignment]
+    orig_breadth = cockpit.feed.fetch_live_market_breadth
+
+    def _breadth_with_sector_indices(universe: List[str]) -> Dict[str, Any]:
+        b = orig_breadth(universe)
+        b.setdefault("indices", {})["NIFTY IT"] = {"ltp": 42150.0, "prev_close": 41500.0, "chg_pct": 1.57}
+        b["top_turnover"] = [{"symbol": "RELIANCE", "chg_pct": 0.9, "turnover_cr": 980.0}]
+        return b
+
+    monkeypatch.setattr(cockpit.feed, "fetch_live_market_breadth", _breadth_with_sector_indices)
+    brief = cockpit.build_briefing(top_n=4, force_refresh=True)
+    assert brief["sector_heatmap"]["IT"]["avg_chg_pct"] == 1.57
+    assert brief["sector_heatmap"]["IT"]["source"] == "KITE_INDEX"
+    assert brief["dhan_movers"]["gainers"][0]["symbol"] == "INFY"
+    assert brief["top_turnover"][0]["symbol"] == "RELIANCE"
+
+    # Simulate Guardian cache ~18s old (> old 12s limit, inside 25s limit) + forbid heavy universe rescan
+    cached = json.loads((tmp_path / "cockpit_briefing.json").read_text(encoding="utf-8"))
+    cached["generated_ts"] = time.time() - 18.0
+    (tmp_path / "cockpit_briefing.json").write_text(json.dumps(cached), encoding="utf-8")
+    monkeypatch.setattr(
+        cockpit.feed,
+        "fetch_live_market_breadth",
+        lambda _u: (_ for _ in ()).throw(RuntimeError("cache should avoid full scan")),
+    )
+    monkeypatch.setattr(tc, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+
+    mcp_server.set_cockpit(cockpit)
+    try:
+        radar_txt = mcp_server.get_compact_radar()
+        assert "cache=True" in radar_txt
+        assert "ProMovers:" in radar_txt and "INFY(+2.45%" in radar_txt
+        pulse_txt = mcp_server.get_trade_pulse()
+        assert "Trade #" in pulse_txt and "NIFTY26DEC25450CE" in pulse_txt
+    finally:
+        mcp_server.set_cockpit(None)
+
+
+def test_inspect_symbol_parallel_nse_mcp_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    def _slow(val: Any):
+        def _fn(**_kw: Any) -> Any:
+            time.sleep(0.15)
+            return val
+        return _fn
+
+    cockpit.nse_mcp.get_stock_quote = _slow({"lastPrice": 1410.0})  # type: ignore[method-assign]
+    cockpit.nse_mcp.get_stock_vs_index = _slow({"outperformancePct": 1.2})  # type: ignore[method-assign]
+    cockpit.nse_mcp.get_volume_analysis = _slow({"spikeRatio": 1.8})  # type: ignore[method-assign]
+    cockpit.nse_mcp.get_corporate_actions = _slow([])  # type: ignore[method-assign]
+    cockpit.nse_mcp.get_52w_range = _slow({"high52": 1600.0})  # type: ignore[method-assign]
+
+    t0 = time.monotonic()
+    res = cockpit.inspect_symbol("RELIANCE", query_nse_mcp=True)
+    elapsed = time.monotonic() - t0
+    assert res["status"] == "OK"
+    assert res["nse_mcp"]["quote"]["lastPrice"] == 1410.0
+    assert res["nse_mcp"]["range_52w"]["high52"] == 1600.0
+    assert elapsed < 0.55  # 5 serial calls would take >= 0.75s
+
+
+def test_guardian_enforces_1455_zero_dte_mandatory_flat_only_on_expiring_contracts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from execution.cockpit.trader_cockpit import check_alerts
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    # 2026-12-22 is a weekly NIFTY expiry Tuesday in execution/market_calendar.yaml
+    exp_dt = datetime(2026, 12, 22, 14, 56, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=exp_dt)
+    cockpit.feed.spot_ltps["NIFTY"] = 25500.0
+    cockpit.feed.spot_ltps["BANKNIFTY"] = 52000.0
+    cockpit.feed.contract_quotes["NIFTY26D2225450CE"] = {"bid": 95.0, "ask": 95.5, "ltp": 95.2}
+    cockpit.feed.contract_quotes["BANKNIFTY26DEC52000CE"] = {"bid": 410.0, "ask": 412.0, "ltp": 411.0}
+
+    assert get_trading_policy().zero_dte_mandatory_flat == (14, 55)
+
+    tid_0dte = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26D2225450CE", "CE", 80.0, 60.0, 140.0,
+        lots=1, lot_size=65, entry_ts="2026-12-22T10:10:00+05:30",
+    )
+    tid_monthly = cockpit.ledger.open_trade(
+        "BANKNIFTY", "BANKNIFTY26DEC52000CE", "CE", 390.0, 320.0, 520.0,
+        lots=1, lot_size=30, entry_ts="2026-12-22T10:15:00+05:30",
+    )
+
+    ev = guardian.run_guardian_cycle(cockpit, now_ist=exp_dt)
+    open_ids = [t["trade_id"] for t in cockpit.ledger.get_open_trades()]
+    assert tid_0dte not in open_ids
+    assert tid_monthly in open_ids  # Monthly Dec contract (exp 2026-12-29) stays open until EOD
+    assert any(x["trade_id"] == tid_0dte and x["rule"] == "EXPIRY_DAY_FLAT_1455" for x in ev["exits"])
+    alerts = check_alerts(mark_read=True).get("alerts") or []
+    assert any(a.get("code") == "EXPIRY_DAY_FLAT_1455" and a.get("level") == "CRITICAL" for a in alerts)
+

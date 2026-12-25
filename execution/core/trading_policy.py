@@ -89,6 +89,8 @@ class TradingPolicy:
     price_source_max_skew_pct: float = 0.05
     # On expiry day no NEW 0-DTE index entries after this IST time.
     zero_dte_new_entry_cutoff: Tuple[int, int] = (14, 30)
+    # On expiry day all open 0-DTE positions are forcibly squared off by this IST time.
+    zero_dte_mandatory_flat: Tuple[int, int] = (14, 55)
     # Account-wide entry cooldown that starts when SAFE MODE is cleared.
     safe_mode_exit_cooldown_minutes: float = 30.0
     # Low-premium / friction-drag guard (default shadow warning only; owner decides hard block).
@@ -244,6 +246,9 @@ def get_trading_policy() -> TradingPolicy:
     zero_dte_cutoff = _time_pair(
         authority.get("zero_dte_new_entry_cutoff", "14:30"), "zero_dte_new_entry_cutoff"
     )
+    zero_dte_flat = _time_pair(
+        schedule.get("expiry_0_dte_mandatory_flat", "14:55"), "expiry_0_dte_mandatory_flat"
+    )
     safe_mode_cooldown = float(authority.get("safe_mode_exit_cooldown_minutes", 30.0))
     if not 0.0 <= safe_mode_cooldown <= 240.0:
         raise PolicyError("safe_mode_exit_cooldown_minutes must be within 0..240")
@@ -332,6 +337,7 @@ def get_trading_policy() -> TradingPolicy:
         spread_legging_window_seconds=spread_chase_window,
         price_source_max_skew_pct=price_skew,
         zero_dte_new_entry_cutoff=zero_dte_cutoff,
+        zero_dte_mandatory_flat=zero_dte_flat,
         safe_mode_exit_cooldown_minutes=safe_mode_cooldown,
         low_premium_hard_block=str(risk.get("low_premium_hard_block", False)).strip().lower() in ("true", "1", "yes", "on"),
         low_premium_index_floor_inr=max(0.0, float(risk.get("low_premium_index_floor_inr", 25.0))),

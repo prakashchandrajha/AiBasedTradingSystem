@@ -78,8 +78,8 @@ def get_session_context() -> str:
     Returns the one `ai-docs` phase doc to read, the mode, the allowed/forbidden actions,
     and the live safety state (safe mode, reconciliation, Guardian/watchdog heartbeats,
     venue vs running broker mismatch, spread & autonomous flags, IVR cache status, entry
-    cooldown, derived minutes to entry cutoff / EOD flat / 0-DTE cutoff; note 14:55 flat is
-    NOT enforced yet). Honouring `forbidden_actions` is a hard requirement.
+    cooldown, derived minutes to entry cutoff / EOD flat / 0-DTE 14:55 cutoff & flat).
+    Honouring `forbidden_actions` is a hard requirement.
     """
     return _run_silent(session_context.collect_session_context, cockpit=_active_cockpit())
 
@@ -157,11 +157,19 @@ def authorize_entry(
     spot_stop_loss: Optional[float] = None,
     target_option: Optional[float] = None,
     short_contract: Optional[str] = None,
+    arm_target_exit: bool = False,
+    exit_giveback_activate_inr: Optional[float] = None,
+    exit_giveback_pct: float = 0.40,
+    exit_giveback_floor_inr: Optional[float] = None,
+    exit_spot_condition: Optional[str] = None,
+    exit_spot_target: Optional[float] = None,
     thesis: str = "",
 ) -> str:
     """
     Executes a Master-authorized single-leg or vertical debit-spread option trade.
     Validates session clock, drawdown halt, Telemetry collision, E-4 delivery ban, live ask/spread, and risk cap.
+    Optionally arms Guardian 4s exit rules atomically upon fill (`arm_target_exit`, `exit_giveback_activate_inr`,
+    `exit_giveback_pct`, `exit_giveback_floor_inr`, `exit_spot_condition`, `exit_spot_target`).
     """
     return _run_silent(
         _active_cockpit().authorize_entry,
@@ -173,6 +181,12 @@ def authorize_entry(
         spot_stop_loss=spot_stop_loss,
         target_option=target_option,
         short_contract=short_contract,
+        arm_target_exit=arm_target_exit,
+        exit_giveback_activate_inr=exit_giveback_activate_inr,
+        exit_giveback_pct=exit_giveback_pct,
+        exit_giveback_floor_inr=exit_giveback_floor_inr,
+        exit_spot_condition=exit_spot_condition,
+        exit_spot_target=exit_spot_target,
         thesis=thesis,
     )
 
@@ -383,14 +397,14 @@ def _run_shortcut(fn: Callable[..., Dict[str, Any]], as_json: bool = False, **kw
 
 
 @mcp.tool
-def get_compact_radar(top_n: int = 8, force_refresh: bool = True, as_json: bool = False) -> str:
-    """Compact ~20-line live money-flow & candidate radar (avoids ~196KB JSON bloat of get_briefing)."""
+def get_compact_radar(top_n: int = 8, force_refresh: bool = False, as_json: bool = False) -> str:
+    """Compact ~20-line live money-flow & candidate radar (reuses <=25s Guardian cache by default; force_refresh=True forces rescan)."""
     return _run_shortcut(cio_helper.run_radar, as_json=as_json, top_n=top_n, force_briefing=force_refresh)
 
 
 @mcp.tool
-def get_trade_pulse(force_refresh: bool = True, mark_read: bool = False, as_json: bool = False) -> str:
-    """Compact active-trade monitoring pulse: MTM bid mark, minutes_open, combined PnL, trailing_guidance & live flow."""
+def get_trade_pulse(force_refresh: bool = False, mark_read: bool = False, as_json: bool = False) -> str:
+    """Compact active-trade monitoring pulse: live MTM bid mark, minutes_open, combined PnL, trailing_guidance & cached flow."""
     return _run_shortcut(cio_helper.run_pulse, as_json=as_json, mark_read=mark_read, force_briefing=force_refresh)
 
 

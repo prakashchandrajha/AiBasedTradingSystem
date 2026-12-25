@@ -228,14 +228,14 @@ def _format_preflight_text(rep: Dict[str, Any]) -> str:
 def run_pulse(
     cockpit: Optional[TraderCockpit] = None,
     mark_read: bool = False,
-    force_briefing: bool = True,
+    force_briefing: bool = False,
 ) -> Dict[str, Any]:
     """Produces a compact active-trade management digest combining portfolio, alerts, and live flow."""
     cp = cockpit or get_cockpit()
     now_dt = cp._current_ist() or datetime.now(timezone.utc).astimezone(IST)
     portfolio = cp.get_portfolio_status()
     alerts = check_alerts(mark_read=mark_read, limit=5)
-    briefing = cp.build_briefing(top_n=4, force_refresh=force_briefing)
+    briefing = cp.build_briefing(top_n=4, force_refresh=force_briefing, max_cache_age_s=25.0)
 
     finalists_by_sym = {
         str(item.get("symbol") or "").upper(): item
@@ -840,7 +840,7 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
 
 def run_radar(
     top_n: int = 8,
-    force_briefing: bool = True,
+    force_briefing: bool = False,
     cockpit: Optional[TraderCockpit] = None,
 ) -> Dict[str, Any]:
     """Produces an ultra-compact (~25-line) setup radar instead of 130KB raw briefing JSON."""
@@ -849,7 +849,7 @@ def run_radar(
     # from the official server (and `get_call_auction` caches it for 90 s); background
     # rebuilds stay NSE-free.
     briefing = cp.build_briefing(
-        top_n=top_n, force_refresh=force_briefing, allow_live_auction=True
+        top_n=top_n, force_refresh=force_briefing, max_cache_age_s=25.0, allow_live_auction=True
     )
     all_setups = briefing.get("all_finalists") or []
 
@@ -877,6 +877,8 @@ def run_radar(
         "market_breadth": briefing.get("market_breadth") or {},
         "money_flowing_now": briefing.get("money_flowing_now") or {},
         "sector_heatmap": briefing.get("sector_heatmap") or {},
+        "dhan_movers": briefing.get("dhan_movers") or {},
+        "top_turnover": briefing.get("top_turnover") or [],
         "candidates": rows,
     }
     rep["formatted_text"] = _format_radar_text(rep)
@@ -910,6 +912,17 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         out_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_out") or []))
         lines.append(f"FlowNow: IN=[{in_s or '-'}] | OUT=[{out_s or '-'}]")
     lines.append(f"Sectors: {sec_str}" if sec_str else "Sectors: N/A")
+    dm_movers = rep.get("dhan_movers") or {}
+    g_list = dm_movers.get("gainers") or []
+    l_list = dm_movers.get("losers") or []
+    t_list = rep.get("top_turnover") or []
+    if g_list or l_list:
+        g_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in g_list[:3])
+        l_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in l_list[:3])
+        lines.append(f"ProMovers: +[{g_s or '-'}] | -[{l_s or '-'}]")
+    elif t_list:
+        t_s = ", ".join(f"{x['symbol']}({x['chg_pct']:+}% ₹{x['turnover_cr']:.0f}Cr)" for x in t_list[:4])
+        lines.append(f"TopTurn: {t_s}")
     for r in rep.get("candidates") or []:
         ban_tag = " [E4_BAN]" if r.get("delivery_blocked") else ""
         vw_tag = "v" if r.get("vwap_aligned", True) else "xVW"

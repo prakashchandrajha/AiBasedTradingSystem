@@ -83,7 +83,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | `query_screener` | Screener cache, company page or screen | Medium | Fundamental context |
 | Web search (your own tool) | Forex Factory, Moneycontrol, StockEdge FII/DII, news, global cues | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
 | `audit_sl_sizing` | ATR-synced option SL, `₹2,500` risk cap, spread alternative | Light | Before every entry |
-| `authorize_entry` | The only entry path: every gate, then routing | Medium | A ready entry |
+| `authorize_entry` | The only entry path: every gate, routing, and optional atomic `arm_exit` exit plan | Medium | A ready entry |
 | `arm_trigger` | Persistent spot barrier (`confirm_polls`, optional `max_2m_rank`, `reclaim_from_spot`) that fires `authorize_entry` | Light | Waiting for a level |
 | `cancel_trigger` | Cancels armed triggers | Light | 14:40, or a regime flip |
 | `list_triggers` | Lists armed triggers | Light | Before arming or cancelling |
@@ -102,7 +102,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 
 | Term | Meaning |
 |---|---|
-| **0-DTE** | A contract expiring today; fastest gamma. `14:30` new-entry cutoff is enforced; `14:55` hard flat is `NOT IMPLEMENTED (QUEUED)` (Guardian flattens at `15:20`). |
+| **0-DTE** | A contract expiring today; fastest gamma. `14:30` new-entry cutoff is enforced; Guardian also enforces the `14:55` hard flat (`EXPIRY_DAY_FLAT_1455` / `HARD_EOD_1455`). |
 | **ATR cushion** | Move the mark must make before a trail/breakeven is allowed (`atr_trail_multiple`). |
 | **arm (trigger)** | Persist a spot barrier that later fires `authorize_entry`; it has a TTL. |
 | **book risk** | Sum of every open trade's remaining loss at its **current** stop. |

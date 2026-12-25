@@ -300,6 +300,64 @@ def _check_delivery_exit_due(
     return None
 
 
+def _check_zero_dte_flat_due(
+    trade: Dict[str, Any],
+    expiry_str: Optional[str],
+    clock: Dict[str, Any],
+    policy: Any,
+    today: date,
+) -> Optional[str]:
+    """Enforces 14:55 IST mandatory square-off on active 0-DTE expiry positions."""
+    if today.weekday() >= 5:
+        return None
+    flat_t = getattr(policy, "zero_dte_mandatory_flat", (14, 55))
+    flat_hhmm = f"{int(flat_t[0]):02d}:{int(flat_t[1]):02d}"
+    hhmm_ist = str(clock.get("hhmm_ist") or "")
+    if hhmm_ist < flat_hhmm:
+        return None
+
+    sym = str(trade.get("underlying") or "").upper().strip()
+    contract = str(trade.get("symbol") or "").upper().strip()
+    is_exp_day = bool(clock.get("is_expiry_day"))
+
+    import calendar
+    import execution.core.trading_calendar as trading_calendar
+    from execution.data.dhan_feed import parse_kite_fno_symbol
+
+    parsed = parse_kite_fno_symbol(contract)
+    is_zero_dte = False
+    if parsed and parsed.get("expiry_date"):
+        t_days = compute_trading_days_to_expiry(parsed["expiry_date"], today=today)
+        is_zero_dte = t_days is not None and t_days <= 0
+    elif parsed and parsed.get("expiry_month"):
+        if parsed["expiry_month"] == today.strftime("%Y-%m"):
+            last_dom = calendar.monthrange(today.year, today.month)[1]
+            has_later_expiry = False
+            try:
+                has_later_expiry = any(
+                    trading_calendar.is_expiry_day(date(today.year, today.month, d))
+                    for d in range(today.day + 1, last_dom + 1)
+                )
+            except Exception:
+                has_later_expiry = False
+            if not has_later_expiry:
+                if expiry_str and str(expiry_str).startswith(parsed["expiry_month"]):
+                    t_days = compute_trading_days_to_expiry(expiry_str, today=today)
+                    is_zero_dte = t_days is not None and t_days <= 0
+                else:
+                    is_zero_dte = is_exp_day
+    elif is_exp_day:
+        if expiry_str:
+            t_days = compute_trading_days_to_expiry(expiry_str, today=today)
+            is_zero_dte = t_days is not None and t_days == 0
+        else:
+            is_zero_dte = sym in INDEX_UNDERLYINGS
+
+    if not is_zero_dte:
+        return None
+    return f"EXPIRY_DAY_FLAT_1455:{contract}@{hhmm_ist}>={flat_hhmm}"
+
+
 def _collect_contracts_for_trades_and_triggers(
     open_trades: List[Dict[str, Any]],
     active_triggers: List[Dict[str, Any]],
@@ -714,6 +772,17 @@ def run_guardian_cycle(
             if deliv_reason:
                 exit_code = "HARD_DELIVERY_EXIT"
                 exit_msg = deliv_reason
+            else:
+                zdte_reason = _check_zero_dte_flat_due(
+                    trade=trade,
+                    expiry_str=meta.get("expiry"),
+                    clock=clock,
+                    policy=cockpit.policy,
+                    today=now_dt.date(),
+                )
+                if zdte_reason:
+                    exit_code = "EXPIRY_DAY_FLAT_1455"
+                    exit_msg = zdte_reason
 
         if exit_code and exit_msg:
             if not quotes.get(long_sym):
@@ -721,11 +790,16 @@ def run_guardian_cycle(
                 mark, short_mark = resolve_trade_mark_from_quotes(
                     trade, quotes, last_known_marks=last_known_marks
                 )
+            reason_str = (
+                f"HARD_EOD_1455:{exit_msg}"
+                if exit_code == "EXPIRY_DAY_FLAT_1455"
+                else f"STOP_LOSS_{exit_code}:{exit_msg}"
+            )
             res = cockpit.broker.execute_exit(
                 trade=trade,
                 mark=round(mark, 2),
                 action="EXIT",
-                reason=f"STOP_LOSS_{exit_code}:{exit_msg}",
+                reason=reason_str,
                 regime=clock["expiry_regime"],
                 short_mark=short_mark,
             )

@@ -152,42 +152,20 @@ def arm_trigger(
         if cond == "LTE" and r_lvl <= float(spot_trigger):
             return {"status": "REJECTED", "reason": f"INVALID_RECLAIM_LEVEL:LTE_needs_{r_lvl}>{spot_trigger}"}
 
-    # Validate optional auto-exit plan so trigger fill immediately protects profit while away
-    exit_plan: Optional[Dict[str, Any]] = None
-    has_exit_gb = exit_giveback_activate_inr is not None
-    has_exit_spot = exit_spot_target is not None
-    if arm_target_exit:
-        tgt_val = float(target_option or 0.0)
-        if tgt_val <= 0.0:
-            return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_val}<=0"}
-        if max_ask_price is not None and float(max_ask_price) > 0.0 and tgt_val <= float(max_ask_price):
-            return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_val}<=max_ask_{max_ask_price}"}
-    if has_exit_gb:
-        act_inr = float(exit_giveback_activate_inr or 0.0)
-        if act_inr <= 0.0:
-            return {"status": "REJECTED", "reason": f"INVALID_ACTIVATE_PROFIT:{exit_giveback_activate_inr}"}
-        if not (0.05 <= float(exit_giveback_pct) <= 0.90):
-            return {"status": "REJECTED", "reason": f"INVALID_GIVEBACK_PCT:{exit_giveback_pct}"}
-        if exit_giveback_floor_inr is not None and float(exit_giveback_floor_inr) >= act_inr:
-            return {"status": "REJECTED", "reason": f"INVALID_FLOOR_PROFIT:{exit_giveback_floor_inr}>={act_inr}"}
-    ex_spot_cond = normalize_spot_condition(exit_spot_condition)
-    if has_exit_spot:
-        if float(exit_spot_target or 0.0) <= 0.0:
-            return {"status": "REJECTED", "reason": f"INVALID_SPOT_TARGET:{exit_spot_target}<=0"}
-        if ex_spot_cond in (None, "__INVALID__"):
-            return {"status": "REJECTED", "reason": f"INVALID_SPOT_CONDITION:{exit_spot_condition}"}
-    elif ex_spot_cond == "__INVALID__":
-        return {"status": "REJECTED", "reason": f"INVALID_SPOT_CONDITION:{exit_spot_condition}"}
+    import execution.trade.armed_exits as armed_exits
 
-    if arm_target_exit or has_exit_gb or has_exit_spot:
-        exit_plan = {
-            "arm_target_exit": bool(arm_target_exit),
-            "activate_profit_inr": round(float(exit_giveback_activate_inr), 2) if has_exit_gb else None,
-            "giveback_pct": round(float(exit_giveback_pct), 4) if has_exit_gb else None,
-            "floor_profit_inr": round(float(exit_giveback_floor_inr), 2) if (has_exit_gb and exit_giveback_floor_inr is not None) else None,
-            "spot_condition": ex_spot_cond if has_exit_spot else None,
-            "spot_target": round(float(exit_spot_target), 2) if has_exit_spot else None,
-        }
+    exit_plan, exit_plan_err = armed_exits.validate_exit_plan(
+        target_option=target_option,
+        reference_entry_px=max_ask_price,
+        arm_target_exit=arm_target_exit,
+        exit_giveback_activate_inr=exit_giveback_activate_inr,
+        exit_giveback_pct=exit_giveback_pct,
+        exit_giveback_floor_inr=exit_giveback_floor_inr,
+        exit_spot_condition=exit_spot_condition,
+        exit_spot_target=exit_spot_target,
+    )
+    if exit_plan_err:
+        return {"status": "REJECTED", "reason": exit_plan_err}
 
     ts = float(now_ts if now_ts is not None else time.time())
     ttl_sec = max(60.0, float(ttl_minutes) * 60.0)
@@ -552,40 +530,18 @@ def evaluate_triggers_against_quotes(
         final_status = "EXECUTED" if opened else "REJECTED"
         armed_exit_res: Optional[Dict[str, Any]] = None
         if opened and isinstance(trg.get("exit_plan"), dict) and exec_res.get("trade_id"):
-            plan = trg["exit_plan"]
-            actual_entry = float(exec_res.get("entry_price") or 0.0)
-            raw_tgt = exec_res.get("target") or trg.get("target_option")
-            tgt_opt_arg = (
-                float(raw_tgt)
-                if (plan.get("arm_target_exit") and raw_tgt is not None and float(raw_tgt) > actual_entry)
-                else None
-            )
-            has_gb_or_spot = (plan.get("activate_profit_inr") is not None) or (plan.get("spot_target") is not None)
-            if tgt_opt_arg is not None or has_gb_or_spot:
-                try:
-                    import execution.trade.armed_exits as armed_exits
+            import execution.trade.armed_exits as armed_exits
 
-                    armed_exit_res = armed_exits.arm_exit(
-                        trade_id=int(exec_res["trade_id"]),
-                        action="BOOK_PROFIT",
-                        target_option=tgt_opt_arg,
-                        spot_condition=plan.get("spot_condition"),
-                        spot_target=plan.get("spot_target"),
-                        activate_profit_inr=plan.get("activate_profit_inr"),
-                        giveback_pct=float(plan.get("giveback_pct") or 0.40),
-                        floor_profit_inr=plan.get("floor_profit_inr"),
-                        reason=f"[AUTO_EXIT_ON_FILL {tid}] {trg.get('thesis', '')}".strip()[:240],
-                        exit_path=exit_path,
-                        ledger=ledger,
-                        now_ts=ts,
-                    )
-                except Exception as exc:
-                    armed_exit_res = {"status": "REJECTED", "reason": f"AUTO_EXIT_ARM_FAILED:{exc}"}
-            elif plan.get("arm_target_exit"):
-                armed_exit_res = {
-                    "status": "REJECTED",
-                    "reason": f"INVALID_EXIT_TARGET:{raw_tgt}<=entry_{actual_entry}",
-                }
+            armed_exit_res = armed_exits.apply_exit_plan_on_fill(
+                trade_id=int(exec_res["trade_id"]),
+                actual_entry_price=float(exec_res.get("entry_price") or 0.0),
+                target_option=exec_res.get("target") or trg.get("target_option"),
+                plan=trg["exit_plan"],
+                source_tag=f"[AUTO_EXIT_ON_FILL {tid}] {trg.get('thesis', '')}".strip(),
+                exit_path=exit_path,
+                ledger=ledger,
+                now_ts=ts,
+            )
 
         with _trigger_file_lock(path):
             triggers = _load_triggers_unlocked(path)

@@ -478,7 +478,19 @@ class LiveKiteFeed:
         if kite is None or not self._ensure_instruments():
             return {"status": "UNAVAILABLE"}
 
-        req_keys = ["NSE:NIFTY 50", "NSE:NIFTY BANK", "NSE:INDIA VIX"]
+        sector_index_names = (
+            "NIFTY BANK",
+            "NIFTY IT",
+            "NIFTY FIN SERVICE",
+            "NIFTY AUTO",
+            "NIFTY METAL",
+            "NIFTY PHARMA",
+            "NIFTY ENERGY",
+            "NIFTY PSU BANK",
+        )
+        req_keys = ["NSE:NIFTY 50", "NSE:NIFTY BANK", "NSE:INDIA VIX"] + [
+            f"NSE:{idx}" for idx in sector_index_names if idx != "NIFTY BANK"
+        ]
         sym_to_key: Dict[str, str] = {}
         for sym in universe:
             up = sym.upper()
@@ -541,7 +553,19 @@ class LiveKiteFeed:
             return {"ltp": round(ltp, 2), "prev_close": round(pc, 2), "chg_pct": round(chg, 2)}
 
         stock_moves.sort(key=lambda x: x["chg_pct"], reverse=True)
+        top_turnover = sorted(stock_moves, key=lambda x: x["turnover_cr"], reverse=True)[:5]
         ad_ratio = round(advances / max(1, declines), 2) if (advances + declines) > 0 else 1.0
+
+        indices_map: Dict[str, Dict[str, float]] = {
+            "NIFTY 50": _idx_summary("NSE:NIFTY 50"),
+            "NIFTY BANK": _idx_summary("NSE:NIFTY BANK"),
+            "INDIA VIX": _idx_summary("NSE:INDIA VIX"),
+        }
+        for idx in sector_index_names:
+            if idx not in indices_map:
+                summary = _idx_summary(f"NSE:{idx}")
+                if summary["ltp"] > 0:
+                    indices_map[idx] = summary
 
         return {
             "status": "LIVE_KITE_BATCH",
@@ -549,12 +573,9 @@ class LiveKiteFeed:
             "declines": declines,
             "unchanged": unchanged,
             "ad_ratio": ad_ratio,
-            "indices": {
-                "NIFTY 50": _idx_summary("NSE:NIFTY 50"),
-                "NIFTY BANK": _idx_summary("NSE:NIFTY BANK"),
-                "INDIA VIX": _idx_summary("NSE:INDIA VIX"),
-            },
+            "indices": indices_map,
             "stock_moves": stock_moves,
+            "top_turnover": top_turnover,
         }
 
     def fetch_spot_and_option_chain(

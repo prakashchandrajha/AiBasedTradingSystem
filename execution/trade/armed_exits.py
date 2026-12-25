@@ -43,6 +43,100 @@ def _resolve_open_trade(trade_id: int, ledger: Optional[Any] = None) -> Optional
     return None
 
 
+def validate_exit_plan(
+    *,
+    target_option: Optional[float] = None,
+    reference_entry_px: Optional[float] = None,
+    arm_target_exit: bool = False,
+    exit_giveback_activate_inr: Optional[float] = None,
+    exit_giveback_pct: float = 0.40,
+    exit_giveback_floor_inr: Optional[float] = None,
+    exit_spot_condition: Optional[str] = None,
+    exit_spot_target: Optional[float] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validates optional CIO auto-exit plan params shared by arm_trigger() and authorize_entry()."""
+    has_gb = exit_giveback_activate_inr is not None
+    has_spot = exit_spot_target is not None
+    if arm_target_exit:
+        tgt_val = float(target_option or 0.0)
+        if tgt_val <= 0.0:
+            return None, f"INVALID_EXIT_TARGET:{tgt_val}<=0"
+        if reference_entry_px is not None and float(reference_entry_px) > 0.0 and tgt_val <= float(reference_entry_px):
+            return None, f"INVALID_EXIT_TARGET:{tgt_val}<=entry_{reference_entry_px}"
+    if has_gb:
+        act_inr = float(exit_giveback_activate_inr or 0.0)
+        if act_inr <= 0.0:
+            return None, f"INVALID_ACTIVATE_PROFIT:{exit_giveback_activate_inr}"
+        if not (0.05 <= float(exit_giveback_pct) <= 0.90):
+            return None, f"INVALID_GIVEBACK_PCT:{exit_giveback_pct}"
+        if exit_giveback_floor_inr is not None and float(exit_giveback_floor_inr) >= act_inr:
+            return None, f"INVALID_FLOOR_PROFIT:{exit_giveback_floor_inr}>={act_inr}"
+    ex_spot_cond = _normalize_spot_condition(exit_spot_condition)
+    if has_spot:
+        if float(exit_spot_target or 0.0) <= 0.0:
+            return None, f"INVALID_SPOT_TARGET:{exit_spot_target}<=0"
+        if ex_spot_cond in (None, "__INVALID__"):
+            return None, f"INVALID_SPOT_CONDITION:{exit_spot_condition}"
+    elif ex_spot_cond == "__INVALID__":
+        return None, f"INVALID_SPOT_CONDITION:{exit_spot_condition}"
+
+    if not (arm_target_exit or has_gb or has_spot):
+        return None, None
+
+    return {
+        "arm_target_exit": bool(arm_target_exit),
+        "activate_profit_inr": round(float(exit_giveback_activate_inr), 2) if has_gb else None,
+        "giveback_pct": round(float(exit_giveback_pct), 4) if has_gb else None,
+        "floor_profit_inr": round(float(exit_giveback_floor_inr), 2) if (has_gb and exit_giveback_floor_inr is not None) else None,
+        "spot_condition": ex_spot_cond if has_spot else None,
+        "spot_target": round(float(exit_spot_target), 2) if has_spot else None,
+    }, None
+
+
+def apply_exit_plan_on_fill(
+    *,
+    trade_id: int,
+    actual_entry_price: float,
+    target_option: Optional[float],
+    plan: Dict[str, Any],
+    source_tag: str,
+    exit_path: Optional[Path] = None,
+    ledger: Optional[Any] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Arms Guardian 4s exit rules immediately after an entry opens."""
+    tgt_opt_arg = (
+        float(target_option)
+        if (plan.get("arm_target_exit") and target_option is not None and float(target_option) > actual_entry_price)
+        else None
+    )
+    has_gb_or_spot = (plan.get("activate_profit_inr") is not None) or (plan.get("spot_target") is not None)
+    if tgt_opt_arg is None and not has_gb_or_spot:
+        if plan.get("arm_target_exit"):
+            return {
+                "status": "REJECTED",
+                "reason": f"INVALID_EXIT_TARGET:{target_option}<=entry_{actual_entry_price}",
+            }
+        return None
+    try:
+        return arm_exit(
+            trade_id=int(trade_id),
+            action="BOOK_PROFIT",
+            target_option=tgt_opt_arg,
+            spot_condition=plan.get("spot_condition"),
+            spot_target=plan.get("spot_target"),
+            activate_profit_inr=plan.get("activate_profit_inr"),
+            giveback_pct=float(plan.get("giveback_pct") or 0.40),
+            floor_profit_inr=plan.get("floor_profit_inr"),
+            reason=str(source_tag or "AUTO_EXIT_ARMED_ON_FILL")[:240],
+            exit_path=exit_path,
+            ledger=ledger,
+            now_ts=now_ts,
+        )
+    except Exception as exc:
+        return {"status": "REJECTED", "reason": f"AUTO_EXIT_ARM_FAILED:{exc}"}
+
+
 def arm_exit(
     trade_id: int,
     action: str = "BOOK_PROFIT",

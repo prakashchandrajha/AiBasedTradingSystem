@@ -80,6 +80,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `HARD_E4_DELIVERY_EXIT` | E-4 delivery protection forced the exit. | Accept it; no current-month re-entry on that stock. |
 | `HARD_E5_DELIVERY_EXIT` | E-5 delivery protection forced the exit. | Accept it; no current-month re-entry on that stock. |
 | `HARD_EOD` | The hard EOD square-off ran. | Accept it; the book is 100% cash. |
+| `HARD_EOD_1455` | Guardian forced square-off of an active 0-DTE position at `14:55` IST (`EXPIRY_DAY_FLAT_1455`). | Accept it; book 0-DTE winners before `14:55`. |
 | `HARD_EOD_SQUARE_OFF` | Guardian squared off at the EOD cutoff. | Accept it; write the missed management clock into `LESSONS.md`. |
 | `HARD_OPTION_SL` | The hard option stop filled. | Accept the loss; no re-entry for 10–15 min. |
 | `HARD_SPOT_SL` | The hard spot stop filled. | Accept the loss; re-audit before any retry. |
@@ -212,8 +213,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `WAITING_CONFIRM` | Ignition DSL inside `IGNITE` awaiting `dwell_polls` and CUSUM threshold. | Wait for next poll; aborts automatically on break. |
 | `WAIT_ASK` | Ignition DSL passed confirm checks but option ask is invalid or above `max_ask_price`. | Keep waiting within TTL without burning idempotency key. |
 | `ARMED_EXIT` | Status: CIO exit rule persisted and armed in `execution/runtime/armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`; Guardian enforces every 4s. |
-| `AUTO_EXIT_ARMED_ON_FILL` | Alert: `arm_trigger` fill automatically registered CIO exit rules in `armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`. |
-| `AUTO_EXIT_ARM_FAILED` | Alert: `arm_trigger` fill opened position, but auto-arming its exit plan failed. | Call `arm_exit` / `manage_position` manually right away. |
+| `AUTO_EXIT_ARMED_ON_FILL` | Alert: `arm_trigger` / `authorize_entry` fill automatically registered CIO exit rules in `armed_exits.json`. | Monitor via `list_exits` or `get_trade_pulse`. |
+| `AUTO_EXIT_ARM_FAILED` | Alert: `arm_trigger` / `authorize_entry` fill opened position, but auto-arming its exit plan failed. | Call `arm_exit` / `manage_position` manually right away. |
 | `EXIT_GIVEBACK_ARMED` | Peak open profit cleared `activate_profit_inr`; giveback floor is now active. | Let winner run; Guardian locks floor automatically on pullback. |
 | `EXIT_RULE_EXECUTED` | Armed exit rule fired and executed via broker (`BOOK_PROFIT`/`PARTIAL_BOOK`/`EXIT`/`TRAIL_SL`). | Journal outcome and check `get_session_context`. |
 | `EXIT_RULE_GIVEBACK_LOCK` | Armed exit giveback floor breached after peak profit; profit locked automatically. | Accept fill and journal peak vs locked profit. |

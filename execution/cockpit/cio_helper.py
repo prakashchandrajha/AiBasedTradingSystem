@@ -34,7 +34,11 @@ from execution.analytics.greeks_gex import FrontierAnalyticsEngine, effective_dt
 from execution.trade.paper_ledger import AIPaperLedger  # noqa: E402
 import execution.data.screener_bridge as screener_bridge  # noqa: E402
 import execution.core.trading_calendar as trading_calendar  # noqa: E402
-from execution.analytics.position_math import estimate_spread_margin_inr, one_sigma_option_move_pts  # noqa: E402
+from execution.analytics.position_math import (  # noqa: E402
+    estimate_spread_margin_inr,
+    one_sigma_option_move_pts,
+    spot_sigma_15m_from_atr,
+)
 from execution.cockpit.trader_cockpit import INDEX_UNDERLYINGS, TraderCockpit, check_alerts, get_cockpit  # noqa: E402
 
 
@@ -143,7 +147,14 @@ def run_preflight(
                     # Do not report valid=True when /v2/profile rejects the token (e.g. DH-906).
                     dhan_info["valid"] = False
                     dhan_info["token_verified"] = False
-            dhan_info["nifty_ivr_sessions"] = len(dhan_feed.get_cached_iv_history("NIFTY"))
+            if hasattr(dhan_feed, "get_iv_cache_meta"):
+                iv_meta = dhan_feed.get_iv_cache_meta("NIFTY")
+                dhan_info["nifty_ivr_sessions"] = int(iv_meta.get("sessions") or 0)
+                dhan_info["nifty_ivr_last_date"] = iv_meta.get("last_date")
+                dhan_info["nifty_ivr_age_days"] = iv_meta.get("age_days")
+                dhan_info["nifty_ivr_stale"] = bool(iv_meta.get("stale", True))
+            else:
+                dhan_info["nifty_ivr_sessions"] = len(dhan_feed.get_cached_iv_history("NIFTY"))
         except Exception as exc:
             dhan_info = {"configured": True, "valid": False, "token_verified": False, "error": str(exc)}
 
@@ -198,9 +209,11 @@ def _format_preflight_text(rep: Dict[str, Any]) -> str:
     ]
     if ds.get("configured"):
         bal_s = f" avail=₹{ds['available_balance_inr']:.2f}" if ds.get("available_balance_inr") is not None else ""
+        iv_last = ds.get("nifty_ivr_last_date")
+        iv_tag = f"(last={iv_last}{',STALE' if ds.get('nifty_ivr_stale') else ''})" if iv_last else ""
         lines.append(
             f"DhanSession: valid={ds.get('valid')} tokenVerified={ds.get('token_verified', False)} is_today={ds.get('is_today')} date={ds.get('date')} "
-            f"dataPlan={ds.get('data_plan')} fno_active={ds.get('fno_active')}{bal_s} niftyIVR={ds.get('nifty_ivr_sessions', 0)}d"
+            f"dataPlan={ds.get('data_plan')} fno_active={ds.get('fno_active')}{bal_s} niftyIVR={ds.get('nifty_ivr_sessions', 0)}d{iv_tag}"
         )
     lines.extend([
         f"Calendar: as_of={cg['as_of']} age={cg['age_days']}d max={cg['max_age_days']}d stale={cg['stale']} ({cg['reason']})",
@@ -301,7 +314,7 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
     is_exp = bool(sess.get("is_expiry_day"))
     stag_limit = 25 if is_exp else 45
 
-    ofi = dm.get("nifty_fut_ofi_z") if dm.get("pulse_fresh") else "STALE/OFFLINE"
+    ofi = dm.get("nifty_fut_ofi_z") if dm.get("pulse_fresh") else (dm.get("dhan_ofi_status") or "OFI_OFFLINE")
     risk_tag = " [HALTED]" if pnl.get("drawdown_halted") else (" [COOLDOWN_30M_ACTIVE]" if pnl.get("cooldown_active") else "")
     lines = [
         f"=== LIVE PULSE ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | EOD={sess.get('eod_square_off_hhmm')}) ===",
@@ -332,9 +345,14 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
         pmn = t.get("position_math") or {}
         if pmn.get("status") == "OK":
             budget = pmn.get("theta_budget_minutes")
+            hor_m = float(pmn.get("horizon_minutes") or 0.0)
+            ev_part = (
+                f"EV@0drift({int(round(hor_m))}m)=₹{pmn['ev_hold_inr']:+.0f} (need vs have {pmn['p_first_required']:.2f}/{pmn['p_first_target']:.2f}, gap {pmn['conviction_gap_pct']:+.1f}pts) | "
+                if 0.0 < hor_m < 300.0
+                else ""
+            )
             lines.append(
-                f"  Hold: EV@0drift=₹{pmn['ev_hold_inr']:+.0f} (need vs have {pmn['p_first_required']:.2f}/{pmn['p_first_target']:.2f}, gap {pmn['conviction_gap_pct']:+.1f}pts)"
-                f" | Theta=₹{pmn['theta_burn_inr_per_hour']:.0f}/h budget={budget if budget is not None else 'n/a'}m"
+                f"  Hold: {ev_part}Theta=₹{pmn['theta_burn_inr_per_hour']:.0f}/h budget={budget if budget is not None else 'n/a'}m"
                 f" | 1σ=₹{pmn['one_sigma_option_move_pts']} SL/σ={pmn['stop_distance_in_noise_units']}"
                 f" Tgt={pmn['distance_to_target_atr']}ATR R={pmn['r_multiple_open']:+.2f}"
                 + (f" Giveback={pmn['giveback_from_peak_pct']}%" if pmn.get("giveback_from_peak_pct") is not None else "")
@@ -448,7 +466,7 @@ def _calibrate_contract(
             strike=strike_val,
             t_years=eff_dte / 365.0,
             iv=solved_iv,
-            spot_sigma_pts=atr_15m * 1.2533,
+            spot_sigma_pts=spot_sigma_15m_from_atr(atr_15m),
             option_type=direction,
         )["one_sigma_pts"]
     return {

@@ -61,6 +61,7 @@ from execution.analytics.position_math import (  # noqa: E402
     leg_exposure,
     one_sigma_option_move_pts,
     open_risk_inr,
+    spot_sigma_15m_from_atr,
 )
 import execution.data.screener_bridge as screener_bridge  # noqa: E402
 from execution.analytics.technical_lens import TechnicalLensEngine  # noqa: E402
@@ -2186,6 +2187,17 @@ class TraderCockpit:
         dhan_meta: Optional[Dict[str, Any]] = None
         depth_20: Optional[Dict[str, Any]] = None
         data_source = "kite"
+        cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+        b_gen = cached_b.get("six_generals") or {}
+        b_mb = cached_b.get("market_breadth") or {}
+        b_dm = cached_b.get("telemetry_macro") or {}
+        macro_flow_ctx = {
+            "gen_weighted_avg": float(b_gen.get("weighted_avg_chg_pct") or 0.0),
+            "gen_delta_15m": float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
+            "ad_ratio": float(b_mb.get("ad_ratio") or 1.0),
+            "fut_depth_imb": float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+            "ofi_status": b_dm.get("dhan_ofi_status") or ("OK" if b_dm.get("dhan_fut_depth_imb") is not None else "OFI_OFFLINE"),
+        }
         if self.dhan_feed is not None and self.dhan_feed.is_configured():
             snap = self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
             if snap is not None:
@@ -2202,14 +2214,18 @@ class TraderCockpit:
                             hist_bars = self.dhan_feed.fetch_intraday_5m_bars(sym, days=5)
                 except Exception:
                     snap = None
-            setup = self.analyze_symbol_setup(sym, snapshot=snap, hist_bars=hist_bars, screener_intel=sc_intel)
+            setup = self.analyze_symbol_setup(
+                sym, snapshot=snap, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
+            )
             if setup and include_dhan_depth:
                 try:
                     depth_20 = self.dhan_feed.fetch_depth_20_snapshot(sym, timeout_s=2.0)
                 except Exception:
                     depth_20 = None
         else:
-            setup = self.analyze_symbol_setup(sym, hist_bars=hist_bars, screener_intel=sc_intel)
+            setup = self.analyze_symbol_setup(
+                sym, hist_bars=hist_bars, screener_intel=sc_intel, macro_flow_ctx=macro_flow_ctx
+            )
 
         if not setup:
             nse_deep: Dict[str, Any] = {}
@@ -2629,6 +2645,7 @@ class TraderCockpit:
         # noise stop regardless of thesis quality. Delta+Gamma converts a one-sigma spot move into
         # the premium swing the stop must survive. Enforced only when real 5m history exists (ATR
         # known); with no history the gate is skipped rather than guessed.
+        iv_now = 0.0
         if not short_tsym and live_spot > 0 and atr_15m_hist > 0 and strike_val_for_noise > 0:
             iv_now = FrontierAnalyticsEngine.solve_effective_iv(
                 market_price=exec_px,
@@ -2644,7 +2661,7 @@ class TraderCockpit:
                     strike=strike_val_for_noise,
                     t_years=max(0.02, float(dte)) / 365.0,
                     iv=iv_now,
-                    spot_sigma_pts=atr_15m_hist * 1.2533,
+                    spot_sigma_pts=spot_sigma_15m_from_atr(atr_15m_hist),
                     option_type=d_upper,
                 )["one_sigma_pts"]
                 if noise_pts > 0 and (exec_px - sl_px) < 0.5 * noise_pts:
@@ -2753,19 +2770,34 @@ class TraderCockpit:
             if result.get("trade_id") and hasattr(self.ledger, "set_entry_context"):
                 try:
                     dp = self.telemetry_engine.read_pulse()
+                    cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+                    b_dm = cached_b.get("telemetry_macro") or {}
+                    exp_mv_pct = (
+                        round(float(iv_now) * math.sqrt(max(0.02, float(dte)) / 365.0) * 100.0, 2)
+                        if iv_now > 0
+                        else None
+                    )
                     self.ledger.set_entry_context(
                         int(result["trade_id"]),
                         {
                             "spot": real_spot or None,
                             "vwap": vwap_val or None,
                             "rv_daily": rv_daily,
+                            "atr_15m": atr_15m_hist or None,
+                            "iv_now": round(float(iv_now), 4) if iv_now > 0 else None,
+                            "expected_move_pct": exp_mv_pct,
                             "effective_dte": dte,
                             "spread_pct": spread_pct,
                             "max_risk_inr": max_risk,
                             "mc_ev_inr": (mc_eval or {}).get("expected_value_inr"),
+                            "ofi_status": b_dm.get("dhan_ofi_status") or "OFI_OFFLINE",
+                            "dhan_fut_depth_imb": b_dm.get("dhan_fut_depth_imb"),
+                            "dhan_fut_ofi_z": b_dm.get("dhan_fut_ofi_z"),
                             "india_vix": dp.india_vix if dp else None,
                             "macro_regime": dp.macro_regime if dp else None,
                             "phase": clock.get("phase"),
+                            "thesis_chars": len(thesis_text),
+                            "low_premium_warning": low_prem_warning,
                         },
                     )
                 except Exception:
@@ -3174,11 +3206,12 @@ class TraderCockpit:
         sens = st.get("sensibull") or {}
         gex = st.get("gex_nuvama") or {}
         tech = st.get("technicals") or {}
+        ivr_str = f", IVR={gex.get('ivr_label')}" if gex.get("ivr_label") not in (None, "", "UNKNOWN") else ""
         lines = [
             f"=== INSPECT {st.get('symbol')} ({st.get('setup_type')} | Bias={st.get('bias')} | Score={st.get('score')}) ===",
             f"Spot: {st.get('spot')} ({st.get('chg_pct', 0.0):+}%) | VWAP: {st.get('vwap')} | 5m ATR: {st.get('atr_5m')} | 15m ATR: {st.get('atr_15m')} | Lot: {st.get('lot_size')} | DTE_trading: {st.get('trading_days_to_expiry')} | EffDTE: {st.get('effective_dte_days')} | DeliveryBan: {st.get('delivery_blocked')}",
             f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={tech.get('ribbon_width_atr')} | Z_vwap={tech.get('z_vwap')} | ER={tech.get('efficiency_ratio')} | VWAP_Aligned={tech.get('vwap_aligned')}",
-            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')}, IVR={gex.get('ivr_label')}) | SessVRP={gex.get('session_vrp_ratio')} ({gex.get('session_vrp_regime')})",
+            f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')}{ivr_str}) | SessVRP={gex.get('session_vrp_ratio')} ({gex.get('session_vrp_regime')})",
         ]
         dhan_box = st.get("dhan") or {}
         if dhan_box:

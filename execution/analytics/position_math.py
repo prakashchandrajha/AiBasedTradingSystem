@@ -38,8 +38,16 @@ R_RATE = 0.053
 SESSION_MINUTES = 375.0
 TRADING_DAYS_PER_YEAR = 252.0
 BARS_15M_PER_DAY = 25.0
-# ATR is E|move|. For a normal variable E|X| = sigma * sqrt(2/pi), so sigma = ATR / 0.7979.
-_ATR_TO_SIGMA = math.sqrt(math.pi / 2.0)  # 1.2533
+# Step 0 tape measurement (200 15m bars each): NIFTY std(dClose)/mean(TR)=0.726,
+# BANKNIFTY=0.718, FINNIFTY=0.724 (Brownian range theory=0.627 vs old normal-E|X| bug 1.2533).
+ATR_TO_SIGMA_MEASURED = 0.72
+_ATR_TO_SIGMA = ATR_TO_SIGMA_MEASURED  # backward-compatible alias
+
+
+def spot_sigma_15m_from_atr(atr_15m_pts: float) -> float:
+    """Single source of truth converting 15m True-Range ATR into 1-sigma 15m close-to-close spot move."""
+    return max(0.0, float(atr_15m_pts or 0.0)) * ATR_TO_SIGMA_MEASURED
+
 
 DEFAULT_IV = 0.14
 
@@ -234,13 +242,13 @@ def one_sigma_option_move_pts(
 
 
 def described_sigma_annual(from_atr15_pts: float, spot: float) -> float:
-    """Relative annualised sigma implied by a 15-minute ATR in points.
+    """Relative annualised sigma implied by a 15-minute True-Range ATR in points.
 
-    sigma_15m = ATR/0.7979; 25 15-min bars per session; 252 sessions per year.
+    sigma_15m = k * ATR_15m (measured k=0.72); 25 15-min bars per session; 252 sessions per year.
     """
     if spot <= 0 or from_atr15_pts <= 0:
         return 0.0
-    sigma_15m_pts = float(from_atr15_pts) * _ATR_TO_SIGMA
+    sigma_15m_pts = spot_sigma_15m_from_atr(from_atr15_pts)
     sigma_daily_pts = sigma_15m_pts * math.sqrt(BARS_15M_PER_DAY)
     return (sigma_daily_pts / spot) * math.sqrt(TRADING_DAYS_PER_YEAR)
 
@@ -463,7 +471,7 @@ def analyze_position(
     )
 
     noise = one_sigma_option_move_pts(
-        spot, strike, t_years, iv_long, atr_15m * _ATR_TO_SIGMA, option_type
+        spot, strike, t_years, iv_long, spot_sigma_15m_from_atr(atr_15m), option_type
     )
     noise_pts = float(noise["one_sigma_pts"])
     risk_ps = max(0.05, entry_price - stop_loss)

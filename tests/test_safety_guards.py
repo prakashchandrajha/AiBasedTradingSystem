@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Regression tests for Commit B safety guards: HOLIDAY_CLOSED, VENUE_BROKER_MISMATCH, risk cap (#20/BNF), low-prem."""
+from __future__ import annotations
+
+import dataclasses
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+from execution.cockpit import session_context, trader_cockpit
+from execution.cockpit.trader_cockpit import IST, TraderCockpit, check_venue_broker_match, evaluate_session_clock
+from execution.core.trading_policy import get_trading_policy
+from execution.trade.broker_execution import PaperExecutionBroker
+from execution.trade.dhan_execution import LiveDhanExecutionBroker
+from execution.trade.paper_ledger import AIPaperLedger
+
+
+class _MinimalFeed:
+    def __init__(self, lot_size: int = 65, ask: float = 137.85, spot: float = 25400.0) -> None:
+        self._lot_size = lot_size
+        self._ask = ask
+        self._spot = spot
+
+    def get_symbol_meta(self, symbol: str) -> Dict[str, Any]:
+        return {"symbol": symbol, "lot_size": self._lot_size, "expiry": "2027-01-25", "dte_days": 20}
+
+    def fetch_spot_ltps(self, symbols: List[str]) -> Dict[str, float]:
+        return {s: self._spot for s in symbols}
+
+    def fetch_contract_quotes(self, contracts: List[str]) -> Dict[str, Dict[str, Any]]:
+        bid = max(0.05, round(self._ask - 0.10, 2))
+        return {
+            c: {
+                "bid": bid,
+                "ask": self._ask,
+                "ltp": self._ask,
+                "spread_pct": round((self._ask - bid) / max(0.05, self._ask) * 100.0, 2),
+                "depth": {"sell": [{"price": self._ask, "quantity": 10000}]},
+            }
+            for c in contracts
+        }
+
+    def fetch_historical_5m_bars(self, symbol: str, days: int = 2, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return []
+
+
+class _IdleTelemetry:
+    def get_open_symbols(self) -> List[str]:
+        return []
+
+    def read_pulse(self) -> Any:
+        return None
+
+
+def _make_cockpit(tmp_path: Path, *, policy: Any = None, feed: Any = None, now_dt: datetime) -> TraderCockpit:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    pol = policy or get_trading_policy()
+    ledger = AIPaperLedger(tmp_path / "ledger.db")
+    broker = PaperExecutionBroker(ledger=ledger)
+    cp = TraderCockpit(
+        feed=feed or _MinimalFeed(),  # type: ignore[arg-type]
+        ledger=ledger,
+        broker=broker,
+        telemetry_engine=_IdleTelemetry(),  # type: ignore[arg-type]
+        policy=pol,
+    )
+    cp._current_ist = lambda: now_dt  # type: ignore[method-assign]
+    cp._get_mc_engine = lambda: None  # type: ignore[method-assign]
+    return cp
+
+
+def _valid_thesis() -> str:
+    return "Clean institutional flow breakout above VWAP; invalidation below prior 5m swing low."
+
+
+def test_holiday_closed_blocks_christmas_2026_12_25(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe.json")
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+    xmas = datetime(2026, 12, 25, 10, 30, tzinfo=IST)
+    clock = evaluate_session_clock(get_trading_policy(), now_ist=xmas)
+    assert clock["phase"] == "HOLIDAY_CLOSED"
+    assert clock["entries_allowed"] is False
+
+    ctx = session_context.build_session_context(
+        clock,
+        get_trading_policy(),
+        heartbeat_age_s=1.0,
+        watchdog_alive=True,
+    )
+    assert ctx["doc"] == session_context.DOC_REVIEW
+    assert "authorize_entry" in ctx["forbidden_actions"]
+
+    cp = _make_cockpit(tmp_path, now_dt=xmas)
+    res = cp.authorize_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY27JAN25400CE",
+        lots=1,
+        stop_loss_option=110.0,
+        spot_stop_loss=25350.0,
+        thesis=_valid_thesis(),
+    )
+    assert res["status"] == "REJECTED"
+    assert "HOLIDAY_CLOSED" in res["reason"]
+
+
+def test_venue_broker_mismatch_rejects_live_yaml_on_paper_broker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe.json")
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+
+    live_pol = dataclasses.replace(get_trading_policy(), target_venue="LIVE")
+    paper_broker = PaperExecutionBroker(AIPaperLedger(tmp_path / "p.db"))
+    ok, msg = check_venue_broker_match(live_pol, paper_broker)
+    assert not ok and "VENUE_BROKER_MISMATCH" in msg
+
+    paper_pol = dataclasses.replace(get_trading_policy(), target_venue="PAPER")
+    dhan_broker = LiveDhanExecutionBroker(ledger=AIPaperLedger(tmp_path / "d.db"))
+    ok2, msg2 = check_venue_broker_match(paper_pol, dhan_broker)
+    assert not ok2 and "VENUE_BROKER_MISMATCH" in msg2
+
+    cp = _make_cockpit(tmp_path, policy=live_pol, now_dt=datetime(2026, 12, 24, 10, 0, tzinfo=IST))
+    res = cp.authorize_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY27JAN25400CE",
+        lots=1,
+        stop_loss_option=110.0,
+        spot_stop_loss=25350.0,
+        thesis=_valid_thesis(),
+    )
+    assert res["status"] == "REJECTED"
+    assert res["reason_code"] == "VENUE_BROKER_MISMATCH"
+
+
+def test_trade_20_and_2lot_banknifty_exceed_max_risk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe.json")
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+    live_ts = datetime(2026, 12, 24, 12, 28, tzinfo=IST)
+
+    # Trade #20 replay: 2 lots NIFTY (130 qty), entry 137.85, SL 109.50 => ₹3,685.50 risk > ₹2,625
+    cp_nifty = _make_cockpit(tmp_path / "n", feed=_MinimalFeed(lot_size=65, ask=137.85, spot=25400.0), now_dt=live_ts)
+    cp_nifty.policy = dataclasses.replace(cp_nifty.policy, demat_budget_inr=50000.0, daily_loss_limit_inr=10000.0)
+    r20 = cp_nifty.authorize_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY27JAN25450CE",
+        lots=2,
+        stop_loss_option=109.50,
+        spot_stop_loss=25350.0,
+        thesis=_valid_thesis(),
+    )
+    assert r20["status"] == "REJECTED"
+    assert "EXCEEDS_MAX_TRADE_RISK" in r20["reason"]
+
+    # 2-lot BANKNIFTY ATM: 60 qty × ₹50 SL = ₹3,000 > ₹2,625
+    cp_bnf = _make_cockpit(tmp_path / "b", feed=_MinimalFeed(lot_size=30, ask=250.0, spot=62500.0), now_dt=live_ts)
+    cp_bnf.policy = dataclasses.replace(cp_bnf.policy, demat_budget_inr=50000.0, daily_loss_limit_inr=10000.0)
+    rbnf = cp_bnf.authorize_entry(
+        symbol="BANKNIFTY",
+        direction="CE",
+        contract="BANKNIFTY27JAN62500CE",
+        lots=2,
+        stop_loss_option=200.0,
+        spot_stop_loss=62200.0,
+        thesis=_valid_thesis(),
+    )
+    assert rbnf["status"] == "REJECTED"
+    assert "EXCEEDS_MAX_TRADE_RISK" in rbnf["reason"]
+
+
+def test_low_premium_shadow_warning_and_hard_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe.json")
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+    live_ts = datetime(2026, 12, 24, 10, 0, tzinfo=IST)
+
+    # Default shadow mode warns without blocking
+    cp_warn = _make_cockpit(
+        tmp_path / "w",
+        policy=dataclasses.replace(get_trading_policy(), low_premium_hard_block=False),
+        feed=_MinimalFeed(lot_size=500, ask=10.0, spot=220.0),
+        now_dt=live_ts,
+    )
+    r_warn = cp_warn.authorize_entry(
+        symbol="SWIGGY",
+        direction="PE",
+        contract="SWIGGY27JAN220PE",
+        lots=1,
+        stop_loss_option=8.0,
+        spot_stop_loss=230.0,
+        thesis=_valid_thesis(),
+    )
+    assert r_warn["status"] == "OPENED_TRADE"
+    assert r_warn["low_premium_warning"]["floor_inr"] == 30.0
+    assert "LOW_PREMIUM_DRAG_WARN" in alerts_p.read_text(encoding="utf-8")
+
+    # Hard block mode rejects when owner enables flag
+    cp_blk = _make_cockpit(
+        tmp_path / "h",
+        policy=dataclasses.replace(get_trading_policy(), low_premium_hard_block=True),
+        feed=_MinimalFeed(lot_size=65, ask=18.0, spot=25400.0),
+        now_dt=live_ts,
+    )
+    r_blk = cp_blk.authorize_entry(
+        symbol="NIFTY",
+        direction="PE",
+        contract="NIFTY27JAN24800PE",
+        lots=1,
+        stop_loss_option=12.0,
+        spot_stop_loss=25480.0,
+        thesis=_valid_thesis(),
+    )
+    assert r_blk["status"] == "REJECTED"
+    assert r_blk["reason_code"] == "LOW_PREMIUM_DRAG"

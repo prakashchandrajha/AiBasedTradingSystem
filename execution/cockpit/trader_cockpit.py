@@ -496,6 +496,19 @@ def compute_european_session_schedule(today: date) -> Dict[str, Any]:
     }
 
 
+def check_venue_broker_match(policy: Any, broker: Any) -> Tuple[bool, str]:
+    """Detects fatal target_venue vs instantiated broker class mismatch (e.g., LIVE YAML on PAPER process)."""
+    venue = str(getattr(policy, "target_venue", "PAPER") or "PAPER").strip().upper()
+    broker_cls = type(broker).__name__ if broker is not None else "None"
+    live_classes = {"LiveDhanExecutionBroker", "LiveKiteExecutionBroker"}
+    paper_classes = {"PaperExecutionBroker"}
+    if venue == "LIVE" and broker_cls in paper_classes:
+        return False, f"VENUE_BROKER_MISMATCH:policy=LIVE,broker={broker_cls}"
+    if venue == "PAPER" and broker_cls in live_classes:
+        return False, f"VENUE_BROKER_MISMATCH:policy=PAPER,broker={broker_cls}"
+    return True, ""
+
+
 def evaluate_session_clock(
     policy: Optional[TradingPolicy] = None,
     now_ist: Optional[datetime] = None,
@@ -520,6 +533,9 @@ def evaluate_session_clock(
 
     if now.weekday() >= 5:
         phase = "WEEKEND_CLOSED"
+        entries_allowed = False
+    elif hasattr(pol, "is_trading_day") and not pol.is_trading_day(today):
+        phase = "HOLIDAY_CLOSED"
         entries_allowed = False
     elif hhmm < "09:00":
         phase = "PRE_MARKET"
@@ -2312,6 +2328,9 @@ class TraderCockpit:
                 "status": "REJECTED",
                 "reason": "RECONCILIATION_REQUIRED:spread legging must be reconciled before new entries",
             }
+        vb_ok, vb_err = check_venue_broker_match(self.policy, getattr(self, "broker", None))
+        if not vb_ok:
+            return {"status": "REJECTED", "reason": vb_err, "reason_code": "VENUE_BROKER_MISMATCH"}
         if short_tsym and not getattr(self.policy, "spread_entry_enabled", False):
             return {
                 "status": "REJECTED",
@@ -2460,6 +2479,43 @@ class TraderCockpit:
         ticket = round(exec_px * qty, 2)
         risk_per_share = max(0.05, exec_px - sl_px)
         max_risk = round(risk_per_share * qty, 2)
+
+        # 6a. Low-premium friction-drag guard (default shadow WARN; hard block only when owner flips flag).
+        low_prem_floor = float(
+            getattr(self.policy, "low_premium_index_floor_inr", 25.0)
+            if sym in INDEX_UNDERLYINGS
+            else getattr(self.policy, "low_premium_stock_floor_inr", 30.0)
+        )
+        low_prem_warning: Optional[Dict[str, Any]] = None
+        if not short_tsym and low_prem_floor > 0.0 and exec_px < low_prem_floor:
+            try:
+                est_rt_fric = float(AIPaperLedger.calculate_indian_friction(exec_px, exec_px, qty))
+            except Exception:
+                est_rt_fric = 69.0
+            drag_pct = round(est_rt_fric / max(1.0, ticket) * 100.0, 2)
+            low_prem_warning = {
+                "exec_px": exec_px,
+                "floor_inr": low_prem_floor,
+                "est_rt_friction_inr": round(est_rt_fric, 2),
+                "friction_to_ticket_pct": drag_pct,
+                "hard_blocked": bool(getattr(self.policy, "low_premium_hard_block", False)),
+            }
+            if low_prem_warning["hard_blocked"]:
+                return {
+                    "status": "REJECTED",
+                    "reason": (
+                        f"LOW_PREMIUM_DRAG:{exec_px:.2f}<₹{low_prem_floor:.2f} "
+                        f"(est_fric=₹{est_rt_fric:.2f}, {drag_pct:.2f}% of ticket)"
+                    ),
+                    "reason_code": "LOW_PREMIUM_DRAG",
+                    "low_premium_warning": low_prem_warning,
+                }
+            append_alert(
+                "WARN",
+                "LOW_PREMIUM_DRAG_WARN",
+                f"{long_tsym} @ ₹{exec_px:.2f} < floor ₹{low_prem_floor:.2f} (est RT fric ₹{est_rt_fric:.2f}, {drag_pct:.2f}%)",
+                low_prem_warning,
+            )
 
         spot_map: Optional[Dict[str, float]] = None
         required_capital = ticket
@@ -2672,6 +2728,8 @@ class TraderCockpit:
         )
         if mc_eval is not None:
             result["monte_carlo"] = mc_eval
+        if low_prem_warning is not None:
+            result["low_premium_warning"] = low_prem_warning
         if result.get("status") == "OPENED_TRADE":
             if result.get("trade_id") and hasattr(self.ledger, "set_entry_context"):
                 try:

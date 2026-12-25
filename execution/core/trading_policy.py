@@ -91,6 +91,10 @@ class TradingPolicy:
     zero_dte_new_entry_cutoff: Tuple[int, int] = (14, 30)
     # Account-wide entry cooldown that starts when SAFE MODE is cleared.
     safe_mode_exit_cooldown_minutes: float = 30.0
+    # Low-premium / friction-drag guard (default shadow warning only; owner decides hard block).
+    low_premium_hard_block: bool = False
+    low_premium_index_floor_inr: float = 25.0
+    low_premium_stock_floor_inr: float = 30.0
 
     @property
     def external_cio_only(self) -> bool:
@@ -107,6 +111,15 @@ class TradingPolicy:
 
         d = on_date or datetime.datetime.now(ZoneInfo("Asia/Kolkata")).date()
         return d.date() if isinstance(d, datetime.datetime) else d
+
+    @staticmethod
+    def is_trading_day(target_date: Any = None) -> bool:
+        """True iff `target_date` is a weekday not listed in `execution/market_calendar.yaml`."""
+        d = TradingPolicy._coerce_ist_date(target_date)
+        try:
+            return trading_calendar.is_trading_day(d)
+        except trading_calendar.CalendarError:
+            return False
 
     @staticmethod
     def is_expiry_day(target_date: Any = None) -> bool:
@@ -314,4 +327,7 @@ def get_trading_policy() -> TradingPolicy:
         price_source_max_skew_pct=price_skew,
         zero_dte_new_entry_cutoff=zero_dte_cutoff,
         safe_mode_exit_cooldown_minutes=safe_mode_cooldown,
+        low_premium_hard_block=str(risk.get("low_premium_hard_block", False)).strip().lower() in ("true", "1", "yes", "on"),
+        low_premium_index_floor_inr=max(0.0, float(risk.get("low_premium_index_floor_inr", 25.0))),
+        low_premium_stock_floor_inr=max(0.0, float(risk.get("low_premium_stock_floor_inr", 30.0))),
     )

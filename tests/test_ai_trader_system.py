@@ -840,10 +840,12 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_telemetry_macro_and_nse_qu
     )
     fd = _FakeFeed()
     led = AIPaperLedger(db_path=tmp_path / "live_test.db")
-    live_broker = LiveKiteExecutionBroker(ledger=led, feed=fd, policy=get_trading_policy())
+    live_pol = dataclasses.replace(get_trading_policy(), target_venue="LIVE")
+    live_broker = LiveKiteExecutionBroker(ledger=led, feed=fd, policy=live_pol)
     monkeypatch.setattr(live_broker, "_get_kite", lambda: _FakeKite())
 
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, bridge=bridge, feed=fd)
+    cockpit.policy = live_pol
     cockpit.broker = live_broker
     cockpit.ledger = led
 

@@ -84,6 +84,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `HARD_OPTION_SL` | The hard option stop filled. | Accept the loss; no re-entry for 10–15 min. |
 | `HARD_SPOT_SL` | The hard spot stop filled. | Accept the loss; re-audit before any retry. |
 | `HIGH_RISK` | A candidate scored high risk. | Smaller size, spread, or stand aside. |
+| `HOLIDAY_CLOSED` | NSE market holiday from `execution/market_calendar.yaml`; trading disabled. | Write notes or review only; no orders or triggers. |
 | `INVALID_DIRECTION` | Direction is not `CE` or `PE`. | Fix the call; nothing is routed. |
 | `INVALID_JSON` | The Screener bridge received an invalid JSON payload. | Fix the payload; retry once. |
 | `INVALID_LOTS` | Lots is zero or negative. | Fix the call; never round up. |
@@ -108,7 +109,9 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `LIVE_PARTIAL_REJECTED` | A partial fill was rejected. | Reconcile quantity before any new order. |
 | `LOGGED_STAND_ASIDE` | The no-trade decision was journaled. | None; that is the correct outcome. |
 | `LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE` | The long leg could not be sold after the hedge leg closed. | Reduce-only until reconciled; the leg is unprotected. |
-| `MARKET_CLOSED` | Router label: the market is closed (post-market or weekend). | Write the day up; no orders. |
+| `LOW_PREMIUM_DRAG` | Entry premium sits below the floor (`₹25` index / `₹30` stock) with `low_premium_hard_block: true`. | Pick a liquid closer-to-ATM strike or stand aside. |
+| `LOW_PREMIUM_DRAG_WARN` | Shadow warning: entry premium sits below `₹25` index / `₹30` stock (`low_premium_hard_block: false`). | Review statutory friction drag vs expected move before scaling. |
+| `MARKET_CLOSED` | Router label: the market is closed (post-market, holiday, or weekend). | Write the day up; no orders. |
 | `MAX_CONCURRENT_POSITIONS` | The concurrent-position cap is reached. | No new entry; manage what is open. |
 | `MC_ENGINE_NOT_AVAILABLE` | The Monte Carlo engine is unavailable. | Treat EV as unknown; never invent a number. |
 | `MICROSTRUCTURE_ENTRY_VETO` | A trail would land inside the exact-entry dead-zone. | Keep the current stop; re-audit the spread. |
@@ -173,6 +176,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `T_MINUS` | Physical-delivery T-minus ban (T-4 / T-5) for that stock. | No current-month entry on that stock. |
 | `UNKNOWN_REGIME` | The regime could not be classified. | Smaller size or stand aside. |
 | `UNSUPPORTED_ACTION` | The broker was asked for an action it does not implement. | Fix the call; do not retry blindly. |
+| `VENUE_BROKER_MISMATCH` | `strategy.yaml: target_venue` disagrees with the instantiated broker class (e.g. `LIVE` YAML while MCP holds `PaperExecutionBroker`). | Restart MCP/Guardian after flipping `target_venue`; never trade across mismatched venue/broker. |
 | `VERTICAL_DELTA_TOO_SMALL` | The spread's net delta is too small to pay. | Wider strikes or a single leg. |
 | `VIX_VETO` | India VIX is outside the viable band. | Stand aside or spreads only. |
 | `WAITING_BARRIER_CONFIRM` | Spot crossed barrier; waiting for `confirm_polls` consecutive holds. | Wait for the next poll; cancels if spot snaps back. |

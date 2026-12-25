@@ -78,6 +78,9 @@ def build_session_context(
     heartbeat_stale_after_s: float = 15.0,
     journal_path: Optional[str] = None,
     ivr_implemented: bool = False,
+    target_venue: Optional[str] = None,
+    running_broker: Optional[str] = None,
+    venue_broker_mismatch: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Routes one session to exactly one phase doc plus the actions it allows."""
     hhmm = str(clock.get("hhmm_ist") or "")
@@ -89,6 +92,9 @@ def build_session_context(
 
     ctx: Dict[str, Any] = {
         "clock": clock,
+        "target_venue": target_venue or str(getattr(policy, "target_venue", "PAPER")).upper(),
+        "running_broker": running_broker,
+        "venue_broker_mismatch": venue_broker_mismatch,
         "open_positions": int(open_positions),
         "triggers_armed": int(triggers_armed),
         "safe_mode": safe_mode,
@@ -165,8 +171,8 @@ def build_session_context(
             ["authorize_entry", "arm_trigger"],
         )
 
-    # 4: after the close, the day is written up, not traded.
-    if phase in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED"):
+    # 4: after the close (or on an NSE holiday/weekend), the day is written up, not traded.
+    if phase in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED"):
         return _out(
             DOC_REVIEW,
             MODE_REVIEW,
@@ -299,6 +305,10 @@ def collect_session_context(
         except Exception:
             ivr_implemented = False
 
+    broker_obj = getattr(co, "broker", None)
+    broker_name = type(broker_obj).__name__ if broker_obj is not None else None
+    _, mismatch_reason = trader_cockpit.check_venue_broker_match(policy, broker_obj)
+
     return build_session_context(
         clock,
         policy,
@@ -315,4 +325,7 @@ def collect_session_context(
         ),
         journal_path=str(JOURNAL_DIR / f"{day}.md"),
         ivr_implemented=ivr_implemented,
+        target_venue=str(getattr(policy, "target_venue", "PAPER")).upper(),
+        running_broker=broker_name,
+        venue_broker_mismatch=mismatch_reason or None,
     )

@@ -83,6 +83,9 @@ position_sizing_and_risk:
   reserve_dry_powder_inr: 0.0 # Up to 100% allowed per owner instruction
   max_concurrent_positions: 2 # Bounded to match ₹20k capital
   max_single_trade_risk_inr: 2500.0 # Owner-approved max risk per trade
+  low_premium_hard_block: false # Shadow warning only until owner approves hard-blocking
+  low_premium_index_floor_inr: 25.0 # Index option floor for friction-drag warning/block
+  low_premium_stock_floor_inr: 30.0 # Stock option floor for friction-drag warning/block
   daily_drawdown_hard_halt_pct: 0.125 # -₹2,500.00 daily halt on ₹20,000 budget
   weekly_drawdown_throttle_pct: 0.150
   monthly_drawdown_freeze_pct: 0.250

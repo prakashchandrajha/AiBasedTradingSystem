@@ -193,6 +193,19 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `NO_HISTORY` | Entry-placement tag: fewer than 2 bars of history, so the placement is `UNKNOWN`. | Journal tag only, it rejects nothing. Do not read a placement from a cold window. |
 | `NO_PRICE_OR_ATR` | Entry-placement tag: spot or ATR was missing, so the placement is `UNKNOWN`. | Journal tag only, it rejects nothing. Re-poll the snapshot. |
 | `ENTRY_PLACEMENT_LATE` | The entry sits past its leg extreme (`VETO_ENABLED` only, default off). | No entry at that price; wait for the next extreme or the retest. |
+| `ABORT_SPOT_BREACHED` | Ignition DSL abort level breached (shadow-only). | Script aborted and symbol cooldown started; re-audit structure before re-authoring. |
+| `ABSORB_FADED` | Ignition DSL absorption OFI dropped below 25% of threshold. | Script reverted from `ABSORB` to `COIL`; wait for renewed flow. |
+| `ABSORB_OFI` | Ignition DSL label: directional OFI confirmed absorption. | State label only (`COIL -> ABSORB`). |
+| `ASK_SLIPPAGE` | Ignition DSL option ask exceeded `max_ask_price` cap. | Hold trigger without firing; wait for ask inside cap. |
+| `BLOCKED_COOLDOWN` | Ignition DSL fire suppressed by per-symbol cooldown timer. | Wait until cooldown elapses; do not bypass. |
+| `COIL_BROKEN_RANGE_EXPANDED` | Ignition DSL spot range exceeded `1.5× coil_range_max_pts`. | Script reverted from `COIL` to `IDLE`; wait for fresh compression. |
+| `IGNITE_BARRIER` | Ignition DSL label: spot crossed `ignite_trigger` barrier. | State label only (`ABSORB -> IGNITE`), pending dwell + CUSUM confirm. |
+| `IGNITE_RETEST_SLIP` | Ignition DSL spot slipped back behind `ignite_trigger` during confirmation. | Dwell and CUSUM reset (`IGNITE -> ABSORB`). |
+| `NO_OP` | Ignition DSL fallback label when no transition matched. | None; inspect script state. |
+| `NO_OP_TERMINAL` | Ignition DSL tick ignored because script already fired, aborted, or expired. | Idempotency guard; author a fresh script if needed. |
+| `SYMBOL_COOLDOWN_ACTIVE` | Ignition DSL per-symbol post-fire/post-abort cooldown active. | Wait out cooldown before firing again. |
+| `WAITING_CONFIRM` | Ignition DSL inside `IGNITE` awaiting `dwell_polls` and CUSUM threshold. | Wait for next poll; aborts automatically on break. |
+| `WAIT_ASK` | Ignition DSL passed confirm checks but option ask is invalid or above `max_ask_price`. | Keep waiting within TTL without burning idempotency key. |
 
 ## 7. Output
 Every code above is written to `execution/runtime/alerts.jsonl` and/or the decision

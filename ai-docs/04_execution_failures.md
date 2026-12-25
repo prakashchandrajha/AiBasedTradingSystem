@@ -107,6 +107,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `LIVE_KITE_BATCH` | Live breadth came from Kite in one batch. | Normal; not an error. |
 | `LIVE_ORDER_REJECTED` | The broker rejected the order. | Read the typed reason; do not resubmit blindly. |
 | `LIVE_PARTIAL_REJECTED` | A partial fill was rejected. | Reconcile quantity before any new order. |
+| `LIVE_SL_L_UNPROTECTED` | Placing the resting Dhan catastrophe `SL-L` failed after retry. | Position has software Guardian stops only; inspect Dhan order book immediately and place/protect stop before adding risk. |
 | `LOGGED_STAND_ASIDE` | The no-trade decision was journaled. | None; that is the correct outcome. |
 | `LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE` | The long leg could not be sold after the hedge leg closed. | Reduce-only until reconciled; the leg is unprotected. |
 | `LOW_PREMIUM_DRAG` | Entry premium sits below the floor (`₹25` index / `₹30` stock) with `low_premium_hard_block: true`. | Pick a liquid closer-to-ATM strike or stand aside. |

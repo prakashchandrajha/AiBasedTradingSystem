@@ -14,6 +14,7 @@ from execution.trade.broker_execution import (
     BaseExecutionBroker,
     ComplianceGuard,
     LiveKiteExecutionBroker,
+    _simulate_depth_walk_px,
     resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
@@ -258,6 +259,59 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         except Exception:
             return desired_qty
 
+    def _book_walked_limit_px(
+        self,
+        tradingsymbol: str,
+        trans_type: str,
+        quantity: int,
+        ref_price: float,
+        slippage_pct: float,
+    ) -> float:
+        """Uses live order-book depth to bound marketable limit prices instead of paying blind slippage."""
+        ref = float(ref_price or 0.0)
+        is_buy = str(trans_type or "").upper() == "BUY"
+        cap_px = (
+            round_nse_tick(ref * (1.0 + slippage_pct))
+            if is_buy
+            else round_nse_tick(max(0.05, ref * (1.0 - slippage_pct)))
+        )
+        if not hasattr(self.feed, "fetch_contract_quotes") or quantity <= 0:
+            return cap_px
+        try:
+            qmap = self.feed.fetch_contract_quotes([tradingsymbol]) or {}
+            qrow = qmap.get(tradingsymbol)
+        except Exception:
+            qrow = None
+        if not isinstance(qrow, dict):
+            return cap_px
+        depth = qrow.get("depth") if isinstance(qrow.get("depth"), dict) else {}
+        levels = list(depth.get("sell" if is_buy else "buy") or [])
+        if not levels:
+            levels = list(qrow.get("asks" if is_buy else "bids") or [])
+        valid = [
+            (float(lv.get("price") or lv.get("px") or 0.0), int(lv.get("quantity") or lv.get("qty") or 0))
+            for lv in levels
+            if isinstance(lv, dict)
+            and float(lv.get("price") or lv.get("px") or 0.0) > 0
+            and int(lv.get("quantity") or lv.get("qty") or 0) > 0
+        ]
+        if not valid:
+            return cap_px
+        # Walk up to the worst level needed for full fill quantity (plus 2 ticks buffer), capped by slippage_pct.
+        rem = int(quantity)
+        worst_px = valid[0][0]
+        for px, qty_lvl in valid:
+            worst_px = px
+            rem -= qty_lvl
+            if rem <= 0:
+                break
+        walk_vwap = _simulate_depth_walk_px(qrow, trans_type, quantity, ref)
+        if is_buy:
+            target = max(ref, walk_vwap, worst_px) + 0.10
+            return round_nse_tick(min(cap_px, max(ref, target)))
+        target = min(ref, walk_vwap, worst_px) - 0.10
+        return round_nse_tick(max(cap_px, min(ref, max(0.05, target))))
+
     def _place_protected_limit(
         self,
         dhan: Any,
@@ -269,7 +323,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         allow_market_exit_recovery: bool = True,
         validity: str = "DAY",
     ) -> Tuple[str, float, int]:
-        """Places LPP-clamped marketable Limit order (with MARKET exit recovery on Error 17070)."""
+        """Places LPP-clamped marketable Limit order (book-walked when depth exists; MARKET exit recovery on 17070)."""
         sec_id, exch_seg = self.dhan_feed.resolve_contract(tradingsymbol)
         product = self._resolve_product(dhan)
         txn = _dhan_const(dhan, trans_type.upper(), trans_type.upper())
@@ -278,10 +332,12 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
 
         has_limit = float(ref_price or 0.0) > 0.0
         if has_limit:
-            raw_lim = (
-                round_nse_tick(ref_price * (1.0 + slippage_pct))
-                if txn == _dhan_const(dhan, "BUY", "BUY")
-                else round_nse_tick(max(0.05, ref_price * (1.0 - slippage_pct)))
+            raw_lim = self._book_walked_limit_px(
+                tradingsymbol=tradingsymbol,
+                trans_type=trans_type,
+                quantity=int(quantity),
+                ref_price=float(ref_price),
+                slippage_pct=float(slippage_pct),
             )
             limit_px = self.compliance.clamp_limit_price(raw_lim, ref_price, trans_type)
             otype = _dhan_const(dhan, "LIMIT", "LIMIT")
@@ -362,6 +418,15 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             return resolved_oid, self._extract_fill_price(final_info, ref_price), final_filled or int(quantity)
         raise RuntimeError(f"Dhan order {resolved_oid} timed out unfilled (status={final_st})")
 
+    def _sll_limit_price(self, trigger_price: float, cushion_mult: float = 0.90) -> Tuple[float, float]:
+        """Computes LPP-clamped SL-L (trigger, limit) pair with strict limit < trigger when trigger > 0.05."""
+        trig = round_nse_tick(float(trigger_price))
+        raw_lim = round_nse_tick(max(0.05, trig * cushion_mult))
+        lim = self.compliance.clamp_limit_price(raw_lim, trig, "SELL")
+        if trig > 0.05 and lim >= trig:
+            lim = round_nse_tick(trig - 0.05)
+        return trig, max(0.05, lim)
+
     def _place_catastrophe_sl_l(
         self,
         dhan: Any,
@@ -369,31 +434,44 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         quantity: int,
         trigger_price: float,
     ) -> Optional[str]:
-        """Places a SEBI-compliant resting SELL SL-L order protecting against process/feed failure."""
+        """Places a SEBI-compliant LPP-clamped resting SELL SL-L order with one LPP-band retry."""
         if quantity <= 0 or trigger_price <= 0:
             return None
+        last_err: Any = None
         try:
             sec_id, exch_seg = self.dhan_feed.resolve_contract(tradingsymbol)
-            trig = round_nse_tick(float(trigger_price))
-            lim = round_nse_tick(max(0.05, trig * 0.90))
-            if trig > 0.05 and lim >= trig:
-                lim = round_nse_tick(trig - 0.05)
-            sl_tag = f"SL{uuid.uuid4().hex[:14].upper()}"
-            self.compliance.acquire()
-            resp = dhan.place_order(
-                security_id=sec_id,
-                exchange_segment=_dhan_const(dhan, exch_seg, exch_seg),
-                transaction_type=_dhan_const(dhan, "SELL", "SELL"),
-                quantity=int(quantity),
-                order_type=_dhan_const(dhan, "SL", "SL"),
-                product_type=self._resolve_product(dhan),
-                price=float(lim),
-                trigger_price=float(trig),
-                validity=_dhan_const(dhan, "DAY", "DAY"),
-                tag=sl_tag,
+            for idx, cushion in enumerate((0.90, 0.95)):
+                trig, lim = self._sll_limit_price(trigger_price, cushion_mult=cushion)
+                sl_tag = f"SL{uuid.uuid4().hex[:14].upper()}"
+                self.compliance.acquire()
+                resp = dhan.place_order(
+                    security_id=sec_id,
+                    exchange_segment=_dhan_const(dhan, exch_seg, exch_seg),
+                    transaction_type=_dhan_const(dhan, "SELL", "SELL"),
+                    quantity=int(quantity),
+                    order_type=_dhan_const(dhan, "SL", "SL"),
+                    product_type=self._resolve_product(dhan),
+                    price=float(lim),
+                    trigger_price=float(trig),
+                    validity=_dhan_const(dhan, "DAY", "DAY"),
+                    tag=sl_tag,
+                )
+                if _is_dhan_ok(resp):
+                    return self._extract_order_id(resp) or None
+                last_err = _extract_data_dict(resp).get("errorMessage") or resp
+                if idx == 0 and not self.compliance.is_lpp_rejection(last_err):
+                    break
+        except Exception as exc:
+            last_err = str(exc)
+        try:
+            from execution.cockpit.trader_cockpit import append_alert
+
+            append_alert(
+                "ERROR",
+                "LIVE_SL_L_UNPROTECTED",
+                f"Failed to place resting SL-L for {tradingsymbol} qty={quantity} trig=₹{trigger_price:.2f}: {last_err}",
+                {"contract": tradingsymbol, "quantity": quantity, "trigger_price": trigger_price},
             )
-            if _is_dhan_ok(resp):
-                return self._extract_order_id(resp) or None
         except Exception:
             pass
         return None
@@ -411,10 +489,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         info = self._query_order(dhan, sl_order_id, "")
         if self._extract_order_status(info) in _DHAN_SUCCESS_STATUSES:
             return "ALREADY_TRADED", info
-        trig = round_nse_tick(float(new_trigger_price))
-        lim = round_nse_tick(max(0.05, trig * 0.90))
-        if trig > 0.05 and lim >= trig:
-            lim = round_nse_tick(trig - 0.05)
+        trig, lim = self._sll_limit_price(new_trigger_price, cushion_mult=0.90)
         try:
             self.compliance.acquire()
             resp = dhan.modify_order(
@@ -446,10 +521,17 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                 dhan.cancel_order(str(sl_order_id))
             except Exception:
                 pass
-        # Re-verify after cancel in case execution raced with cancel
+        # Re-verify after cancel in case execution raced with cancel (re-poll once if still pending)
         post = self._query_order(dhan, sl_order_id, "")
-        if self._extract_order_status(post) in _DHAN_SUCCESS_STATUSES:
+        st = self._extract_order_status(post)
+        if st in _DHAN_SUCCESS_STATUSES:
             return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
+        if st in {"PENDING", "TRANSIT"}:
+            if self.poll_interval_seconds > 0:
+                time.sleep(min(0.1, self.poll_interval_seconds))
+            post = self._query_order(dhan, sl_order_id, "")
+            if self._extract_order_status(post) in _DHAN_SUCCESS_STATUSES:
+                return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
         return False, None, fallback_px
 
     def _place_second_leg_with_chase(

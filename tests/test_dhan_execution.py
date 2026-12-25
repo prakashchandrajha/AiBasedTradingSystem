@@ -382,3 +382,111 @@ def test_paper_broker_depth_walk_slippage_on_multi_level_asks(tmp_path: Path) ->
     assert res["status"] == "OPENED_TRADE"
     # Buying 130 qty across (65 @ 138.0 + 65 @ 139.0) walks average fill to 138.50!
     assert float(res["entry_price"]) == 138.5
+
+
+def test_dhan_book_walked_limit_uses_depth_and_caps_at_2pct_fallback(tmp_path: Path) -> None:
+    class _DepthFeed:
+        def __init__(self, has_depth: bool = True) -> None:
+            self.has_depth = has_depth
+
+        def fetch_contract_quotes(self, syms: List[str]) -> Dict[str, Any]:
+            if not self.has_depth:
+                return {}
+            return {
+                "NIFTY26DEC25450CE": {
+                    "ask": 138.0,
+                    "depth": {"sell": [{"price": 138.0, "quantity": 65}, {"price": 139.0, "quantity": 65}]},
+                }
+            }
+
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-BW"}},
+        {"status": "success", "data": {"orderId": "SL-BW"}},
+        {"status": "success", "data": {"orderId": "ORD-ND"}},
+        {"status": "success", "data": {"orderId": "SL-ND"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 138.5, "filledQty": 130}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 138.0, "filledQty": 130}},
+    ]
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    b_depth = LiveDhanExecutionBroker(
+        ledger=AIPaperLedger(tmp_path / "bw1.db"),
+        feed=_DepthFeed(has_depth=True),  # type: ignore[arg-type]
+        dhan_feed=dfeed,
+        dhan_client=dhan,
+        poll_attempts=2,
+        poll_interval_seconds=0.0,
+    )
+    b_depth.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=138.0, sl=110.0, target=180.0, thesis="depth walk live",
+        clock=_test_clock(), max_risk=3640.0, ticket=17940.0,
+    )
+    assert dhan.place_order.call_args_list[0].kwargs["price"] == 139.1  # worst 139.0 + 0.10, << 140.75 (2%)
+
+    b_nodepth = LiveDhanExecutionBroker(
+        ledger=AIPaperLedger(tmp_path / "bw2.db"),
+        feed=_DepthFeed(has_depth=False),  # type: ignore[arg-type]
+        dhan_feed=dfeed,
+        dhan_client=dhan,
+        poll_attempts=2,
+        poll_interval_seconds=0.0,
+    )
+    b_nodepth.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=138.0, sl=110.0, target=180.0, thesis="no depth fallback",
+        clock=_test_clock(), max_risk=3640.0, ticket=17940.0,
+    )
+    assert dhan.place_order.call_args_list[2].kwargs["price"] == 140.75  # 138.0 * 1.02 rounded
+
+
+def test_dhan_sll_lpp_clamp_retry_and_partial_entry_qty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import execution.cockpit.trader_cockpit as tc
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(tc, "ALERTS_LOG_PATH", alerts_p)
+
+    dhan = _make_mock_dhan()
+    # Entry fills PART_TRADED (65 of 130); SL-L #1 rejects 17070, retry #2 succeeds with tighter LPP clamp
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-P"}},
+        {"status": "failure", "data": {"errorMessage": "Error 17070 LPP band exceeded"}},
+        {"status": "success", "data": {"orderId": "SL-RETRY"}},
+    ]
+    dhan.get_order_by_id.return_value = {
+        "status": "success",
+        "data": {"orderStatus": "PART_TRADED", "averageTradedPrice": 140.0, "filledQty": 65},
+    }
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=AIPaperLedger(tmp_path / "part.db"),
+        dhan_feed=dfeed,
+        dhan_client=dhan,
+        poll_attempts=2,
+        poll_interval_seconds=0.0,
+    )
+    ent = broker.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=140.0, sl=120.0, target=180.0, thesis="partial entry + SL-L retry",
+        clock=_test_clock(), max_risk=2600.0, ticket=18200.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    assert ent["quantity"] == 65
+    assert ent["exchange_sl_order_id"] == "SL-RETRY"
+    # Both SL-L calls sized to actual filledQty=65 (not 130) and clamped inside LPP around trigger=120.0
+    sl1 = dhan.place_order.call_args_list[1].kwargs
+    sl2 = dhan.place_order.call_args_list[2].kwargs
+    assert sl1["quantity"] == 65 and sl2["quantity"] == 65
+    assert sl1["price"] >= broker.compliance.nse_lpp_band(120.0)[0]
+    assert sl2["price"] == 114.0  # 120 * 0.95
+
+    # When both SL-L attempts fail, LIVE_SL_L_UNPROTECTED alert must be written
+    dhan.place_order.side_effect = [
+        {"status": "failure", "data": {"errorMessage": "Error 17070 LPP"}},
+        {"status": "failure", "data": {"errorMessage": "Error 17070 LPP"}},
+    ]
+    assert broker._place_catastrophe_sl_l(dhan, "NIFTY26DEC25450CE", 65, 120.0) is None
+    assert "LIVE_SL_L_UNPROTECTED" in alerts_p.read_text(encoding="utf-8")
+

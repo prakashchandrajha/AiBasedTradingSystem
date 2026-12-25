@@ -24,15 +24,16 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open)
 ## Decision table
 | Question | Read | If bad |
 |---|---|---|
-| Did the filters work? | `ai_cio_decisions` (STAND_ASIDE reasons vs outcomes) | Name the failing pillar; tighten the filter, not the sizing |
-| Did friction eat the edge? | `eod_review` friction vs gross | Raise the target bar, or trade spreads only |
+| Did the filters work (no-trade credit)? | `ai_cio_decisions` (`STAND_ASIDE` reasons vs later spot move) | Credit good skips; tighten failing pillar, not sizing |
+| Did friction eat the edge? | `eod_review` friction vs gross | Raise the target bar, or cut tiny flat scratches |
 | Did holds run too long? | minutes open vs `theta_budget_minutes` | Shorter stagnation clock, earlier invalidation exit |
 | Were stops noise stops? | exit reason + `stop_distance_in_noise_units` | Widen structurally, not arbitrarily |
+| Was thesis `CONFIDENCE %` calibrated (Brier)? | `CONFIDENCE` vs realized `1/0` win across `50+` trades (`offline_edge.brier_score`) | Overconfident guesses → shrink size until Brier beats `0.25` |
+| Were any manual overrides (`corr=NA`) taken? | Broker order book vs desk journal | Log `who / why / counterfactual` net of statutory drag |
 | Did two decisions contradict? | decisions timeline | One rule, written into `LESSONS.md` |
 
 ## Output
-1. `ai-docs/journal/YYYY-MM-DD.md`: trades, decisions, friction, hold times, what the
-   filters saw.
+1. `ai-docs/journal/YYYY-MM-DD.md`: trades, decisions (including credited no-trades), manual-override counterfactuals, friction, hold times, and `CONFIDENCE` outcomes.
 2. One row in `ai-docs/LESSONS.md` if anything went wrong today.
 3. An `OPEN_QUESTIONS.md` row if a rule is still unclear.
 

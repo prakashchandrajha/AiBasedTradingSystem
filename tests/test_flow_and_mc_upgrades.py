@@ -758,6 +758,57 @@ def test_ev_parity_default_and_zero_ou_sync() -> None:
         assert res_zou.get("verdict") != "DIVERGENT"
 
 
+def test_mcuda_bridge_mode_flag_and_adverse_bgk() -> None:
+    import math
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    assert APEXConfig().bridge_mode == "legacy"
+    with pytest.raises(ValueError, match="bridge_mode"):
+        APEXConfig(bridge_mode="invalid_mode")
+
+    # Unit check: adverse-only BGK shifts adverse endpoint inward at poll=4s, leaving favorable endpoint untouched
+    x_prev = torch.zeros(4, 5)
+    x_curr = torch.zeros(4, 5)
+    x_lo = torch.full((4, 5), -0.01)
+    x_hi = torch.full((4, 5), +0.01)
+    v_step = torch.full((4, 5), 0.0001)
+    for is_ce in (True, False):
+        x_adv, x_fav = EnhancedAPEXOptionMonteCarlo._apply_adverse_bgk_shift(
+            x_lo, x_hi, x_prev, x_curr, v_step, torch.tensor(is_ce), 4.0
+        )
+        if is_ce:
+            assert float(x_adv.mean()) > -0.01 and float(x_adv.max()) <= 0.0
+            assert float((x_fav - x_hi).abs().max()) == 0.0
+        else:
+            assert float(x_adv.mean()) < +0.01 and float(x_adv.min()) >= 0.0
+            assert float((x_fav - x_lo).abs().max()) == 0.0
+
+    # CUDA-graph / eager execution of both ATM (O1) and OTM (sub5 fallback) in joint_o1 and substeps5
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for mode in ("joint_o1", "substeps5"):
+        mc = EnhancedAPEXOptionMonteCarlo(
+            APEXConfig(n_paths=2_000, executor_poll_seconds=4.0, bridge_mode=mode, use_cuda_graph=(dev == "cuda")),
+            device=dev,
+        )
+        for strike in (25_000.0, 25_150.0):
+            r = mc.simulate(
+                spot=25_000.0,
+                strike=strike,
+                option_type="CE",
+                days_to_expiry=2.0,
+                iv=0.14,
+                vwap=24_985.0,
+                daily_vol=0.0075,
+                entry_bar=3,
+                seed=7,
+            )
+            assert math.isfinite(float(r["expected_value_inr"]))
+            assert 0.0 <= float(r["p_loss_hard_stop"]) <= 1.0
+            assert 0.0 <= float(r["p_win_target"]) <= 1.0
+
+
+
 
 
 

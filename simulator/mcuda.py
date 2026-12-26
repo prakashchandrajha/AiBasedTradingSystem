@@ -266,6 +266,7 @@ class APEXConfig:
     use_expiry_settle_tau: bool = True       # 0-DTE final-30m VWAP Asian variance compression (settle_tau)
     expiry_ou_cutoff_bar: int = 64           # 0-DTE OU detachment bar (64 = 14:35 IST; kmr=0 afterward)
     vwap_min_weight: float = 0.0             # opt-in late-session VWAP floor (e.g. 1/18 = 0.0556)
+    bridge_mode: str = "legacy"              # "legacy" | "joint_o1" (rho_sv + adv-only BGK + OTM sub5) | "substeps5"
 
     # ---- statutory friction (NSE Options, Rates Effective 1-Apr-2026) -----
     stt_sell_pct: float = 0.0015             # 0.15% on sell-side premium turnover
@@ -315,6 +316,10 @@ class APEXConfig:
             raise ValueError("vwap_min_weight must be in [0.0, 1.0]")
         if self.expiry_ou_cutoff_bar < 0:
             raise ValueError("expiry_ou_cutoff_bar must be non-negative")
+        if self.bridge_mode not in ("legacy", "joint_o1", "substeps5"):
+            raise ValueError(
+                f"bridge_mode must be legacy, joint_o1, or substeps5; got {self.bridge_mode!r}"
+            )
 
     @staticmethod
     def _merge_calibration_mapping(raw: Any) -> Tuple[Dict[str, Any], bool]:
@@ -812,9 +817,125 @@ class EnhancedAPEXOptionMonteCarlo:
             "volga": volga,
         }
 
+    @staticmethod
+    def _apply_adverse_bgk_shift(
+        x_lo: torch.Tensor,
+        x_hi: torch.Tensor,
+        x_prev: torch.Tensor,
+        x_curr: torch.Tensor,
+        v_step: torch.Tensor,
+        is_call: torch.Tensor,
+        poll_seconds: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Broadie-Glasserman-Kou (0.5826) poll correction on STOP/adverse side ONLY (resting target = 0 lag)."""
+        x_min_ep = torch.minimum(x_prev, x_curr)
+        x_max_ep = torch.maximum(x_prev, x_curr)
+        if poll_seconds < 300.0:
+            m_poll = 300.0 / max(0.5, float(poll_seconds))
+            bgk = 0.5825971579 * torch.sqrt((v_step / m_poll).clamp_min(1e-18))
+            x_adv = torch.where(
+                is_call,
+                torch.minimum(x_min_ep, x_lo + bgk),
+                torch.maximum(x_max_ep, x_hi - bgk),
+            )
+        else:
+            x_adv = torch.where(is_call, x_lo, x_hi)
+        x_fav = torch.where(is_call, x_hi, x_lo)
+        return x_adv, x_fav
+
+    def _substep_bridge_extremes(
+        self,
+        *,
+        x_prev: torch.Tensor,
+        x_cont_end: torch.Tensor,
+        j_arr: torch.Tensor,
+        v_bb: torch.Tensor,
+        sk_arr: torch.Tensor,
+        ln_iv_cum: torch.Tensor,
+        kvec: torch.Tensor,
+        tau_cl: torch.Tensor,
+        strike: torch.Tensor,
+        phi: torch.Tensor,
+        iv0: torch.Tensor,
+        x0: torch.Tensor,
+        m0: torch.Tensor,
+        is_call: torch.Tensor,
+        m_sub: int = 5,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized m_sub-substep intrabar bridge with joint (X, iv) correlation and adverse-only BGK."""
+        c, dev, f32 = self.cfg, x_prev.device, torch.float32
+        K, P = x_prev.shape
+        starts: List[torch.Tensor] = []
+        ends: List[torch.Tensor] = []
+        cur_x = x_prev
+        for s in range(m_sub - 1):
+            rem_s = float(m_sub - s)
+            alpha_s = 1.0 / rem_s
+            std_s = torch.sqrt((((rem_s - 1.0) / (rem_s * float(m_sub))) * v_bb).clamp_min(1e-18))
+            nxt_x = cur_x + alpha_s * (x_cont_end - cur_x) + std_s * torch.randn(K, P, device=dev)
+            starts.append(cur_x)
+            ends.append(nxt_x)
+            cur_x = nxt_x
+        starts.append(cur_x)
+        ends.append(x_cont_end)
+        x0_c = torch.stack(starts, dim=0)
+        x1_c = torch.stack(ends, dim=0)
+
+        v_sub = (v_bb / float(m_sub)).unsqueeze(0)
+        lo_c, hi_c = sample_brownian_bridge_extremes(x0_c, x1_c, v_sub)
+
+        j_slot = torch.randint(0, m_sub, (1, K, P), device=dev)
+        s_grid = torch.arange(m_sub, device=dev).view(m_sub, 1, 1)
+        after_j = (s_grid > j_slot).to(f32) * j_arr.unsqueeze(0)
+        at_j = (s_grid == j_slot).to(f32) * j_arr.unsqueeze(0)
+        x0_sub = x0_c + after_j
+        x1_sub = x1_c + after_j + at_j
+        lo_sub = torch.minimum(
+            torch.minimum(lo_c + after_j, lo_c + after_j + at_j.clamp_max(0.0)),
+            torch.minimum(x0_sub, x1_sub),
+        )
+        hi_sub = torch.maximum(
+            torch.maximum(hi_c + after_j, hi_c + after_j + at_j.clamp_min(0.0)),
+            torch.maximum(x0_sub, x1_sub),
+        )
+
+        x_adv_sub, x_fav_sub = self._apply_adverse_bgk_shift(
+            lo_sub, hi_sub, x0_sub, x1_sub, v_bb.unsqueeze(0), is_call, c.executor_poll_seconds
+        )
+        jmid = ((torch.arange(m_sub, device=dev, dtype=f32) + 0.5) / float(m_sub)).view(m_sub, 1, 1)
+        tau_sub = ((1.0 - jmid) * tau_cl[:-1].unsqueeze(0) + jmid * tau_cl[1:].unsqueeze(0)).clamp_min(1e-7)
+        ln_iv_base = (
+            ln_iv_cum[:-1].unsqueeze(0)
+            + jmid * (ln_iv_cum[1:] - ln_iv_cum[:-1]).unsqueeze(0)
+            - 0.5 * (c.iv_noise_per_bar ** 2) * (kvec[:-1].unsqueeze(0) + jmid)
+        )
+        iv_slope = ((c.iv_noise_per_bar * c.spot_vol_corr) / sk_arr.clamp_min(1e-6)).unsqueeze(0)
+        chord_sub = 0.5 * (x0_sub + x1_sub)
+        max_dx = 4.0 * sk_arr.unsqueeze(0)
+        dx_adv = (x_adv_sub - chord_sub).clamp(-max_dx, max_dx)
+        dx_fav = (x_fav_sub - chord_sub).clamp(-max_dx, max_dx)
+        ivfac_sub = torch.stack(
+            [torch.exp(ln_iv_base + iv_slope * dx_adv), torch.exp(ln_iv_base + iv_slope * dx_fav)],
+            dim=0,
+        )
+        prem_sub = self._price_b76(
+            torch.stack([x_adv_sub, x_fav_sub], dim=0),
+            tau_sub.unsqueeze(0),
+            strike,
+            phi,
+            iv0,
+            x0,
+            m0,
+            ivfac_sub,
+            need_greeks=False,
+        )["prem"]
+        prem_adv_sub, prem_fav_sub = prem_sub.unbind(0)
+        x_fav_bar = torch.where(is_call, x_fav_sub.max(dim=0).values, x_fav_sub.min(dim=0).values)
+        return prem_adv_sub.min(dim=0).values, prem_fav_sub.max(dim=0).values, torch.exp(x_fav_bar)
+
     # ------------------------------------------------------------ GPU kernel
     @torch.no_grad()
-    def _core(self, prm: torch.Tensor, entry_bar: int, K: int) -> Dict[str, torch.Tensor]:
+    def _core(self, prm: torch.Tensor, entry_bar: int, K: int, use_sub5: bool = False) -> Dict[str, torch.Tensor]:
         """Full APEX simulation pipeline. Pure device code: zero .item(), zero host branch."""
         c, dev, P, f32 = self.cfg, self.device, self.P, torch.float32
         (
@@ -1084,53 +1205,92 @@ class EnhancedAPEXOptionMonteCarlo:
             X_curr = X[1:]
             v_bb = (sk_arr * tmix).square().clamp_min(1e-18)
             X_cont_end = X_curr - J_arr
-            u_lo1 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
-            u_hi1 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
-            bb_lo_c, bb_hi_c = sample_brownian_bridge_extremes(
-                X_prev, X_cont_end, v_bb, u_lo1, u_hi1
-            )
-
-            if c.use_jump_split_bridge:
-                has_j = J_arr.abs() > 1e-12
-                th = torch.empty(K, P, device=dev).uniform_(0.02, 0.98)
-                x_th = (
-                    X_prev
-                    + th * (X_cont_end - X_prev)
-                    + torch.sqrt((th * (1.0 - th) * v_bb).clamp_min(1e-18))
-                    * torch.randn(K, P, device=dev)
-                )
-                u_lo2 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
-                u_hi2 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
-                lo_pre, hi_pre = sample_brownian_bridge_extremes(
-                    X_prev, x_th, th * v_bb, u_lo1, u_hi1
-                )
-                lo_post, hi_post = sample_brownian_bridge_extremes(
-                    x_th + J_arr, X_curr, (1.0 - th) * v_bb, u_lo2, u_hi2
-                )
-                X_lo = torch.where(has_j, torch.minimum(lo_pre, lo_post), bb_lo_c)
-                X_hi = torch.where(has_j, torch.maximum(hi_pre, hi_post), bb_hi_c)
-            else:
-                X_lo = torch.minimum(bb_lo_c, bb_lo_c + J_arr.clamp_max(0.0))
-                X_hi = torch.maximum(bb_hi_c, bb_hi_c + J_arr.clamp_min(0.0))
-
-            X_lo = torch.minimum(X_lo, torch.minimum(X_prev, X_curr))
-            X_hi = torch.maximum(X_hi, torch.maximum(X_prev, X_curr))
-
             is_call = phi > 0.0
-            X_adv = torch.where(is_call, X_lo, X_hi)
-            X_fav = torch.where(is_call, X_hi, X_lo)
-            S_fav = torch.exp(X_fav)
 
-            # Single fused [2, K, P] Black-76 pricing pass for intrabar adverse & favorable
-            X_ext = torch.stack([X_adv, X_fav], dim=0)                        # [2, K, P]
-            tau_mid = tau_mid_grid.unsqueeze(0)                               # [1, K, 1]
-            ivfac_mid = (0.5 * (ivfac[:-1] + ivfac[1:])).unsqueeze(0)         # [1, K, P]
-            prem_ext = self._price_b76(
-                X_ext, tau_mid, strike, phi, iv0, X0, m0, ivfac_mid, need_greeks=False
-            )["prem"]
-            prem_lo, prem_hi = prem_ext.unbind(0)
-            prem_lo = torch.minimum(prem_lo, prem_cl[1:])
-            prem_hi = torch.maximum(prem_hi, prem_cl[1:])
+            if use_sub5:
+                prem_lo_raw, prem_hi_raw, S_fav = self._substep_bridge_extremes(
+                    x_prev=X_prev,
+                    x_cont_end=X_cont_end,
+                    j_arr=J_arr,
+                    v_bb=v_bb,
+                    sk_arr=sk_arr,
+                    ln_iv_cum=ln_iv_cum,
+                    kvec=kvec,
+                    tau_cl=tau_cl,
+                    strike=strike,
+                    phi=phi,
+                    iv0=iv0,
+                    x0=X0,
+                    m0=m0,
+                    is_call=is_call,
+                    m_sub=5,
+                )
+                prem_lo = torch.minimum(prem_lo_raw, prem_cl[1:])
+                prem_hi = torch.maximum(prem_hi_raw, prem_cl[1:])
+            else:
+                u_lo1 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
+                u_hi1 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
+                bb_lo_c, bb_hi_c = sample_brownian_bridge_extremes(
+                    X_prev, X_cont_end, v_bb, u_lo1, u_hi1
+                )
+
+                if c.use_jump_split_bridge:
+                    has_j = J_arr.abs() > 1e-12
+                    th = torch.empty(K, P, device=dev).uniform_(0.02, 0.98)
+                    x_th = (
+                        X_prev
+                        + th * (X_cont_end - X_prev)
+                        + torch.sqrt((th * (1.0 - th) * v_bb).clamp_min(1e-18))
+                        * torch.randn(K, P, device=dev)
+                    )
+                    u_lo2 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
+                    u_hi2 = torch.rand(K, P, device=dev).clamp(1e-12, 1.0)
+                    lo_pre, hi_pre = sample_brownian_bridge_extremes(
+                        X_prev, x_th, th * v_bb, u_lo1, u_hi1
+                    )
+                    lo_post, hi_post = sample_brownian_bridge_extremes(
+                        x_th + J_arr, X_curr, (1.0 - th) * v_bb, u_lo2, u_hi2
+                    )
+                    X_lo = torch.where(has_j, torch.minimum(lo_pre, lo_post), bb_lo_c)
+                    X_hi = torch.where(has_j, torch.maximum(hi_pre, hi_post), bb_hi_c)
+                else:
+                    X_lo = torch.minimum(bb_lo_c, bb_lo_c + J_arr.clamp_max(0.0))
+                    X_hi = torch.maximum(bb_hi_c, bb_hi_c + J_arr.clamp_min(0.0))
+
+                X_lo = torch.minimum(X_lo, torch.minimum(X_prev, X_curr))
+                X_hi = torch.maximum(X_hi, torch.maximum(X_prev, X_curr))
+
+                if c.bridge_mode == "joint_o1":
+                    X_adv, X_fav = self._apply_adverse_bgk_shift(
+                        X_lo, X_hi, X_prev, X_curr, v_bb, is_call, c.executor_poll_seconds
+                    )
+                    ln_iv_mid = (
+                        0.5 * (ln_iv_cum[:-1] + ln_iv_cum[1:])
+                        - 0.5 * (c.iv_noise_per_bar ** 2) * (kvec[:-1] + 0.5)
+                    )
+                    iv_slope = (c.iv_noise_per_bar * c.spot_vol_corr) / sk_arr.clamp_min(1e-6)
+                    chord = 0.5 * (X_prev + X_curr)
+                    max_dx = 4.0 * sk_arr
+                    dx_adv = (X_adv - chord).clamp(-max_dx, max_dx)
+                    dx_fav = (X_fav - chord).clamp(-max_dx, max_dx)
+                    ivfac_ext = torch.stack(
+                        [torch.exp(ln_iv_mid + iv_slope * dx_adv), torch.exp(ln_iv_mid + iv_slope * dx_fav)],
+                        dim=0,
+                    )
+                else:
+                    X_adv = torch.where(is_call, X_lo, X_hi)
+                    X_fav = torch.where(is_call, X_hi, X_lo)
+                    ivfac_ext = (0.5 * (ivfac[:-1] + ivfac[1:])).unsqueeze(0)
+
+                S_fav = torch.exp(X_fav)
+                X_ext = torch.stack([X_adv, X_fav], dim=0)                        # [2, K, P]
+                tau_mid = tau_mid_grid.unsqueeze(0)                               # [1, K, 1]
+                prem_ext = self._price_b76(
+                    X_ext, tau_mid, strike, phi, iv0, X0, m0, ivfac_ext, need_greeks=False
+                )["prem"]
+                prem_lo, prem_hi = prem_ext.unbind(0)
+                prem_lo = torch.minimum(prem_lo, prem_cl[1:])
+                prem_hi = torch.maximum(prem_hi, prem_cl[1:])
         else:
             prem_lo = prem_cl[1:]
             prem_hi = prem_cl[1:]
@@ -1420,8 +1580,10 @@ class EnhancedAPEXOptionMonteCarlo:
         }
 
     # ------------------------------------------------------- CUDA Graph cache
-    def _get_runner(self, entry_bar: int, K: int, host_prm: torch.Tensor) -> dict:
-        key = (entry_bar, K)
+    def _get_runner(
+        self, entry_bar: int, K: int, host_prm: torch.Tensor, use_sub5: bool = False
+    ) -> dict:
+        key = (entry_bar, K, bool(use_sub5))
         ent = self._graphs.get(key)
         if ent is not None:
             return ent
@@ -1436,13 +1598,13 @@ class EnhancedAPEXOptionMonteCarlo:
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
                     for _ in range(3):                                        # warm-up allocator
-                        self._core(prm, entry_bar, K)
+                        self._core(prm, entry_bar, K, use_sub5=use_sub5)
                 torch.cuda.current_stream().wait_stream(side)
                 torch.cuda.synchronize()
 
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    out = self._core(prm, entry_bar, K)
+                    out = self._core(prm, entry_bar, K, use_sub5=use_sub5)
                 ent["graph"], ent["out"] = graph, out
             except Exception as exc:                                          # pragma: no cover
                 warnings.warn(
@@ -1593,8 +1755,11 @@ class EnhancedAPEXOptionMonteCarlo:
         if seed is not None:
             torch.manual_seed(seed)
 
+        is_otm = (phi * (math.log(strike) - math.log(spot))) > 0.002
+        use_sub5 = (c.bridge_mode == "substeps5") or (c.bridge_mode == "joint_o1" and is_otm)
+
         t_wall0 = time.perf_counter()
-        ent = self._get_runner(entry_bar, K, host)
+        ent = self._get_runner(entry_bar, K, host, use_sub5=use_sub5)
         prm = ent["prm"]
 
         if self.is_cuda:
@@ -1606,14 +1771,14 @@ class EnhancedAPEXOptionMonteCarlo:
                 ent["graph"].replay()
                 out = ent["out"]
             else:
-                out = self._core(prm, entry_bar, K)
+                out = self._core(prm, entry_bar, K, use_sub5=use_sub5)
             ev1.record()
             ev1.synchronize()                                                 # single host sync
             gpu_ms = ev0.elapsed_time(ev1)
         else:
             t0 = time.perf_counter()
             prm.copy_(host)
-            out = self._core(prm, entry_bar, K)
+            out = self._core(prm, entry_bar, K, use_sub5=use_sub5)
             gpu_ms = (time.perf_counter() - t0) * 1e3
 
         vals = out["stats"].cpu().tolist()

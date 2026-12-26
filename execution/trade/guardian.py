@@ -47,6 +47,7 @@ _INFLECTION_LOCK = threading.Lock()
 _STAGNATION_ALERTED: set[int] = set()
 _PROFIT_MILESTONE_ALERTED: Dict[int, float] = {}
 _GIVEBACK_WARN_PEAK: Dict[int, float] = {}
+_SPOOF_PEAK_TRACKERS: Dict[int, Any] = {}
 
 for _p in (str(REPO_ROOT), str(PROJECT_ROOT), str(EXECUTION_DIR)):
     if _p not in sys.path:
@@ -767,6 +768,12 @@ def run_guardian_cycle(
         exits.append({"rule": "HARD_EOD_SQUARE_OFF", **sq_res})
         open_trades = cockpit.ledger.get_open_trades()
 
+    spoof_peak_events: List[Dict[str, Any]] = []
+    open_tids = {int(t["trade_id"]) for t in open_trades if t.get("trade_id") is not None}
+    for _stale_tid in list(_SPOOF_PEAK_TRACKERS):
+        if _stale_tid not in open_tids:
+            _SPOOF_PEAK_TRACKERS.pop(_stale_tid, None)
+
     # 2. Hard Option SL, Spot SL, E-5/E-4 Physical Delivery Protection & Deterministic Auto-Trail per Open Position
     for trade in open_trades:
         tid = int(trade["trade_id"])
@@ -779,6 +786,34 @@ def run_guardian_cycle(
         mark, short_mark = resolve_trade_mark_from_quotes(
             trade, quotes, last_known_marks=last_known_marks
         )
+        if mark > 0:
+            try:
+                from execution.analytics.dynamic_exit import SpoofFilteredPeakTracker
+
+                trk = _SPOOF_PEAK_TRACKERS.get(tid)
+                if trk is None:
+                    trk = SpoofFilteredPeakTracker(
+                        initial_peak=float(trade.get("max_mark_seen") or trade.get("entry_price") or mark)
+                    )
+                    _SPOOF_PEAK_TRACKERS[tid] = trk
+                lq = quotes.get(long_sym) or {}
+                l_bid = float(lq.get("bid") or 0.0)
+                l_ask = float(lq.get("ask") or 0.0)
+                sp_pct = ((l_ask - l_bid) / mark * 100.0) if (l_ask >= l_bid > 0.0) else 0.0
+                sp_res = trk.update(mark, spread_pct=sp_pct)
+                if sp_res.spoof_suppressed:
+                    spoof_peak_events.append(
+                        {
+                            "trade_id": tid,
+                            "symbol": long_sym,
+                            "mark": round(mark, 2),
+                            "confirmed_peak": sp_res.confirmed_peak,
+                            "raw_peak": sp_res.raw_peak,
+                            "note": sp_res.note,
+                        }
+                    )
+            except Exception:
+                pass
         if mark > 0 and hasattr(cockpit.ledger, "update_trade_excursion"):
             try:
                 cockpit.ledger.update_trade_excursion(
@@ -1010,6 +1045,7 @@ def run_guardian_cycle(
         "exit_rule_events": exit_rule_events,
         "trailed_stops": trailed_stops,
         "trigger_events": trigger_events,
+        "spoof_peak_events": spoof_peak_events,
         "briefing_refreshed": briefing_refreshed,
     }
     _write_heartbeat(summary)

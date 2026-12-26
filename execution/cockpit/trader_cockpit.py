@@ -3581,7 +3581,7 @@ class TraderCockpit:
                 sq = (q_map or {}).get(str(short_sym)) or {}
                 # Matches resolve_trade_mark_from_quotes which values spread mark using short ask.
                 short_mark = float(sq.get("ask") or sq.get("mark") or sq.get("ltp") or 0.0) or None
-            return analyze_position(
+            pm = analyze_position(
                 direction=direction,
                 entry_price=float(trade.get("entry_price") or 0.0),
                 mark=float(mark or 0.0),
@@ -3599,6 +3599,31 @@ class TraderCockpit:
                 max_mark_seen=trade.get("max_mark_seen"),
                 session_minutes=sess_minutes,
             )
+            if isinstance(pm, dict) and pm.get("status") == "OK":
+                try:
+                    from execution.analytics.dynamic_exit import evaluate_dynamic_exit_shadow
+
+                    qty_i = max(1, int(trade.get("quantity") or 1))
+                    lots_i = max(1, int(trade.get("lots") or 1))
+                    ls_i = max(1, qty_i // lots_i)
+                    pm["dynamic_exit_shadow"] = evaluate_dynamic_exit_shadow(
+                        spot=live_spot,
+                        mark=float(mark or 0.0),
+                        entry_price=float(trade.get("entry_price") or 0.0),
+                        gamma=float(pm.get("gamma") or 0.0),
+                        delta=float(pm.get("delta") or 0.0),
+                        theta_per_day=float(pm.get("theta_inr_per_day") or 0.0) / qty_i,
+                        atr_15m=atr_15m,
+                        lot_size=ls_i,
+                        n_open_lots=lots_i,
+                        horizon_min=float(pm.get("horizon_minutes") or horizon_minutes),
+                        capital_inr=float(getattr(self.policy, "demat_budget_inr", 20000.0) or 20000.0),
+                        spread_pts=float(ctx.get("spread_width") or 0.25),
+                        confirmed_peak=trade.get("max_mark_seen"),
+                    )
+                except Exception:
+                    pass
+            return pm
         except Exception as exc:  # pragma: no cover - defensive: never break the portfolio view
             return {"status": "ERROR", "reason": str(exc)}
 

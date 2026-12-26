@@ -2135,6 +2135,33 @@ class TraderCockpit:
         # until a replay over stored sessions proves the cut is worth the lost triggers.
         score -= placement_score_penalty(placement)
 
+        flow_shadow: Optional[Dict[str, Any]] = None
+        try:
+            from execution.analytics.flow_predictor import predict_flow_alpha
+
+            b_row = breadth_row or {}
+            stream_sym = sym if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY") else "NIFTY"
+            sess_open = float(getattr(snap, "open_price", 0.0) or 0.0) or (
+                float(snap.price_history[0]) if getattr(snap, "price_history", None) else None
+            )
+            eod_hh, eod_mm = self.policy.get_eod_square_off(now_ist.date())
+            eod_dt = now_ist.replace(hour=eod_hh, minute=eod_mm, second=0, microsecond=0)
+            rem_flat_min = max(0.0, (eod_dt - now_ist).total_seconds() / 60.0)
+            flow_shadow = predict_flow_alpha(
+                direction=bias,
+                spot=float(snap.spot_price),
+                session_open=sess_open,
+                stream_entry=load_fresh_depth_stream_entry(stream_sym, max_age_s=12.0),
+                l1_imb=float(b_row.get("spot_l1_imb") or 0.0),
+                observed_volume=float(b_row.get("volume") or 0.0),
+                expected_bar_volume=float(b_row.get("expected_volume") or 0.0),
+                minutes_to_flat=rem_flat_min,
+                is_halted=bool(read_safe_mode() is not None),
+                gate_passed=False,  # Strict default until >=20d passes P0.4 OOS gate
+            )
+        except Exception:
+            flow_shadow = None
+
         return {
             "symbol": sym,
             "score": round(max(0.0, min(100.0, score)), 1),
@@ -2216,6 +2243,7 @@ class TraderCockpit:
                 "pe_spread_hint": pe_spread_hint,
             },
             "monte_carlo": mc_summary,
+            "flow_predictor_shadow": flow_shadow,
             "entry_placement": placement.to_dict(),
             "screener": sc_match,
         }

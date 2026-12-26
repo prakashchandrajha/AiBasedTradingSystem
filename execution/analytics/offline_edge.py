@@ -2,7 +2,8 @@
 """Offline calibration, walk-forward CV, RemainingEdge shadow, and multi-strike J(K) scorer (Step 3).
 
 Pure math / numpy only — zero I/O, zero live drift overrides (default drift stays 0.0
-until purged/embargoed day-grouped OOS Brier/ECE/AUC beats zero-drift).
+until >= 20 trading days pass day-clustered paired Brier t-test, unclipped calibration
+slope > 0, and ECE guard).
 """
 from __future__ import annotations
 
@@ -10,6 +11,168 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) on [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_crit_upper(df: int, *, alpha: float = 0.05) -> float:
+    """One-sided upper-tail Student-t critical value t_{1-alpha, df} (exact in pure math)."""
+    if df < 1:
+        raise ValueError("df must be >= 1")
+    target_two_tail = max(1e-9, min(0.999999, 2.0 * float(alpha)))
+    lo, hi = 0.0, 20.0
+    while _reg_inc_beta(0.5 * df, 0.5, df / (df + hi * hi)) > target_two_tail and hi < 1e6:
+        hi *= 2.0
+    for _ in range(56):
+        mid = 0.5 * (lo + hi)
+        val = _reg_inc_beta(0.5 * df, 0.5, df / (df + mid * mid))
+        if val > target_two_tail:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def clip_drift_alpha(alpha_raw: float, *, max_abs_alpha: float = 0.045) -> float:
+    """Clip drift shift alpha ONLY at MC injection time (never before calibration/ECE eval)."""
+    cap = abs(float(max_abs_alpha))
+    return max(-cap, min(cap, float(alpha_raw)))
+
+
+def calibration_slope(y_true: Sequence[float], p_unclipped: Sequence[float]) -> float:
+    """Cox logistic calibration slope on unclipped p_up: logit(P(y=1)) = a + b * logit(p_up).
+
+    Ideally b ~ 1.0; b <= 0 indicates zero or inverted monotonic ordering.
+    Evaluated on unclipped p_up so MC alpha-capping does not inflate slope/ECE.
+    """
+    y = np.asarray(y_true, dtype=float)
+    p = np.clip(np.asarray(p_unclipped, dtype=float), 1e-6, 1.0 - 1e-6)
+    if len(y) < 3 or len(y) != len(p) or np.std(p) < 1e-9 or np.std(y) < 1e-9:
+        return 0.0
+    x = np.log(p / (1.0 - p))
+    if np.std(x) < 1e-9:
+        return 0.0
+
+    # Fast 2-param Newton-Raphson with tiny ridge regularization on slope for small-n stability.
+    a = math.log(max(1e-6, float(np.mean(y))) / max(1e-6, 1.0 - float(np.mean(y))))
+    b = 1.0
+    reg = 1e-5
+    for _ in range(25):
+        eta = np.clip(a + b * x, -20.0, 20.0)
+        q = 1.0 / (1.0 + np.exp(-eta))
+        w = np.maximum(1e-9, q * (1.0 - q))
+        g0 = float(np.sum(q - y))
+        g1 = float(np.sum((q - y) * x)) + reg * b
+        h00 = float(np.sum(w)) + 1e-9
+        h01 = float(np.sum(w * x))
+        h11 = float(np.sum(w * x * x)) + reg
+        det = h00 * h11 - h01 * h01
+        if abs(det) < 1e-12:
+            break
+        da = -(h11 * g0 - h01 * g1) / det
+        db = -(-h01 * g0 + h00 * g1) / det
+        a += da
+        b = max(-20.0, min(20.0, b + db))
+        if abs(da) < 1e-7 and abs(db) < 1e-7:
+            break
+    return float(b)
+
+
+def day_clustered_brier_t_stat(
+    y_true: Sequence[float],
+    p_model: Sequence[float],
+    p_zero_drift: Sequence[float],
+    days: Optional[Sequence[str]],
+    *,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Day-clustered paired Brier improvement test across independent trading days."""
+    y = np.asarray(y_true, dtype=float)
+    pm = np.clip(np.asarray(p_model, dtype=float), 0.0, 1.0)
+    pz = np.clip(np.asarray(p_zero_drift, dtype=float), 0.0, 1.0)
+    if len(y) == 0 or len(y) != len(pm) or len(y) != len(pz):
+        raise ValueError("y_true, p_model, and p_zero_drift must be non-empty and equal length")
+    if days is None:
+        return {"n_days": 0, "mean_day_diff": 0.0, "t_stat": 0.0, "t_crit": None}
+    if len(days) != len(y):
+        raise ValueError("days must have same length as y_true")
+
+    diff_i = (pz - y) ** 2 - (pm - y) ** 2  # >0 means model beats zero-drift
+    buckets: Dict[str, List[float]] = {}
+    for d, val in zip(days, diff_i):
+        buckets.setdefault(str(d), []).append(float(val))
+    day_means = np.array([sum(vals) / len(vals) for vals in buckets.values()], dtype=float)
+    n_days = len(day_means)
+    mean_diff = float(np.mean(day_means)) if n_days > 0 else 0.0
+    if n_days < 2:
+        return {"n_days": n_days, "mean_day_diff": mean_diff, "t_stat": 0.0, "t_crit": None}
+
+    sd = float(np.std(day_means, ddof=1))
+    se = sd / math.sqrt(float(n_days))
+    if se <= 1e-12:
+        t_stat = 1e6 if mean_diff > 1e-12 else (-1e6 if mean_diff < -1e-12 else 0.0)
+    else:
+        t_stat = mean_diff / se
+    t_crit = student_t_crit_upper(n_days - 1, alpha=alpha)
+    return {
+        "n_days": n_days,
+        "mean_day_diff": mean_diff,
+        "t_stat": float(t_stat),
+        "t_crit": float(t_crit),
+    }
 
 
 def purged_embargoed_day_splits(
@@ -108,23 +271,56 @@ def drift_gate_passes_oos(
     p_model: Sequence[float],
     p_zero_drift: Sequence[float],
     *,
-    min_auc: float = 0.55,
+    days: Optional[Sequence[str]] = None,
+    min_days: int = 20,
+    alpha_level: float = 0.05,
     max_ece: float = 0.10,
+    min_cal_slope: float = 0.0,
 ) -> Dict[str, Any]:
-    """Decides whether a fitted drift model beats the zero-drift null OOS (default drift stays 0.0)."""
+    """Day-clustered OOS drift activation gate (evaluates UNCLIPPED p_up; default alpha_drift=0.0).
+
+    Replaces weak AUC>=0.55 and point-Brier bm<bz with:
+      1. Minimum independent trading days (default n_days >= 20, df >= 19).
+      2. Day-clustered paired Brier improvement t-test: t > t_{1-alpha, n_days-1}.
+      3. Positive logistic calibration slope (> min_cal_slope) on unclipped p_model.
+      4. Calibration ECE <= max(max_ece, ece_zero_drift + 0.01).
+    """
     bm = brier_score(y_true, p_model)
     bz = brier_score(y_true, p_zero_drift)
     em = expected_calibration_error(y_true, p_model)
     ez = expected_calibration_error(y_true, p_zero_drift)
     auc = roc_auc(y_true, p_model)
-    passed = (bm < bz) and (em <= max(float(max_ece), ez + 0.01)) and (auc is not None and auc >= float(min_auc))
+    slope = calibration_slope(y_true, p_model)
+    t_res = day_clustered_brier_t_stat(y_true, p_model, p_zero_drift, days, alpha=alpha_level)
+
+    n_days = int(t_res["n_days"])
+    t_stat = float(t_res["t_stat"])
+    t_crit = t_res["t_crit"]
+    sufficient_days = n_days >= max(2, int(min_days))
+    t_passed = bool(t_crit is not None and t_stat > float(t_crit))
+    slope_passed = slope > float(min_cal_slope)
+    ece_passed = em <= max(float(max_ece), ez + 0.01)
+    passed = sufficient_days and t_passed and slope_passed and ece_passed
+
     return {
         "enable_nonzero_drift": bool(passed),
+        "n_days": n_days,
+        "min_days": int(min_days),
         "brier_model": bm,
         "brier_zero_drift": bz,
+        "brier_diff_mean_day": round(float(t_res["mean_day_diff"]), 8),
+        "brier_t_stat": round(t_stat, 4),
+        "brier_t_crit": round(float(t_crit), 4) if t_crit is not None else None,
+        "cal_slope": round(slope, 4),
         "ece_model": em,
         "ece_zero_drift": ez,
         "auc_model": auc,
+        "checks": {
+            "sufficient_days": sufficient_days,
+            "brier_t_passed": t_passed,
+            "cal_slope_passed": slope_passed,
+            "ece_passed": ece_passed,
+        },
     }
 
 

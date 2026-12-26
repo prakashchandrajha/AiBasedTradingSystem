@@ -120,12 +120,13 @@ active_trade_management:
     executor_poll_seconds: 4.0         # guardian.py --poll. The MC prices the stop fill a POLLED executor
                                        # actually gets; at 300 (=bar) it assumes a fill at the 5m low, which
                                        # overstates stop losses ~2x on 0-DTE (see execution/ev_parity.py)
-    trail_to_minus_5_pct_trigger: 0.25 # At +25% gain, trail stop to -5%
-    scale_out_40_pct_trigger: 0.35     # At +35% gain, sell 40% lots into cash
-    breakeven_lock_trigger: 0.35       # Lock +2% breakeven on remaining 60%
-    uncapped_runner_allocation: 0.60   # 60% runner rides uncapped
-    runner_trailing_buffer_atr: 1.5    # Trailed by Peak - 1.5 x Underlying ATR
-    runner_trailing_buffer_option: 0.18 # Or Peak - 18% option price
+    # LEGACY / NOT RUNTIME-CONSUMED (superseded by guardian_auto_trail tiers above):
+    trail_to_minus_5_pct_trigger: 0.25 # [legacy note] At +25% gain, trail stop to -5%
+    scale_out_40_pct_trigger: 0.35     # [legacy note] At +35% gain, sell 40% lots into cash
+    breakeven_lock_trigger: 0.35       # [legacy note] Lock +2% breakeven on remaining 60%
+    uncapped_runner_allocation: 0.60   # [legacy note] 60% runner rides uncapped
+    runner_trailing_buffer_atr: 1.5    # [legacy note] Trailed by Peak - 1.5 x Underlying ATR
+    runner_trailing_buffer_option: 0.18 # [legacy note] Or Peak - 18% option price
   eod_square_off_schedule:
     opening_quarantine_start: "09:15"
     opening_quarantine_end: "09:25"

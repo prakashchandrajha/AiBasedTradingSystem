@@ -1,7 +1,7 @@
 # 07 — Post-trade review (after the flat)
 
 ## Header
-Review · 15:15 → 08:30 IST, after the flat and before the next pre-market.
+Review · after EOD square-off (`15:25` normal / `15:20` expiry CAS) → 08:30 IST, before the next pre-market.
 
 ## Read first
 `AGENTS.md`, `ai-docs/04_execution_failures.md`, `ai-docs/LESSONS.md`, today's journal.
@@ -15,7 +15,7 @@ Allowed: `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context
 Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open).
 
 ## Rules
-- **HARD** run this after 15:15 IST (after `eod_square_off`), never mid-session.
+- **HARD** run this after `eod_square_off` (`15:25` normal / `15:20` expiry CAS), never mid-session.
 - **HARD** include friction and hold time, not just gross P&L.
 - **NEVER** rewrite history: archived trades and decisions stay queryable. A red day is
   reported, not hidden.

@@ -19,9 +19,9 @@ internet jobs yourself (news, sector catalyst, global cues, why a stock moved). 
 |---|---|---|---|---|
 | Pre-market | 08:30 → 09:25, or before the open | `01_pre_market.md` | `get_session_context`, `get_trading_authority`, `get_morning_prep`, `get_compact_radar`, `cancel_trigger`, `preflight` | `authorize_entry`, `arm_trigger`, `manage_position` |
 | Before trade / selection | 09:25 → 14:40, flat, entries allowed | `02_trade_selection.md` | `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`, `arm_trigger`, `authorize_entry`, `log_stand_aside` | Any entry without a written thesis |
-| In trade | 09:25 → 15:15, at least one open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `arm_exit`, `cancel_exit`, `list_exits`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` |
-| Closing | 14:40 → 15:15; 14:55 on expiry | `03_trade_management.md` (`EXIT_ONLY`) | `manage_position` (EXIT / PARTIAL_BOOK), `arm_exit`, `cancel_exit`, `list_exits`, `check_alerts` | `authorize_entry`, `arm_trigger` |
-| Post-market | 15:15 → 08:30, flat | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger`, `manage_position`, `arm_exit` |
+| In trade | 09:25 → 15:25 (15:20 expiry), at least one open position | `03_trade_management.md` | `get_trade_pulse`, `manage_position`, `arm_exit`, `cancel_exit`, `list_exits`, `get_portfolio`, `check_alerts`, `get_eod_review` | `arm_trigger` |
+| Closing | 14:40 → 15:25 (15:20 expiry; 14:55 0-DTE) | `03_trade_management.md` (`EXIT_ONLY`) | `manage_position` (EXIT / PARTIAL_BOOK), `arm_exit`, `cancel_exit`, `list_exits`, `check_alerts` | `authorize_entry`, `arm_trigger` |
+| Post-market | EOD flat (15:25 / 15:20) → 08:30, flat | `07_post_trade_review.md` | `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context` | `authorize_entry`, `arm_trigger`, `manage_position`, `arm_exit` |
 | Safe mode / fault | any time | `08_safe_mode.md` | `get_session_context`, `manage_position` (EXIT / PARTIAL_BOOK), `arm_exit`, `cancel_exit`, `list_exits`, `check_alerts` | `authorize_entry`, `arm_trigger`, clearing the latch |
 
 The router returns `doc`, `mode` (`NORMAL` / `MANAGE_ONLY` / `EXIT_ONLY` /
@@ -96,7 +96,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | `check_alerts` | Guardian/execution alerts (unread-first, `ERROR`/`CRITICAL` pinned) | Light | After any fill, stop or fault |
 | `log_stand_aside` | Journals an explicit no-trade decision | Tiny | Whenever you skip |
 | `nse_query` | Official NSE MCP passthrough | Medium | Only facts nothing else supplies |
-| `get_eod_review` | Post-market review | Medium | After 15:15 |
+| `get_eod_review` | Post-market review | Medium | After EOD flat (`15:25` / `15:20` CAS) |
 
 ## Terms — short glossary
 

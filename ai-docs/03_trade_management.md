@@ -6,7 +6,7 @@
 ---
 
 ## 1. Header
-Phase 03 · TRADE MANAGEMENT · 09:25 – 15:15 IST, 14:55 on expiry day.
+Phase 03 · TRADE MANAGEMENT · 09:25 – 15:25 IST (15:20 expiry day, 14:55 for 0-DTE).
 
 ## 2. Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
@@ -200,7 +200,7 @@ Every position is closed or carries a valid, tightened stop, and the cycle verdi
 journaled.
 
 ## 10. Handover
-`07_post_trade_review.md` when flat after 15:15; `02_trade_selection.md` when flat with
+`07_post_trade_review.md` when flat after EOD square-off (`15:25` normal / `15:20` expiry CAS); `02_trade_selection.md` when flat with
 entries still allowed.
 
 ## 11. Related

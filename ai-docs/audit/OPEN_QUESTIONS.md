@@ -52,6 +52,6 @@ any more.
 
 | # | Question | Safe default currently active | Owner decision needed |
 |---:|---|---|---|
-| 10 | Remove `1.05×` tolerance (`₹2,625`) on `max_single_trade_risk_inr` (`₹2,500`)? | Existing `1.05×` check unchanged; regression tests confirm `#20` (`₹3,685.50`) and 2-lot BNF ATM reject. | Strict `₹2,500.00` vs keep `1.05×` (`₹2,625`). |
-| 11 | Low-premium floor (`₹25` index / `₹30` stock): shadow warning or hard block? | `low_premium_hard_block: false` in `strategy.yaml` (emits `LOW_PREMIUM_DRAG_WARN`). | Flip `low_premium_hard_block: true` or keep shadow? |
-| 12 | `14:55` 0-DTE mandatory flat & trading-host AC uptime? | `14:55` marked `NOT IMPLEMENTED (QUEUED)` (Guardian flattens at `15:20` expiry / `15:25` normal). `23 Dec 14:23:05` `journalctl` proved lid-close suspend killed all daemons. | Wire hard `14:55` flat into Guardian? Confirm laptop stays awake on AC (`systemd-inhibit`/lid sleep off) for `09:00–15:45 IST`. |
+| 10 | Remove `1.05×` tolerance (`₹2,625`) on `max_single_trade_risk_inr` (`₹2,500`)? | Owner (`2026-12-26`): *"diff trade want diff risk"* — existing `1.05×` ceiling stays untouched as safe default until explicit setup/conviction risk tiers are approved. | Provide exact conviction-tier `max_single_trade_risk_inr` values before changing risk code. |
+| 11 | Low-premium floor (`₹25` index / `₹30` stock): shadow warning or hard block? | **DECIDED (`2026-12-26`)**: Keep `low_premium_hard_block: false` in `strategy.yaml` (shadow `LOW_PREMIUM_DRAG_WARN` only). | Closed. |
+| 12 | `14:55` 0-DTE mandatory flat & trading-host AC uptime? | **`14:55` 0-DTE flat IMPLEMENTED** (`27174d0` in `guardian.py` + `d1abbb8` MC `eod_bar=68`). `23 Dec 14:23:05` `journalctl` proved lid-close suspend killed all daemons. | Confirm laptop stays awake on AC (`systemd-inhibit`/lid sleep off) for `09:00–15:45 IST` before `LIVE`. |

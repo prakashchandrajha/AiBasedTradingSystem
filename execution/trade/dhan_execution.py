@@ -15,6 +15,7 @@ from execution.trade.broker_execution import (
     ComplianceGuard,
     LiveKiteExecutionBroker,
     _simulate_depth_walk_px,
+    emit_live_order_rejected_alert,
     resolve_trade_mark_from_quotes,
     round_nse_tick,
 )
@@ -741,6 +742,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         try:
             dhan = self._get_dhan()
         except Exception as exc:
+            emit_live_order_rejected_alert("dhan", contract, exc, clock=clock, stage="session")
             return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
 
         qty = int(lots) * int(lot_size)
@@ -756,6 +758,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                     dhan, contract, "BUY", qty, ref_price=long_ref
                 )
             except Exception as exc:
+                emit_live_order_rejected_alert("dhan", contract, exc, clock=clock, stage="spread_long")
                 return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
 
             leg2 = self._place_second_leg_with_chase(
@@ -780,6 +783,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                     dhan, contract, trans_type, qty, ref_price=exec_px
                 )
             except Exception as exc:
+                emit_live_order_rejected_alert("dhan", contract, exc, clock=clock, stage="entry")
                 return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
             short_px = None
             actual_lots = max(1, actual_qty // max(1, int(lot_size)))

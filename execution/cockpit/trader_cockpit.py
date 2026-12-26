@@ -467,11 +467,18 @@ def is_reconciliation_required(path: Optional[Path] = None) -> bool:
     return read_reconciliation_required(path=path) is not None
 
 
-def append_alert(level: str, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def append_alert(
+    level: str,
+    code: str,
+    message: str,
+    details: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
     """Appends a timestamped alert event to `execution/runtime/alerts.jsonl`."""
-    now_dt = datetime.now(timezone.utc).astimezone(IST)
+    ts_val = float(now_ts) if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(ts_val, tz=timezone.utc).astimezone(IST)
     entry = {
-        "ts": time.time(),
+        "ts": ts_val,
         "timestamp_ist": now_dt.isoformat(),
         "level": str(level).upper(),
         "code": str(code).upper(),
@@ -539,6 +546,103 @@ def check_alerts(mark_read: bool = False, limit: int = 25, alerts_path: Optional
         "severity_counts": sev_all,
         "alerts": selected,
     }
+
+
+ORDER_REJECTION_STREAK_LIMIT = 3
+ORDER_REJECTION_WINDOW_SECONDS = 600.0
+
+
+def count_recent_order_rejections(
+    now_ts: Optional[float] = None,
+    window_seconds: float = ORDER_REJECTION_WINDOW_SECONDS,
+    alerts_path: Optional[Path] = None,
+    cleared_path: Optional[Path] = None,
+) -> int:
+    """Counts LIVE_ORDER_REJECTED alerts inside `[max(now-window, last_clear), now]`."""
+    ref_ts = float(now_ts) if now_ts is not None else time.time()
+    cutoff = ref_ts - max(1.0, float(window_seconds))
+    cleared = read_safe_mode_cleared(path=cleared_path)
+    if isinstance(cleared, dict) and cleared.get("cleared_at_ist"):
+        try:
+            c_dt = datetime.fromisoformat(str(cleared["cleared_at_ist"]))
+            if c_dt.tzinfo is None:
+                c_dt = c_dt.replace(tzinfo=IST)
+            cutoff = max(cutoff, c_dt.timestamp())
+        except (TypeError, ValueError):
+            pass
+
+    path = alerts_path or ALERTS_LOG_PATH
+    with _ALERTS_LOCK:
+        if not path.exists():
+            return 0
+        count = 0
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        continue
+                    try:
+                        item = json.loads(ln_s)
+                    except Exception:
+                        continue
+                    if str(item.get("code") or "").upper() != "LIVE_ORDER_REJECTED":
+                        continue
+                    try:
+                        ev_ts = float(item.get("ts") or 0.0)
+                    except (TypeError, ValueError):
+                        ev_ts = 0.0
+                    if cutoff <= ev_ts <= ref_ts + 5.0:
+                        count += 1
+        except OSError:
+            return 0
+    return count
+
+
+def latch_safe_mode(
+    reason_code: str,
+    detail: str,
+    failures: int = 0,
+    path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Writes SAFE MODE latch on disk atomically unless already active."""
+    sm_path = path or SAFE_MODE_PATH
+    existing = read_safe_mode(path=sm_path)
+    if existing is not None:
+        return existing
+    ts_val = float(now_ts) if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(ts_val, tz=timezone.utc).astimezone(IST)
+    payload: Dict[str, Any] = {
+        "reason_code": str(reason_code).upper(),
+        "consecutive_failures": int(failures),
+        "detail": detail,
+        "entered_at": ts_val,
+        "entered_at_ist": now_dt.isoformat(),
+    }
+    _atomic_write_json(sm_path, payload)
+    return payload
+
+
+def _latch_order_rejection_streak(n_rej: int, *, now_ts: float) -> Dict[str, Any]:
+    """Latches SAFE_MODE and logs a CRITICAL alert when order rejections hit streak limit."""
+    safe = latch_safe_mode(
+        "ORDER_REJECTION_STREAK",
+        f"{n_rej} LIVE_ORDER_REJECTED alerts within {int(ORDER_REJECTION_WINDOW_SECONDS // 60)}m",
+        failures=n_rej,
+        now_ts=now_ts,
+    )
+    append_alert(
+        "CRITICAL",
+        "ORDER_REJECTION_STREAK",
+        (
+            f"Latched SAFE MODE: {n_rej} broker order rejections inside "
+            f"{int(ORDER_REJECTION_WINDOW_SECONDS // 60)}m window."
+        ),
+        {"recent_rejections": n_rej, "window_seconds": ORDER_REJECTION_WINDOW_SECONDS},
+        now_ts=now_ts,
+    )
+    return safe
 
 
 def count_trading_days(
@@ -2747,6 +2851,67 @@ class TraderCockpit:
 
         return round_nse_tick(long_exec), None, spread_pct, ""
 
+    def _check_price_source_skew(
+        self,
+        sym: str,
+        live_spot: float,
+        *,
+        cross_check_spot: Optional[float] = None,
+        cross_check_source: str = "cross_check",
+    ) -> Optional[Dict[str, Any]]:
+        """Checks Kite executable spot vs fresh secondary spot sources against `price_source_max_skew_pct`."""
+        max_skew_pct = float(getattr(self.policy, "price_source_max_skew_pct", 0.05) or 0.0)
+        if live_spot <= 0.0 or max_skew_pct <= 0.0:
+            return None
+
+        refs: List[Tuple[str, float]] = []
+        if cross_check_spot is not None and float(cross_check_spot) > 0.0:
+            refs.append((cross_check_source, float(cross_check_spot)))
+
+        sym_u = str(sym or "").upper().strip()
+        if sym_u in ("NIFTY", "BANKNIFTY"):
+            try:
+                pulse = self.telemetry_engine.read_pulse()
+            except Exception:
+                pulse = None
+            if pulse is not None and bool(getattr(pulse, "is_fresh", False)):
+                src_tag = str(((getattr(pulse, "metadata", None) or {}).get("source")) or "telemetry")
+                if src_tag != "local_kite":
+                    p_spot = float(
+                        getattr(pulse, "nifty_ltp", 0.0)
+                        if sym_u == "NIFTY"
+                        else getattr(pulse, "banknifty_ltp", 0.0)
+                    )
+                    if p_spot > 0.0:
+                        refs.append((src_tag, p_spot))
+
+        for src_name, ref_px in refs:
+            skew_pct = abs(live_spot - ref_px) / live_spot * 100.0
+            if skew_pct > max_skew_pct:
+                msg = (
+                    f"{sym_u} Kite spot {live_spot:.2f} vs {src_name} {ref_px:.2f} "
+                    f"skew {skew_pct:.3f}% > {max_skew_pct:.3f}%"
+                )
+                append_alert(
+                    "WARN",
+                    "PRICE_SOURCE_DISAGREEMENT",
+                    msg,
+                    {
+                        "symbol": sym_u,
+                        "kite_spot": round(live_spot, 2),
+                        "reference_source": src_name,
+                        "reference_spot": round(ref_px, 2),
+                        "skew_pct": round(skew_pct, 4),
+                        "max_skew_pct": max_skew_pct,
+                    },
+                )
+                return {
+                    "status": "REJECTED",
+                    "reason": f"PRICE_SOURCE_DISAGREEMENT:{msg}",
+                    "reason_code": "PRICE_SOURCE_DISAGREEMENT",
+                }
+        return None
+
     def authorize_entry(
         self,
         symbol: str,
@@ -2766,6 +2931,7 @@ class TraderCockpit:
         allow_cooldown_override: bool = False,
         prefetched_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
         prefetched_spot_ltps: Optional[Dict[str, float]] = None,
+        cross_check_spot: Optional[float] = None,
         arm_target_exit: bool = False,
         exit_giveback_activate_inr: Optional[float] = None,
         exit_giveback_pct: float = 0.40,
@@ -2805,7 +2971,15 @@ class TraderCockpit:
         # 0. Hard entry blocks, checked before any risk arithmetic so nothing can slip past them:
         #    SAFE MODE (a component died), an unreconciled legging event, and spread entries
         #    while the legging protocol is disabled in strategy.yaml.
+        active_now = now_ist or self._current_ist()
+        ref_now = active_now or datetime.now(timezone.utc).astimezone(IST)
+        ref_ts = ref_now.timestamp()
+
         safe = read_safe_mode()
+        if not safe:
+            n_rej_pre = count_recent_order_rejections(now_ts=ref_ts)
+            if n_rej_pre >= ORDER_REJECTION_STREAK_LIMIT:
+                safe = _latch_order_rejection_streak(n_rej_pre, now_ts=ref_ts)
         if safe:
             return {
                 "status": "REJECTED",
@@ -2828,12 +3002,9 @@ class TraderCockpit:
                 ),
             }
 
-        active_now = now_ist or self._current_ist()
         clock = evaluate_session_clock(self.policy, now_ist=active_now)
         if not allow_after_hours and not clock["entries_allowed"]:
             return {"status": "REJECTED", "reason": f"OUTSIDE_ENTRY_WINDOW:{clock['phase']}_{clock['hhmm_ist']}"}
-
-        ref_now = active_now or datetime.now(timezone.utc).astimezone(IST)
 
         # 0b. SAFE MODE exit cooldown. Clearing the latch proves a human looked at the fault,
         #     not that it is gone; re-entering immediately turns one bad cycle into a losing day.
@@ -3079,6 +3250,9 @@ class TraderCockpit:
         if spot_map is None:
             spot_map = self.feed.fetch_spot_ltps([sym]) or {}
         live_spot = float(spot_map.get(sym) or 0.0)
+        skew_rej = self._check_price_source_skew(sym, live_spot, cross_check_spot=cross_check_spot)
+        if skew_rej is not None:
+            return skew_rej
         if spot_stop_loss is not None and live_spot > 0:
             if d_upper == "CE" and float(spot_stop_loss) >= live_spot:
                 return {"status": "REJECTED", "reason": f"CE_SPOT_SL_{spot_stop_loss}>=SPOT_{live_spot}"}
@@ -3298,6 +3472,12 @@ class TraderCockpit:
             except (TypeError, ValueError):
                 pass
         result = self.broker.execute_entry(**broker_kw)
+        if result.get("status") == "LIVE_ORDER_REJECTED":
+            n_rej = count_recent_order_rejections(now_ts=ref_ts)
+            if n_rej >= ORDER_REJECTION_STREAK_LIMIT:
+                _latch_order_rejection_streak(n_rej, now_ts=ref_ts)
+                result["safe_mode_latched"] = True
+                result["reason_code"] = "ORDER_REJECTION_STREAK"
         if mc_eval is not None:
             result["monte_carlo"] = mc_eval
         if low_prem_warning is not None:

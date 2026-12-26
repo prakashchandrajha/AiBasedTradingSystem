@@ -76,7 +76,13 @@ def _test_clock() -> Dict[str, Any]:
     return {"expiry_regime": "NORMAL_DAY", "now_ist": "2026-12-24T10:15:00+05:30"}
 
 
-def test_get_execution_broker_routes_dhan_vs_kite_and_fno_guard(tmp_path: Path) -> None:
+def test_get_execution_broker_routes_dhan_vs_kite_and_fno_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
     pol_dhan = dataclasses.replace(get_trading_policy(), target_venue="LIVE", live_broker="dhan")
     b_dhan = get_execution_broker(policy=pol_dhan, ledger=AIPaperLedger(tmp_path / "l1.db"))
     assert isinstance(b_dhan, LiveDhanExecutionBroker)
@@ -116,6 +122,7 @@ def test_get_execution_broker_routes_dhan_vs_kite_and_fno_guard(tmp_path: Path) 
     )
     assert res["status"] == "LIVE_ORDER_REJECTED"
     assert "DHAN_FNO_SEGMENT_INACTIVE" in res["error"]
+    assert "LIVE_ORDER_REJECTED" in alerts_p.read_text(encoding="utf-8")
 
 
 def test_dhan_entry_catastrophe_sll_trail_and_exit_cancels_sl(tmp_path: Path) -> None:

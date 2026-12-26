@@ -218,3 +218,143 @@ def test_low_premium_shadow_warning_and_hard_block(tmp_path: Path, monkeypatch: 
     )
     assert r_blk["status"] == "REJECTED"
     assert r_blk["reason_code"] == "LOW_PREMIUM_DRAG"
+
+
+def test_price_source_disagreement_rejects_skew_beyond_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from modules.telemetry.engine import TelemetryEngine
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe.json")
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_CLEARED_PATH", tmp_path / "safe_cleared.json")
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+
+    class _PulseBridge:
+        def __init__(self, nifty_ltp: float) -> None:
+            self.nifty_ltp = nifty_ltp
+
+        def get_market_pulse(self) -> Dict[str, Any]:
+            return {
+                "status": "OK",
+                "timestamp": time.time(),
+                "india_vix": 14.0,
+                "nifty_ltp": self.nifty_ltp,
+                "banknifty_ltp": 52000.0,
+                "macro_regime": "NEUTRAL",
+            }
+
+    live_ts = datetime(2026, 12, 24, 10, 15, tzinfo=IST)
+    bridge = _PulseBridge(nifty_ltp=25400.0)
+    tel = TelemetryEngine(pulse_path=None, master_db_path=tmp_path / "none.db", max_pulse_age_seconds=15.0, bridge=bridge)
+    tel.DEFAULT_SHM_LOCATIONS = [tmp_path / "no_shm.json"]
+    tel.DEFAULT_MASTER_DB_PATHS = [tmp_path / "no_master.db"]
+
+    cp = _make_cockpit(tmp_path / "skew", feed=_MinimalFeed(lot_size=65, ask=120.0, spot=25400.0), now_dt=live_ts)
+    cp.telemetry_engine = tel
+
+    # 1. Skew > 0.05% (25400 Kite vs 25430 Telemetry = 0.118% > 0.05%) -> REJECTED
+    bridge.nifty_ltp = 25430.0
+    rej = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(),
+    )
+    assert rej["status"] == "REJECTED"
+    assert rej["reason_code"] == "PRICE_SOURCE_DISAGREEMENT"
+    assert "PRICE_SOURCE_DISAGREEMENT" in alerts_p.read_text(encoding="utf-8")
+
+    # 2. Explicit cross_check_spot skew on a single stock also trips PRICE_SOURCE_DISAGREEMENT
+    bridge.nifty_ltp = 25400.0
+    rej_stock = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0,
+        cross_check_spot=25380.0, thesis=_valid_thesis(),
+    )
+    assert rej_stock["status"] == "REJECTED"
+    assert rej_stock["reason_code"] == "PRICE_SOURCE_DISAGREEMENT"
+
+    # 3. Within 0.05% (25400 vs 25408 = 0.031% <= 0.05%) -> OPENED_TRADE
+    bridge.nifty_ltp = 25408.0
+    ok = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0,
+        cross_check_spot=25405.0, thesis=_valid_thesis(),
+    )
+    assert ok["status"] == "OPENED_TRADE"
+
+
+def test_order_rejection_streak_latches_safe_mode_and_respects_clear_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from unittest.mock import MagicMock
+    from execution.core.safe_mode_control import clear_safe_mode
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    sm_p = tmp_path / "safe.json"
+    sm_clr_p = tmp_path / "safe_cleared.json"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", sm_p)
+    monkeypatch.setattr(trader_cockpit, "SAFE_MODE_CLEARED_PATH", sm_clr_p)
+    monkeypatch.setattr(trader_cockpit, "RECONCILIATION_REQUIRED_PATH", tmp_path / "rec.json")
+
+    t0 = datetime(2026, 12, 24, 10, 0, tzinfo=IST)
+    pol_live = dataclasses.replace(
+        get_trading_policy(),
+        target_venue="LIVE",
+        live_broker="dhan",
+        safe_mode_exit_cooldown_minutes=2.0,
+    )
+    cp = _make_cockpit(tmp_path / "rej", policy=pol_live, feed=_MinimalFeed(lot_size=65, ask=120.0, spot=25400.0), now_dt=t0)
+    dhan_broker = LiveDhanExecutionBroker(ledger=cp.ledger, policy=pol_live)
+    monkeypatch.setattr(dhan_broker, "_get_dhan", lambda: (_ for _ in ()).throw(RuntimeError("RMS_MARGIN_REJECT")))
+    cp.broker = dhan_broker
+
+    # Old rejection 12 minutes ago must NOT contribute to a fresh burst at t0.
+    trader_cockpit.append_alert("ERROR", "LIVE_ORDER_REJECTED", "old", now_ts=(t0 - timedelta(minutes=12)).timestamp())
+
+    # 1st and 2nd rejections inside 10m window do not latch yet.
+    r1 = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(), now_ist=t0,
+    )
+    r2 = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(), now_ist=t0 + timedelta(minutes=1),
+    )
+    assert r1["status"] == "LIVE_ORDER_REJECTED" and not r1.get("safe_mode_latched")
+    assert r2["status"] == "LIVE_ORDER_REJECTED" and not r2.get("safe_mode_latched")
+    assert not sm_p.exists()
+
+    # 3rd rejection within 10m latches SAFE MODE immediately; 4th is blocked pre-broker.
+    r3 = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(), now_ist=t0 + timedelta(minutes=2),
+    )
+    assert r3["status"] == "LIVE_ORDER_REJECTED" and r3.get("safe_mode_latched") is True
+    assert r3["reason_code"] == "ORDER_REJECTION_STREAK"
+    assert trader_cockpit.read_safe_mode(sm_p)["reason_code"] == "ORDER_REJECTION_STREAK"
+
+    r4 = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(), now_ist=t0 + timedelta(minutes=3),
+    )
+    assert r4["status"] == "REJECTED" and "SAFE_MODE_ACTIVE:ORDER_REJECTION_STREAK" in r4["reason"]
+
+    # Clearing at t0+3m (even inside the 10m window of t0 rejections) must NOT re-latch after cooldown expires.
+    cp._current_ist = lambda: t0 + timedelta(minutes=3)  # type: ignore[method-assign]
+    monkeypatch.setattr(dhan_broker, "get_open_positions", MagicMock(return_value=[]))
+    clr = clear_safe_mode("fixed margin band in strategy", operator="vvd", cockpit=cp, safe_mode_path=sm_p, cleared_path=sm_clr_p)
+    assert clr["status"] == "CLEARED"
+
+    monkeypatch.setattr(dhan_broker, "execute_entry", lambda **_k: {"status": "OPENED_TRADE", "trade_id": 99})
+    r_after_clr = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=95.0, spot_stop_loss=25340.0, thesis=_valid_thesis(),
+        now_ist=t0 + timedelta(minutes=6),
+    )
+    assert r_after_clr["status"] == "OPENED_TRADE"
+    assert not sm_p.exists()
+

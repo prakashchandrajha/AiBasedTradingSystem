@@ -122,6 +122,39 @@ def resolve_trade_mark_from_quotes(
     return round(fb_net, 2), None
 
 
+def emit_live_order_rejected_alert(
+    broker_name: str,
+    contract: str,
+    error: Any,
+    *,
+    clock: Optional[Dict[str, Any]] = None,
+    stage: str = "entry",
+) -> None:
+    """Appends a LIVE_ORDER_REJECTED alert to alerts.jsonl (fail-soft) for rejection-streak tracking."""
+    now_ts: Optional[float] = None
+    raw_ist = (clock or {}).get("now_ist") if isinstance(clock, dict) else None
+    if raw_ist:
+        try:
+            dt = datetime.fromisoformat(str(raw_ist))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            now_ts = dt.timestamp()
+        except (TypeError, ValueError):
+            now_ts = None
+    try:
+        from execution.cockpit.trader_cockpit import append_alert
+
+        append_alert(
+            "ERROR",
+            "LIVE_ORDER_REJECTED",
+            f"{broker_name} {stage} rejected for {contract}: {error}",
+            {"broker": broker_name, "contract": contract, "stage": stage, "error": str(error)},
+            now_ts=now_ts,
+        )
+    except Exception:
+        pass
+
+
 class BaseExecutionBroker(ABC):
     """Abstract Base Execution Broker (Spring Boot Service Interface equivalent)."""
 
@@ -1130,6 +1163,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                     kite, contract, "BUY", qty, ref_price=long_ref,
                 )
             except Exception as exc:
+                emit_live_order_rejected_alert("kite", contract, exc, clock=clock, stage="spread_long")
                 return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
 
             long_px = filled_long or long_ref
@@ -1156,6 +1190,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                     kite, contract, trans_type, qty, ref_price=exec_px,
                 )
             except Exception as exc:
+                emit_live_order_rejected_alert("kite", contract, exc, clock=clock, stage="entry")
                 return {"status": "LIVE_ORDER_REJECTED", "venue": "LIVE", "error": str(exc)}
             net_entry = round(filled_px or exec_px, 2)
             short_px = None

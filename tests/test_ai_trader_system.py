@@ -317,8 +317,8 @@ def _make_test_cockpit(
     # The harness enables spread entries so the spread paths stay exercised. The default-off
     # behaviour is proven separately against the real strategy.yaml policy.
     pol = policy or dataclasses.replace(get_trading_policy(), spread_entry_enabled=True)
-    br = bridge or _FakeBridge()
     fd = feed or _FakeFeed()
+    br = bridge or _FakeBridge()
     led = AIPaperLedger(db_path=tmp_path / "test_ledger.db")
     broker = PaperExecutionBroker(ledger=led, feed=fd)
     telemetry_eng = TelemetryEngine(
@@ -330,7 +330,7 @@ def _make_test_cockpit(
     # Prevent reading real /dev/shm pulse in isolated unit test
     telemetry_eng.DEFAULT_SHM_LOCATIONS = [tmp_path / "missing_shm.json"]
     telemetry_eng.DEFAULT_MASTER_DB_PATHS = [tmp_path / "missing_master.db"]
-    return TraderCockpit(
+    cp = TraderCockpit(
         policy=pol,
         ledger=led,
         feed=fd,
@@ -342,6 +342,18 @@ def _make_test_cockpit(
         telemetry_solver=None,
         now_fn=(lambda: now_dt) if now_dt else None,
     )
+    if bridge is None:
+        def _sync_pulse_from_feed() -> Dict[str, Any]:
+            p = dict(br._pulse)
+            spots = getattr(cp.feed, "spot_ltps", None) or {}
+            if float(spots.get("NIFTY") or 0.0) > 0:
+                p["nifty_ltp"] = float(spots["NIFTY"])
+            if float(spots.get("BANKNIFTY") or 0.0) > 0:
+                p["banknifty_ltp"] = float(spots["BANKNIFTY"])
+            return p
+
+        br.get_market_pulse = _sync_pulse_from_feed  # type: ignore[method-assign]
+    return cp
 
 
 # ==============================================================================
@@ -996,6 +1008,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     fd_b = _TrailTestFeed(atr_15m=16.0, spot_px=25870.0)
     cockpit.feed = fd_b
     cockpit.broker.feed = fd_b
+    cockpit.bridge._pulse["nifty_ltp"] = 25870.0
     ent_b = _authorize(cockpit, "NIFTY", "CE", "NIFTY26D0125750CE", lots=1, stop_loss_option=170.0, spot_stop_loss=25800.0)
     assert ent_b["status"] == "OPENED_TRADE"
     tid_b = ent_b["trade_id"]
@@ -1025,6 +1038,7 @@ def test_atr_microstructure_and_graduated_trailing_guards(
     fd_c = _TrailTestFeed(atr_15m=55.0, spot_px=25900.0)
     cockpit.feed = fd_c
     cockpit.broker.feed = fd_c
+    cockpit.bridge._pulse["nifty_ltp"] = 25900.0
     ent_c = _authorize(cockpit, "NIFTY", "CE", "NIFTY26D0125900CE", lots=1, stop_loss_option=70.0, spot_stop_loss=25840.0)
     assert ent_c["status"] == "OPENED_TRADE"
     tid_c = ent_c["trade_id"]

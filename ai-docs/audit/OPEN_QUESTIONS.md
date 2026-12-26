@@ -9,10 +9,10 @@ any more.
 |---:|---|---|---|
 | 0 | Thesis enforcement: reject or warn? | **DECIDED + IMPLEMENTED** | **REJECT.** `THESIS_REQUIRED`, `THESIS_TOO_SHORT` (40 chars), `THESIS_NO_INVALIDATION`; no auto-thesis; a missing config key means true. |
 | 1 | Spread legging failure protocol | **DECIDED + IMPLEMENTED** | Long leg first, hedge leg re-priced ≤2 times in ≤10 s, then cancel + unwind + `RECONCILIATION_REQUIRED`; a partial hedge unwinds only the unmatched long quantity. `spread_entry_enabled: false`. See `ai-docs/04_execution_failures.md`. |
-| 2 | Which price wins when Kite / NSE MCP / Desk disagree? | **DECIDED** | **Kite is the authority for anything executable**: LTP, bid/ask, depth, positions, orders, stops. **NSE MCP is second**, for OI, option chain and spot cross-check only. **Desk and Screener are analytics only**, never a price for an order or a stop. If Kite and the NSE/Desk spot differ by more than `position_sizing_and_risk.price_source_max_skew_pct` (new key, default `0.05` %), reject the entry with `PRICE_SOURCE_DISAGREEMENT`. The threshold key is added; the gate is **queued** (the test fixtures carry a Desk NIFTY spot of 24500 against a Kite book of 25860, so wiring it in changes fixtures first). |
+| 2 | Which price wins when Kite / NSE MCP / Desk disagree? | **DECIDED + IMPLEMENTED** | **Kite is the authority for anything executable**: LTP, bid/ask, depth, positions, orders, stops. **NSE MCP is second**, for OI, option chain and spot cross-check only. **Desk and Screener are analytics only**, never a price for an order or a stop. If Kite and the secondary spot source differ by more than `position_sizing_and_risk.price_source_max_skew_pct` (default `0.05` %), `authorize_entry` rejects with `PRICE_SOURCE_DISAGREEMENT` and appends an alert. |
 | 3 | Is the 0-DTE 14:55 flat hard for index options too, or stocks only? | **DECIDED + IMPLEMENTED** | **EVERYTHING intraday, 0-DTE index options included**, is flat by 14:55. On expiry day, **no NEW 0-DTE index entries after `external_cio_authority.zero_dte_new_entry_cutoff`** (new key, default `14:30`) — enforced in `authorize_entry` as `ZERO_DTE_ENTRY_CUTOFF`. No existing risk number changes. |
 | 4 | Does the cooldown apply after a data failure too? | **DECIDED + IMPLEMENTED** | **Yes.** Every SAFE MODE exit starts an account-wide `external_cio_authority.safe_mode_exit_cooldown_minutes` (new key, default `30`) entry cooldown, enforced in `authorize_entry` as `SAFE_MODE_EXIT_COOLDOWN`. Exits and risk reduction are always allowed. Clearing SAFE MODE is explicit and never automatic (`./run_trader.sh clear-safe-mode`). |
-| 5 | Does the daily loss limit include rejected-order exposure? | **DECIDED** | **No.** The halt is realised + unrealised at the executable bid + all charges; a rejected order never became exposure, so it is **not** a loss. Rejected orders are still a risk signal: **3 rejections inside 10 minutes latch SAFE MODE** (`ORDER_REJECTION_STREAK`). The rejection-burst latch is **queued**: it needs broker rejection alerting wired first, so today the count would always read zero. |
+| 5 | Does the daily loss limit include rejected-order exposure? | **DECIDED + IMPLEMENTED** | **No.** The halt is realised + unrealised at the executable bid + all charges; a rejected order never became exposure, so it is **not** a loss. Rejected orders are alerted on every `LIVE_ORDER_REJECTED` outcome, and **3+ rejections inside 10 minutes latch SAFE MODE** (`ORDER_REJECTION_STREAK`, respecting post-clear timestamp cutoff) in `authorize_entry`. |
 | 6 | Who may read the decision journal and the tape? | **DECIDED** | **Local only, never sent anywhere.** They live in `execution/runtime/` (`ai_cio_decisions` in the paper ledger, `tape/tape_<date>.db`), which `.gitignore` excludes. Any agent in this repo may read them. Tokens and account IDs are redacted before writing. |
 | 7 | Who may read... (merged into 6) | CLOSED | See 6. |
 | 8 | (merged into 5) | CLOSED | See 5. |
@@ -24,20 +24,18 @@ any more.
 |---|---|---|
 | 0 | `execution/cockpit/trader_cockpit.py` thesis gate | `tests/test_ai_trader_system.py` thesis tests |
 | 1 | `execution/trade/broker_execution.py` legging path | 3 fault-injection tests |
-| 2 | key only (`strategy.yaml`, `trading_policy.py`) | gate queued |
+| 2 | `TraderCockpit._check_price_source_skew` (`strategy.yaml`, `trading_policy.py`) | `tests/test_safety_guards.py` skew tests |
 | 3 | `authorize_entry` `ZERO_DTE_ENTRY_CUTOFF` | `test_expiry_day_blocks_new_zero_dte_entries_after_the_cutoff` |
 | 4 | `safe_mode_control.clear_safe_mode`, `SAFE_MODE_EXIT_COOLDOWN` | `test_clear_safe_mode_*`, cooldown test |
-| 5 | daily P&L already realised + unrealised at the bid + charges | rejection burst queued |
+| 5 | `emit_live_order_rejected_alert` + `ORDER_REJECTION_STREAK` SAFE MODE latch | `tests/test_safety_guards.py` rejection-streak tests |
 | 6 | `.gitignore: execution/runtime/` | n/a (config) |
 | 9 | `live_kite_feed._index_fut_l1` + tape `SESSION_WINDOW` / `_drop_one_sided_depth` | `test_index_l1_depth_comes_from_the_front_month_future`, `test_index_fut_front_month_is_read_from_the_instruments_file`, `test_tape_tags_the_future_book_only_and_leaves_spot_rows_untagged`, `test_tape_drops_after_hours_rows_and_one_sided_depth` |
 | 9 (scoring) | `tape.report` scores only measured rows (`tape._measured_rows_mask`) | `test_tape_report_scores_only_rows_that_measured_the_feature` |
 
 ## Open work created by these answers (Phase 2, not silently skipped)
 
-1. `PRICE_SOURCE_DISAGREEMENT` gate: move the test fixtures to a Kite-consistent Desk spot,
-   then enable the gate and add a disagreement test.
-2. `ORDER_REJECTION_STREAK` latch: alert every broker rejection, then count them in a
-   10-minute window inside `authorize_entry`.
+1. ~~`PRICE_SOURCE_DISAGREEMENT` gate~~ **CLOSED (`P1.4b`)**: legacy spot fixtures aligned; gate live in `TraderCockpit.authorize_entry`.
+2. ~~`ORDER_REJECTION_STREAK` latch~~ **CLOSED (`P1.4b`)**: `LIVE_ORDER_REJECTED` alerts emitted by Kite/Dhan live brokers and 3+ rejections in 10 minutes latch SAFE MODE (`ORDER_REJECTION_STREAK`).
 3. ~~Index L1 depth source — see question 9~~ **CLOSED 2026-12-05**: the front-month index
    future supplies it. The two data defects measured with it are fixed in the tape recorder:
    rows outside 09:00..15:35 IST are refused (2026-12-04 had **4,971** after-close rows, up to

@@ -142,6 +142,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `OFI_OFFLINE` | Dhan futures 20-level L2 depth snapshot was unavailable (not a zero imbalance). | Treat OFI as unknown (never 0.0 drift); rely on spot/breadth/EMA pillars or retry after feed recovers. |
 | `OPENED_TRADE` | The entry filled and is open. | Switch to `03_trade_management.md`. |
 | `OPEN_TRADE_NOT_FOUND` | No open trade for that id. | Re-read `get_portfolio`; do not invent one. |
+| `ORDER_REJECTION_STREAK` | 3+ `LIVE_ORDER_REJECTED` events within 10 minutes latched `SAFE_MODE` via `authorize_entry`. | Stop retrying; inspect broker/margin/LPP cause and clear with `./run_trader.sh clear-safe-mode "<why>"`. |
 | `OUTSIDE_ENTRY_WINDOW` | The entry would fall outside the session window. | No order; wait for the window. |
 | `PARTIAL_BOOKED` | Part of the position was booked. | Update the stop on the remainder; re-read `position_math`. |
 | `PARTIAL_BOOK_FAILED` | The partial book did not execute. | The full position is still open: retry once, then alert. |
@@ -153,6 +154,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `POSITIONS_CONSISTENT` | Ledger and broker agree. | Proceed; in PAPER this proves local consistency only. |
 | `POSITIONS_MISMATCH` | Ledger and broker disagree. | `RECONCILIATION_REQUIRED`: reduce-only until they match. |
 | `PRE_MARKET` | Router label: pre-market or opening quarantine. | Follow `01_pre_market.md`; no entries. |
+| `PRICE_SOURCE_DISAGREEMENT` | Kite spot vs fresh secondary source (Telemetry/cross-check) differs by more than `price_source_max_skew_pct` (`0.05`%). | No order at a disputed price; re-check both feeds (Kite remains executable authority). |
 | `PROMOTER_PLEDGE` | Screener risk flag: promoter pledged a share of the holding. | Smaller size or stand aside. |
 | `RANGEBOUND_STAND_ASIDE` | Regime D: range-bound. | Stand aside; no naked premium. |
 | `RECLAIM_ARMED` | Two-stage trigger event: spot touched `reclaim_from_spot` without buying a falling knife; barrier check is now live. | Wait for `spot_trigger` + `confirm_polls` confirmation bounce/break. |
@@ -335,5 +337,6 @@ debit spread into an undefined-risk position.
 ## Other failure modes
 
 Partial fills on single-leg entries, broker API outages, order rejections and duplicate commands
-are recorded in `ai-docs/audit/OPEN_QUESTIONS.md`. Partial fills and rejection bursts are
-**open**: `ORDER_REJECTION_STREAK` is queued until broker rejections are alerted.
+are recorded in `ai-docs/audit/OPEN_QUESTIONS.md`. Partial fills are **open**; `ORDER_REJECTION_STREAK`
+is **active**: Kite and Dhan entry rejections emit `LIVE_ORDER_REJECTED` alerts, and 3+ rejections inside
+10 minutes latch `SAFE_MODE`.

@@ -363,3 +363,74 @@ def test_mcuda_iv_jump_compensator_martingale_both_configs() -> None:
         assert iv_z <= 3.0, f"IV martingale broken: max |z|={iv_z:.2f}"
 
 
+def test_guardian_record_tape_records_fresh_dhan_depth_stream(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import execution.data.tape as tape_mod
+    import execution.trade.guardian as guardian
+
+    ist = ZoneInfo("Asia/Kolkata")
+    ts_fresh = datetime(2026, 12, 23, 10, 30, 0, tzinfo=ist).timestamp()
+    ts_stale_tick = ts_fresh + 40.0
+
+    ds_path = tmp_path / "dhan_depth_stream.json"
+    ds_payload = {
+        "updated_ts": ts_fresh - 1.0,
+        "symbols": {
+            "NIFTY": {
+                "ts": ts_fresh - 1.5,
+                "dhan_fut_depth_imb": 0.42,
+                "cks_ofi_norm": 0.315,
+                "cks_ofi_weighted": 182.4,
+                "pulled_bid_ratio": 0.08,
+                "pulled_ask_ratio": 0.24,
+                "iceberg_reload_score": 0.61,
+                "depth_20": {
+                    "bid_qty5": 12500,
+                    "ask_qty5": 7500,
+                    "l2_imb_5": 0.25,
+                    "l2_imb_20": 0.19,
+                },
+            }
+        },
+    }
+    ds_path.write_text(json.dumps(ds_payload), encoding="utf-8")
+
+    rec = tape_mod.TapeRecorder(tmp_path / "tape", flush_every=1)
+    trades = [{"underlying": "NIFTY", "symbol": "NIFTY26DEC25500CE"}]
+    quotes = {"NIFTY26DEC25500CE": {"bid": 110.0, "ask": 110.5, "ltp": 110.2, "oi": 500000}}
+    spot_ltps = {"NIFTY": 25512.0, "FINNIFTY": 24100.0}
+
+    guardian._record_tape(rec, trades, quotes, spot_ltps, ts_fresh, depth_stream_path=ds_path)
+    # 40s later with stale dhan_depth_stream.json: must NOT copy stale CKS OFI or L1 imb
+    guardian._record_tape(rec, trades, quotes, {"NIFTY": 25518.0}, ts_stale_tick, depth_stream_path=ds_path)
+    rec.close()
+
+    conn = sqlite3.connect(str(tmp_path / "tape" / "tape_2026-12-23.db"))
+    rows = conn.execute(
+        "SELECT symbol, ts, bid_qty5, ask_qty5, l1_imb, extra_json FROM ticks ORDER BY ts, symbol"
+    ).fetchall()
+    conn.close()
+
+    nifty_fresh = next(r for r in rows if r[0] == "NIFTY" and abs(r[1] - ts_fresh) < 0.1)
+    assert nifty_fresh[2] == 12500
+    assert nifty_fresh[3] == 7500
+    assert nifty_fresh[4] == pytest.approx(0.42, abs=1e-4)
+    extra_fresh = json.loads(nifty_fresh[5])
+    assert extra_fresh["opt"] == "NIFTY26DEC25500CE"
+    assert extra_fresh["l1"] == "dhan_depth_stream"
+    assert extra_fresh["cks_ofi_norm"] == pytest.approx(0.315, abs=1e-4)
+    assert extra_fresh["pulled_ask_ratio"] == pytest.approx(0.24, abs=1e-4)
+    assert extra_fresh["iceberg_reload_score"] == pytest.approx(0.61, abs=1e-4)
+    assert extra_fresh["l2_imb_20"] == pytest.approx(0.19, abs=1e-4)
+
+    nifty_stale = next(r for r in rows if r[0] == "NIFTY" and abs(r[1] - ts_stale_tick) < 0.1)
+    assert nifty_stale[2] is None and nifty_stale[3] is None and nifty_stale[4] is None
+    extra_stale = json.loads(nifty_stale[5])
+    assert extra_stale == {"opt": "NIFTY26DEC25500CE"}
+
+
+

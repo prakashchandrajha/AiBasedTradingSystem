@@ -64,6 +64,7 @@ from execution.cockpit.trader_cockpit import (  # noqa: E402
     compute_trading_days_to_expiry,
     evaluate_session_clock,
     get_cockpit,
+    load_fresh_depth_stream_entry,
     publish_depth_stream_snapshot,
 )
 
@@ -388,11 +389,13 @@ def _record_tape(
     quotes: Dict[str, Any],
     spot_ltps: Dict[str, Any],
     ts: float,
+    depth_stream_path: Optional[Path] = None,
 ) -> None:
     """Appends the 4 s microstructure sample. Must never disturb the safety loop.
 
     The tape is the only high-frequency record this system keeps; it costs one SQLite insert
-    per underlying per poll and needs no extra API call (the quotes are already in hand).
+    per underlying per poll and needs no extra API call (the quotes and cached L2 WebSocket
+    snapshot from `dhan_depth_stream.json` are already in hand).
     """
     if tape is None:
         return
@@ -413,7 +416,38 @@ def _record_tape(
         for sym, spot_px in (spot_ltps or {}).items():
             sym_u = str(sym).upper()
             opt_sym, q = by_underlying.get(sym_u) or ("", quotes.get(sym_u) or {})
-            extra = json.dumps({"opt": opt_sym}) if opt_sym else None
+            extra_payload: Dict[str, Any] = {"opt": opt_sym} if opt_sym else {}
+            bid_qty5: Optional[int] = None
+            ask_qty5: Optional[int] = None
+            l1_imb: Optional[float] = None
+            depth_entry = load_fresh_depth_stream_entry(
+                sym_u, max_age_s=12.0, path=depth_stream_path, now_ts=ts
+            )
+            if isinstance(depth_entry, dict):
+                d20 = depth_entry.get("depth_20") if isinstance(depth_entry.get("depth_20"), dict) else {}
+                b5_raw = d20.get("bid_qty5")
+                a5_raw = d20.get("ask_qty5")
+                if b5_raw is not None and a5_raw is not None and float(b5_raw) > 0 and float(a5_raw) > 0:
+                    bid_qty5 = int(b5_raw)
+                    ask_qty5 = int(a5_raw)
+                    if depth_entry.get("dhan_fut_depth_imb") is not None:
+                        l1_imb = float(depth_entry["dhan_fut_depth_imb"])
+                    elif d20.get("l2_imb_5") is not None:
+                        l1_imb = float(d20["l2_imb_5"])
+                extra_payload["l1"] = "dhan_depth_stream"
+                for k in (
+                    "cks_ofi_norm",
+                    "cks_ofi_weighted",
+                    "dhan_fut_depth_imb",
+                    "pulled_bid_ratio",
+                    "pulled_ask_ratio",
+                    "iceberg_reload_score",
+                ):
+                    if depth_entry.get(k) is not None:
+                        extra_payload[k] = depth_entry[k]
+                if d20.get("l2_imb_20") is not None:
+                    extra_payload["l2_imb_20"] = d20["l2_imb_20"]
+            extra = json.dumps(extra_payload) if extra_payload else None
             with _TAPE_LOCK:
                 tape.tick(
                     sym_u,
@@ -423,6 +457,9 @@ def _record_tape(
                     ask=q.get("ask"),
                     ltp=q.get("ltp"),
                     oi=q.get("oi"),
+                    bid_qty5=bid_qty5,
+                    ask_qty5=ask_qty5,
+                    l1_imb=l1_imb,
                     extra_json=extra,
                 )
     except Exception:
@@ -686,6 +723,7 @@ def run_guardian_cycle(
     refresh_briefing: bool = False,
     tape: Optional[Any] = None,
     last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+    depth_stream_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Executes one non-discretionary Guardian cycle."""
     now_dt = now_ist or datetime.now(timezone.utc).astimezone(IST)
@@ -705,7 +743,9 @@ def run_guardian_cycle(
     quotes = cockpit.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
     spot_ltps = cockpit.feed.fetch_spot_ltps(spot_syms) if spot_syms else {}
     _cache_live_trade_marks(open_trades, quotes, last_known_marks)
-    _record_tape(tape, open_trades, quotes, spot_ltps, ts)   # 4 s tape, fail-safe, no API cost
+    _record_tape(
+        tape, open_trades, quotes, spot_ltps, ts, depth_stream_path=depth_stream_path
+    )   # 4 s tape, fail-safe, no API cost
 
     exits: List[Dict[str, Any]] = []
     trailed_stops: List[Dict[str, Any]] = []

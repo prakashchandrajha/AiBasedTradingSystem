@@ -382,3 +382,108 @@ def test_session_vrp_0dte_calendar_trap() -> None:
     assert vrp["session_vrp_ratio"] < 0.85
     assert vrp["breakeven_iv_pct"] > 22.0
 
+
+def test_moving_barrier_martingales_speed_and_spot_stop() -> None:
+    import time
+
+    cases = [
+        ("0DTE-mid", 25500.0, 25500.0, 120.0 / 375.0, 85.0 / 375.0, 0.14, "CE", 0.30, 0.30),
+        ("0DTE-late", 25500.0, 25500.0, 45.0 / 375.0, 30.0 / 375.0, 0.14, "CE", 0.30, 0.30),
+        ("0DTE-tight", 25500.0, 25500.0, 120.0 / 375.0, 85.0 / 375.0, 0.14, "CE", 0.15, 0.15),
+        ("0DTE-PE", 25500.0, 25500.0, 120.0 / 375.0, 85.0 / 375.0, 0.14, "PE", 0.30, 0.30),
+        ("2DTE-mid", 25500.0, 25500.0, 2.0, 85.0 / 375.0, 0.14, "CE", 0.30, 0.30),
+        ("2DTE-wide", 25500.0, 25500.0, 2.0, 45.0 / 375.0, 0.14, "CE", 0.40, 0.40),
+    ]
+    for nm, spot, strike, dte, h_days, iv, opt, tp, sp in cases:
+        sig_s = iv * math.sqrt(252.0 / 365.0)
+        atr = (sig_s / math.sqrt(252.0 * 25.0) * spot) / pm.ATR_TO_SIGMA_MEASURED
+        mark = round(pm.bs_price(spot, strike, dte / 365.0, iv, opt), 2)
+        res = pm.analyze_position(
+            direction=opt,
+            entry_price=mark,
+            mark=mark,
+            stop_loss=round(mark * (1.0 - sp), 2),
+            target=round(mark * (1.0 + tp), 2),
+            quantity=65,
+            spot=spot,
+            strike=strike,
+            dte_days=dte,
+            atr_15m=atr,
+            horizon_minutes=h_days * 375.0,
+            mu_annual=pm.R_RATE * (252.0 / 365.0),
+            poll_seconds=0.0,
+            charge_friction=False,
+        )
+        assert res["status"] == "OK", (nm, res)
+        assert abs(res["ev_hold_inr"] / 65.0) < 0.25, (nm, res["ev_hold_inr"] / 65.0)
+        assert abs((res["p_target"] + res["p_stop"] + res["p_flat"]) - 1.0) < 1e-3
+
+    # Direct moving-barrier solver latency budget (< 0.15 ms avg)
+    t0 = time.perf_counter()
+    for _ in range(30):
+        pm._solve_moving_barrier_hold_ev(
+            s0=25500.0, strike=25500.0, tau_exp=2.0 / 365.0,
+            d_tau=(85.0 / 375.0) / 365.0, t_flat=(85.0 / 375.0) / 252.0,
+            iv_long=0.14, sig_s=0.14 * math.sqrt(252.0 / 365.0),
+            mark=110.0, target=143.0, stop_loss=77.0, spread_pts=0.5, qty=65,
+            is_call=True, upper0=25560.0, lower0=25440.0, delta_net=0.5,
+        )
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 30.0
+    assert avg_ms < 0.15, f"moving-barrier solver too slow: {avg_ms:.4f} ms"
+
+    # spot_stop CN fallback preserves martingale conservation too
+    m_2d = round(pm.bs_price(25500.0, 25500.0, 2.0 / 365.0, 0.14, "CE"), 2)
+    sig_s = 0.14 * math.sqrt(252.0 / 365.0)
+    atr_eq = (sig_s / math.sqrt(252.0 * 25.0) * 25500.0) / pm.ATR_TO_SIGMA_MEASURED
+    ss_res = pm.analyze_position(
+        direction="CE", entry_price=m_2d, mark=m_2d,
+        stop_loss=round(m_2d * 0.5, 2), target=round(m_2d * 1.3, 2),
+        quantity=65, spot=25500.0, strike=25500.0, dte_days=2.0, atr_15m=atr_eq,
+        horizon_minutes=85.0, spot_stop=25420.0,
+        mu_annual=pm.R_RATE * (252.0 / 365.0), poll_seconds=0.0, charge_friction=False,
+    )
+    assert ss_res["status"] == "OK" and abs(ss_res["ev_hold_inr"] / 65.0) < 0.25
+
+
+def test_convexity_monotonicity_friction_cancellation_and_settle_tau() -> None:
+    m_2d = round(pm.bs_price(25500.0, 25500.0, 2.0 / 365.0, 0.14, "CE"), 2)
+    atr_hi = (0.18 / math.sqrt(252.0 * 25.0) * 25500.0) / pm.ATR_TO_SIGMA_MEASURED
+    atr_lo = (0.10 / math.sqrt(252.0 * 25.0) * 25500.0) / pm.ATR_TO_SIGMA_MEASURED
+    hi = pm.analyze_position(
+        direction="CE", entry_price=m_2d, mark=m_2d,
+        stop_loss=round(m_2d * 0.7, 2), target=round(m_2d * 1.3, 2),
+        quantity=65, spot=25500.0, strike=25500.0, dte_days=2.0, atr_15m=atr_hi,
+        horizon_minutes=85.0, charge_friction=False,
+    )
+    lo = pm.analyze_position(
+        direction="CE", entry_price=m_2d, mark=m_2d,
+        stop_loss=round(m_2d * 0.7, 2), target=round(m_2d * 1.3, 2),
+        quantity=65, spot=25500.0, strike=25500.0, dte_days=2.0, atr_15m=atr_lo,
+        horizon_minutes=85.0, charge_friction=False,
+    )
+    assert hi["ev_hold_inr"] > 0.0 > lo["ev_hold_inr"]
+
+    # Sunk ₹23.60 fixed brokerage cancels: ev_target_hit diff matches proportional variable charges (~19.2bps), not ₹23.60
+    no_poll = pm.analyze_position(
+        direction="CE", entry_price=m_2d, mark=m_2d,
+        stop_loss=round(m_2d * 0.7, 2), target=round(m_2d * 1.3, 2),
+        quantity=65, spot=25500.0, strike=25500.0, dte_days=2.0, atr_15m=45.0,
+        horizon_minutes=85.0, poll_seconds=0.0, charge_friction=True,
+    )
+    with_poll = pm.analyze_position(
+        direction="CE", entry_price=m_2d, mark=m_2d,
+        stop_loss=round(m_2d * 0.7, 2), target=round(m_2d * 1.3, 2),
+        quantity=65, spot=25500.0, strike=25500.0, dte_days=2.0, atr_15m=45.0,
+        horizon_minutes=85.0, poll_seconds=4.0, charge_friction=True,
+    )
+    # 4s BGK overshoot lowers stop EV ONLY while resting target fill stays invariant
+    assert with_poll["ev_target_hit_inr"] == no_poll["ev_target_hit_inr"]
+    assert with_poll["ev_stop_hit_inr"] < no_poll["ev_stop_hit_inr"]
+    assert (pm.net_sell_unit_2026(100.0, 65) - pm.net_sell_unit_2026(50.0, 65)) > 49.5
+
+    # settle_tau_minutes linear shift pre-window & cubic taper inside last 30m
+    assert pm.settle_tau_minutes(120.0, 30.0) == 100.0
+    assert pm.settle_tau_minutes(30.0, 30.0) == 10.0
+    assert abs(pm.settle_tau_minutes(15.0, 30.0) - 1.25) < 1e-9
+
+

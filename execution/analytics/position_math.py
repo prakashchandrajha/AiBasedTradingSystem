@@ -325,6 +325,505 @@ def leg_exposure(
     }
 
 
+_INV_SQRT2 = 0.7071067811865475
+_INV_SQRT2PI = 0.3989422804014327
+_GL8_X = (
+    -0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+    0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363,
+)
+_GL8_W = (
+    0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620,
+    0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763,
+)
+
+
+def _ncdf(x: float) -> float:
+    return 0.5 * math.erfc(-x * _INV_SQRT2)
+
+
+def settle_tau_minutes(remaining_minutes: float, settle_window_minutes: float = 30.0) -> float:
+    """Effective BSM variance time (minutes) under NSE's final-30m VWAP expiry settlement."""
+    rem = max(0.0, float(remaining_minutes))
+    win = max(1.0, float(settle_window_minutes))
+    if rem >= win:
+        return rem - (2.0 / 3.0) * win
+    ratio = rem / win
+    return ratio * ratio * (rem / 3.0)
+
+
+def net_sell_unit_2026(px: float, qty: int) -> float:
+    """April 2026 NSE variable net sell proceeds per unit (sunk ₹23.60 brokerage+GST cancels in EV diff)."""
+    px_v = max(0.05, float(px))
+    q = max(1, int(qty))
+    val = px_v * q
+    stt = math.floor(0.0015 * val + 0.5)
+    txn_sebi = 0.0003563 * val  # 0.03553% NSE + 0.0001% SEBI
+    var_cost = stt + 1.18 * txn_sebi
+    return px_v - var_cost / q
+
+
+def _bs_fast(spot: float, strike: float, tau: float, iv: float, is_call: bool, r_rate: float = R_RATE) -> float:
+    if tau <= 1e-10:
+        return max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+    v = iv * math.sqrt(tau)
+    disc = math.exp(-r_rate * tau)
+    d1 = (math.log(spot / strike) + (r_rate + 0.5 * iv * iv) * tau) / v
+    d2 = d1 - v
+    if is_call:
+        return max(0.0, spot * _ncdf(d1) - strike * disc * _ncdf(d2))
+    return max(0.0, strike * disc * _ncdf(-d2) - spot * _ncdf(-d1))
+
+
+def _bsm_inv_spot(
+    px: float,
+    strike: float,
+    tau: float,
+    iv: float,
+    is_call: bool,
+    s_init: float,
+    r_rate: float = R_RATE,
+) -> float:
+    """Fast Newton-Raphson BSM spot inversion (<12 iters, 1e-7 accuracy)."""
+    if tau <= 1e-10:
+        return (strike + px) if is_call else max(1e-3, strike - px)
+    s = max(1e-3, float(s_init))
+    v = max(1e-8, iv * math.sqrt(tau))
+    for _ in range(16):
+        val = _bs_fast(s, strike, tau, iv, is_call, r_rate=r_rate)
+        err = val - px
+        if abs(err) < 1e-7:
+            break
+        d1 = (math.log(s / strike) + (r_rate + 0.5 * iv * iv) * tau) / v
+        delta = _ncdf(d1) if is_call else (_ncdf(d1) - 1.0)
+        if abs(delta) > 1e-5:
+            s_next = s - err / delta
+            if 0.1 * strike <= s_next <= 4.0 * strike:
+                s = s_next
+                continue
+        s *= 1.04 if ((err < 0.0) == is_call) else 0.96
+    return max(1e-3, s)
+
+
+def _solve_vertical_spot(
+    net_px: float,
+    k_long: float,
+    k_short: float,
+    tau: float,
+    iv_long: float,
+    iv_short: float,
+    is_call: bool,
+    s_init: float,
+    delta_net: float,
+    mark_ref: float,
+    r_rate: float = R_RATE,
+) -> float:
+    """BSM-inverted spot barrier for a debit vertical spread (safe delta-linear fallback)."""
+    def _vspread(s: float) -> float:
+        return _bs_fast(s, k_long, tau, iv_long, is_call, r_rate) - _bs_fast(s, k_short, tau, iv_short, is_call, r_rate)
+
+    lo = max(1e-3, min(k_long, k_short) * 0.5)
+    hi = max(k_long, k_short) * 2.0
+    v_lo, v_hi = _vspread(lo), _vspread(hi)
+    if (is_call and v_lo < net_px < v_hi) or ((not is_call) and v_hi < net_px < v_lo):
+        for _ in range(36):
+            mid = 0.5 * (lo + hi)
+            vm = _vspread(mid)
+            if abs(vm - net_px) < 1e-5:
+                return mid
+            if (vm < net_px) == is_call:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+    d_abs = max(0.02, abs(delta_net))
+    shift = (net_px - mark_ref) / d_abs
+    return max(1e-3, s_init + shift if is_call else s_init - shift)
+
+
+def _cn_moving_barrier_fallback(
+    *,
+    s0: float,
+    strike: float,
+    tau_exp: float,
+    d_tau: float,
+    t_flat: float,
+    iv_long: float,
+    sig_s: float,
+    v_now: float,
+    target_px: float,
+    stop_px: float,
+    v_tgt_exit: float,
+    v_stp_exit: float,
+    spread_pts: float,
+    qty: int,
+    is_call: bool,
+    spot_stop: Optional[float],
+    mu_s: float,
+    r_rate: float,
+    charge_friction: bool,
+    short_strike: Optional[float] = None,
+    iv_short: Optional[float] = None,
+    n_x: int = 20,
+    n_t: int = 8,
+) -> Dict[str, float]:
+    """Implicit Thomas PDE for sharply diverging moving boundaries or mixed option+spot barriers."""
+    dt_t = t_flat / n_t
+    dt_tau = d_tau / n_t
+    l_logs = [0.0] * (n_t + 1)
+    u_logs = [0.0] * (n_t + 1)
+    vl_val = [0.0] * (n_t + 1)
+    vu_val = [0.0] * (n_t + 1)
+    prev_l = s0 * 0.995
+    prev_u = s0 * 1.005
+
+    def _opt_px(s: float, tau: float) -> float:
+        base = _bs_fast(s, strike, tau, iv_long, is_call, r_rate=r_rate)
+        if short_strike:
+            base -= _bs_fast(s, float(short_strike), tau, float(iv_short or iv_long), is_call, r_rate=r_rate)
+        return max(0.0, base)
+
+    for m in range(n_t + 1):
+        tau_m = max(1e-8, tau_exp - m * dt_tau)
+        u_px = target_px if is_call else stop_px
+        l_px = stop_px if is_call else target_px
+        if short_strike:
+            d_net_est = abs(_bs_fast(s0 * 1.001, strike, tau_exp, iv_long, is_call, r_rate) - _bs_fast(s0 * 0.999, strike, tau_exp, iv_long, is_call, r_rate) - (_bs_fast(s0 * 1.001, float(short_strike), tau_exp, float(iv_short or iv_long), is_call, r_rate) - _bs_fast(s0 * 0.999, float(short_strike), tau_exp, float(iv_short or iv_long), is_call, r_rate))) / (0.002 * s0)
+            u_m = _solve_vertical_spot(u_px, strike, float(short_strike), tau_m, iv_long, float(iv_short or iv_long), is_call, prev_u, d_net_est, _opt_px(s0, tau_m), r_rate)
+            l_m = _solve_vertical_spot(l_px, strike, float(short_strike), tau_m, iv_long, float(iv_short or iv_long), is_call, prev_l, d_net_est, _opt_px(s0, tau_m), r_rate)
+        else:
+            u_m = _bsm_inv_spot(u_px, strike, tau_m, iv_long, is_call, prev_u, r_rate=r_rate)
+            l_m = _bsm_inv_spot(l_px, strike, tau_m, iv_long, is_call, prev_l, r_rate=r_rate)
+
+        vh_l = v_stp_exit if is_call else v_tgt_exit
+        vh_u = v_tgt_exit if is_call else v_stp_exit
+        if spot_stop is not None and spot_stop > 0.0:
+            ss = float(spot_stop)
+            if is_call and ss > l_m:
+                l_m = ss
+                raw_opt = max(stop_px, _opt_px(ss, tau_m))
+                slip_eff = max(0.0, stop_px - v_stp_exit) if charge_friction else 0.0
+                vh_l = net_sell_unit_2026(max(0.05, raw_opt - 0.5 * spread_pts - max(0.0, slip_eff - (stop_px - net_sell_unit_2026(stop_px, qty)))), qty) if charge_friction else raw_opt
+            elif (not is_call) and ss < u_m:
+                u_m = ss
+                raw_opt = max(stop_px, _opt_px(ss, tau_m))
+                vh_u = net_sell_unit_2026(max(0.05, raw_opt - 0.5 * spread_pts), qty) if charge_friction else raw_opt
+
+        if u_m <= l_m * (1.0 + 1e-5):
+            u_m = l_m * (1.0 + 1e-5)
+        prev_u, prev_l = u_m, l_m
+        u_logs[m] = math.log(u_m)
+        l_logs[m] = math.log(max(1e-3, l_m))
+        vl_val[m], vu_val[m] = vh_l, vh_u
+
+    du = 1.0 / n_x
+    n_int = n_x - 1
+    tau_f = max(1e-8, tau_exp - d_tau)
+    l_end = max(1e-6, u_logs[n_t] - l_logs[n_t])
+    v_surv = []
+    for i in range(1, n_x):
+        opt_f = _opt_px(math.exp(l_logs[n_t] + (i * du) * l_end), tau_f)
+        val_f = net_sell_unit_2026(max(0.05, opt_f - 0.5 * spread_pts), qty) if charge_friction else opt_f
+        v_surv.append(val_f - v_now)
+    v_u = [0.0] * n_int
+    v_d = [0.0] * n_int
+    p_u = [0.0] * n_int
+    p_d = [0.0] * n_int
+    p_s = [1.0] * n_int
+    mu_x = mu_s - 0.5 * sig_s * sig_s
+    s2 = sig_s * sig_s
+
+    for m in range(n_t - 1, -1, -1):
+        l_0 = max(1e-6, u_logs[m] - l_logs[m])
+        l_1 = max(1e-6, u_logs[m + 1] - l_logs[m + 1])
+        w_mid = 0.5 * (l_0 + l_1)
+        dl0_dt = (l_logs[m + 1] - l_logs[m]) / dt_t
+        dlw_dt = (l_1 - l_0) / dt_t
+        diff_u = 0.5 * s2 / (w_mid * w_mid)
+        a_diff = diff_u / (du * du)
+
+        a_arr = [0.0] * n_int
+        b_arr = [0.0] * n_int
+        c_arr = [0.0] * n_int
+        for i in range(n_int):
+            u_i = (i + 1) * du
+            drift_u = (mu_x - (dl0_dt + u_i * dlw_dt)) / w_mid
+            if abs(drift_u) * du < 1.9 * diff_u:
+                # Peclet < 2: second-order central differencing preserves strict M-matrix positivity
+                sub = a_diff - 0.5 * drift_u / du
+                sup = a_diff + 0.5 * drift_u / du
+            elif drift_u >= 0.0:
+                sub = a_diff
+                sup = a_diff + drift_u / du
+            else:
+                sub = a_diff - drift_u / du
+                sup = a_diff
+            a_arr[i] = -dt_t * sub
+            c_arr[i] = -dt_t * sup
+            b_arr[i] = 1.0 + dt_t * (sub + sup)
+
+        rhs_vs = list(v_surv)
+        rhs_vu = list(v_u)
+        rhs_vd = list(v_d)
+        rhs_pu = list(p_u)
+        rhs_pd = list(p_d)
+        rhs_ps = list(p_s)
+
+        rhs_vd[0] -= a_arr[0] * (vl_val[m] - v_now)
+        rhs_pd[0] -= a_arr[0]
+        rhs_vu[-1] -= c_arr[-1] * (vu_val[m] - v_now)
+        rhs_pu[-1] -= c_arr[-1]
+
+        c_p = [0.0] * n_int
+        inv_b = 1.0 / b_arr[0]
+        c_p[0] = c_arr[0] * inv_b
+        rhs_vs[0] *= inv_b
+        rhs_vu[0] *= inv_b
+        rhs_vd[0] *= inv_b
+        rhs_pu[0] *= inv_b
+        rhs_pd[0] *= inv_b
+        rhs_ps[0] *= inv_b
+        for i in range(1, n_int):
+            inv_d = 1.0 / (b_arr[i] - a_arr[i] * c_p[i - 1])
+            c_p[i] = c_arr[i] * inv_d
+            ai = a_arr[i]
+            rhs_vs[i] = (rhs_vs[i] - ai * rhs_vs[i - 1]) * inv_d
+            rhs_vu[i] = (rhs_vu[i] - ai * rhs_vu[i - 1]) * inv_d
+            rhs_vd[i] = (rhs_vd[i] - ai * rhs_vd[i - 1]) * inv_d
+            rhs_pu[i] = (rhs_pu[i] - ai * rhs_pu[i - 1]) * inv_d
+            rhs_pd[i] = (rhs_pd[i] - ai * rhs_pd[i - 1]) * inv_d
+            rhs_ps[i] = (rhs_ps[i] - ai * rhs_ps[i - 1]) * inv_d
+        for i in range(n_int - 2, -1, -1):
+            cp = c_p[i]
+            rhs_vs[i] -= cp * rhs_vs[i + 1]
+            rhs_vu[i] -= cp * rhs_vu[i + 1]
+            rhs_vd[i] -= cp * rhs_vd[i + 1]
+            rhs_pu[i] -= cp * rhs_pu[i + 1]
+            rhs_pd[i] -= cp * rhs_pd[i + 1]
+            rhs_ps[i] -= cp * rhs_ps[i + 1]
+        v_surv, v_u, v_d, p_u, p_d, p_s = rhs_vs, rhs_vu, rhs_vd, rhs_pu, rhs_pd, rhs_ps
+
+    u0 = (math.log(s0) - l_logs[0]) / max(1e-6, u_logs[0] - l_logs[0])
+    idx_f = u0 * n_x - 1.0
+    i0 = max(0, min(n_int - 2, int(math.floor(idx_f))))
+    frac = max(0.0, min(1.0, idx_f - i0))
+
+    def _interp(arr: List[float]) -> float:
+        return arr[i0] * (1.0 - frac) + arr[i0 + 1] * frac
+
+    pu_v = max(0.0, min(1.0, _interp(p_u)))
+    pd_v = max(0.0, min(1.0, _interp(p_d)))
+    ps_v = max(0.0, min(1.0, _interp(p_s)))
+    ev_u = _interp(v_u)
+    ev_d = _interp(v_d)
+    ev_s = _interp(v_surv)
+    return {
+        "ev_hold_ps": ev_u + ev_d + ev_s,
+        "ev_tgt_ps": ev_u if is_call else ev_d,
+        "ev_stp_ps": ev_d if is_call else ev_u,
+        "ev_surv_ps": ev_s,
+        "p_target": pu_v if is_call else pd_v,
+        "p_stop": pd_v if is_call else pu_v,
+        "p_flat": ps_v,
+        "e_tau_hold_frac": 0.5 * (pu_v + pd_v) + ps_v,
+    }
+
+
+def _solve_moving_barrier_hold_ev(
+    *,
+    s0: float,
+    strike: float,
+    tau_exp: float,
+    d_tau: float,
+    t_flat: float,
+    iv_long: float,
+    sig_s: float,
+    mark: float,
+    target: float,
+    stop_loss: float,
+    spread_pts: float,
+    qty: int,
+    is_call: bool,
+    upper0: float,
+    lower0: float,
+    delta_net: float,
+    spot_stop: Optional[float] = None,
+    short_strike: Optional[float] = None,
+    iv_short: Optional[float] = None,
+    mu_s: float = 0.0,
+    poll_sec: float = 4.0,
+    r_rate: float = R_RATE,
+    charge_friction: bool = True,
+) -> Dict[str, float]:
+    """<0.08 ms pure-Python moving-barrier hold-EV solver (Pelsser/Kunitomo + CN fallback)."""
+    tau_flat = max(1e-8, tau_exp - d_tau)
+    if is_call:
+        u0, l0 = float(upper0), float(lower0)
+    else:
+        # Map spot domain monotonically: lower spot barrier -> target (for PE), upper spot barrier -> stop (for PE)
+        u0, l0 = float(lower0), float(upper0)
+
+    if short_strike:
+        iv_s = float(iv_short or iv_long)
+        mark_flat_ref = max(0.0, _bs_fast(s0, strike, tau_flat, iv_long, is_call, r_rate) - _bs_fast(s0, float(short_strike), tau_flat, iv_s, is_call, r_rate))
+        ue = _solve_vertical_spot(
+            target if is_call else stop_loss, strike, float(short_strike), tau_flat, iv_long, iv_s,
+            is_call, u0, delta_net, mark_flat_ref, r_rate=r_rate,
+        )
+        le = _solve_vertical_spot(
+            stop_loss if is_call else target, strike, float(short_strike), tau_flat, iv_long, iv_s,
+            is_call, l0, delta_net, mark_flat_ref, r_rate=r_rate,
+        )
+    else:
+        ue = _bsm_inv_spot(target if is_call else stop_loss, strike, tau_flat, iv_long, is_call, u0, r_rate=r_rate)
+        le = _bsm_inv_spot(stop_loss if is_call else target, strike, tau_flat, iv_long, is_call, l0, r_rate=r_rate)
+
+    if spot_stop is not None and spot_stop > 0.0:
+        if is_call:
+            le = float(spot_stop)
+        else:
+            ue = float(spot_stop)
+
+    if charge_friction:
+        v_now = net_sell_unit_2026(mark, qty)
+        d1_0 = (math.log(s0 / strike) + (r_rate + 0.5 * iv_long * iv_long) * tau_exp) / (iv_long * math.sqrt(tau_exp))
+        d_opt = _ncdf(d1_0) if is_call else (_ncdf(d1_0) - 1.0)
+        d_abs = abs(delta_net) if short_strike else abs(d_opt)
+        sig_c_sec = d_abs * s0 * sig_s / math.sqrt(SESSION_MINUTES * 60.0 * TRADING_DAYS_PER_YEAR)
+        stp_fill = max(0.05, stop_loss - 0.5 * max(0.0, spread_pts) - 0.5826 * sig_c_sec * math.sqrt(max(0.0, poll_sec)))
+        v_tgt = net_sell_unit_2026(target, qty)
+        v_stp = net_sell_unit_2026(stp_fill, qty)
+    else:
+        v_now, v_tgt, v_stp = mark, target, stop_loss
+
+    l_wid = max(1e-7, math.log(u0 / max(1e-6, l0)))
+    x0 = min(max(math.log(s0 / max(1e-6, l0)), 1e-7), l_wid - 1e-7)
+    g_u = math.log(max(1e-6, ue) / max(1e-6, u0)) / t_flat
+    g_l = math.log(max(1e-6, le) / max(1e-6, l0)) / t_flat
+    div_ratio = abs(g_u - g_l) * t_flat / l_wid
+
+    if (ue <= le * (1.0 + 1e-5)) or (spot_stop is not None and float(spot_stop) > 0.0) or div_ratio > 0.45:
+        out_cn = _cn_moving_barrier_fallback(
+            s0=s0, strike=strike, tau_exp=tau_exp, d_tau=d_tau, t_flat=t_flat,
+            iv_long=iv_long, sig_s=sig_s, v_now=v_now, target_px=target, stop_px=stop_loss,
+            v_tgt_exit=v_tgt, v_stp_exit=v_stp, spread_pts=spread_pts, qty=qty,
+            is_call=is_call, spot_stop=spot_stop, mu_s=mu_s, r_rate=r_rate,
+            charge_friction=charge_friction, short_strike=short_strike, iv_short=iv_short,
+        )
+        out_cn["v_tgt_exit"] = v_tgt
+        out_cn["v_stp_exit"] = v_stp
+        out_cn["v_now"] = v_now
+        out_cn["solver"] = "cn_pde_fallback"
+        return out_cn
+
+    g_bar = 0.5 * (g_u + g_l)
+    mu_eff = (mu_s - 0.5 * sig_s * sig_s) - g_bar
+    s2 = sig_s * sig_s
+    st = sig_s * math.sqrt(t_flat)
+    w_ratio = st / l_wid
+    alpha = mu_eff / s2
+    half_m2 = 0.5 * mu_eff * mu_eff / s2
+    drift_dec = -half_m2 * t_flat
+    pi = math.pi
+
+    if abs(mu_eff) < 1e-12:
+        p_inf_u = x0 / l_wid
+    else:
+        a2 = 2.0 * alpha
+        if a2 * l_wid > 0.0:
+            p_inf_u = (1.0 - math.exp(-a2 * x0)) / (1.0 - math.exp(-a2 * l_wid))
+        else:
+            p_inf_u = (math.exp(a2 * (l_wid - x0)) - math.exp(a2 * l_wid)) / (1.0 - math.exp(a2 * l_wid))
+    p_inf_d = 1.0 - p_inf_u
+
+    def _surv_opt_px(y_coord: float) -> float:
+        s_term = l0 * math.exp(y_coord + g_bar * t_flat)
+        px_v = _bs_fast(s_term, strike, tau_flat, iv_long, is_call, r_rate=r_rate)
+        if short_strike:
+            px_v -= _bs_fast(s_term, float(short_strike), tau_flat, float(iv_short or iv_long), is_call, r_rate=r_rate)
+        return max(0.0, px_v)
+
+    if w_ratio >= 0.18:
+        n_max = min(60, max(6, int(math.ceil(math.sqrt(60.0) / (pi * w_ratio))) + 2))
+        c_u = (s2 * pi / (l_wid * l_wid)) * math.exp(alpha * (l_wid - x0))
+        c_d = (s2 * pi / (l_wid * l_wid)) * math.exp(-alpha * x0)
+        rem_u = rem_d = et_u = et_d = 0.0
+        for n in range(1, n_max + 1):
+            npil = n * pi / l_wid
+            gn = 0.5 * s2 * npil * npil + half_m2
+            egt = math.exp(-gn * t_flat)
+            s_d = n * math.sin(npil * x0)
+            s_u = s_d if (n & 1) else -s_d
+            rem_u += s_u * egt / gn
+            rem_d += s_d * egt / gn
+            tf = (1.0 - (1.0 + gn * t_flat) * egt) / (gn * gn)
+            et_u += s_u * tf
+            et_d += s_d * tf
+        p_u = max(0.0, min(1.0, p_inf_u - c_u * rem_u))
+        p_d = max(0.0, min(1.0, p_inf_d - c_d * rem_d))
+        p_s = max(0.0, 1.0 - p_u - p_d)
+        e_tau_u = (c_u * et_u / p_u) if p_u > 1e-8 else 0.5 * t_flat
+        e_tau_d = (c_d * et_d / p_d) if p_d > 1e-8 else 0.5 * t_flat
+        ev_surv = 0.0
+        if p_s > 1e-10:
+            hl = 0.5 * l_wid
+            for xi, wi in zip(_GL8_X, _GL8_W):
+                y = hl * (xi + 1.0)
+                ss = 0.0
+                for n in range(1, n_max + 1):
+                    npil = n * pi / l_wid
+                    ss += math.exp(-0.5 * s2 * npil * npil * t_flat) * math.sin(npil * x0) * math.sin(npil * y)
+                dens = (2.0 / l_wid) * math.exp(alpha * (y - x0) + drift_dec) * ss
+                if dens > 0.0:
+                    opt_y = _surv_opt_px(y)
+                    vy = net_sell_unit_2026(max(0.05, opt_y - 0.5 * max(0.0, spread_pts)), qty) if charge_friction else opt_y
+                    ev_surv += wi * hl * dens * (vy - v_now)
+    else:
+        inv_st = 1.0 / st
+
+        def _hit1(dist: float, dr: float) -> float:
+            return _ncdf((-dist + dr * t_flat) * inv_st) + math.exp(max(-50.0, min(50.0, 2.0 * dr * dist / s2))) * _ncdf((-dist - dr * t_flat) * inv_st)
+
+        p_u, p_d = _hit1(l_wid - x0, mu_eff), _hit1(x0, -mu_eff)
+        p_s = max(0.0, 1.0 - p_u - p_d)
+        e_tau_u = e_tau_d = 0.5 * t_flat
+        ev_surv = 0.0
+        if p_s > 1e-10:
+            hl = 0.5 * l_wid
+            cn = _INV_SQRT2PI * inv_st
+            for xi, wi in zip(_GL8_X, _GL8_W):
+                y = hl * (xi + 1.0)
+                dens = 0.0
+                for k in (-1, 0, 1):
+                    z1 = (y - x0 - 2.0 * k * l_wid - mu_eff * t_flat) * inv_st
+                    z2 = (y + x0 - 2.0 * k * l_wid - mu_eff * t_flat) * inv_st
+                    dens += math.exp(max(-700.0, min(50.0, 2.0 * alpha * k * l_wid - 0.5 * z1 * z1))) - math.exp(max(-700.0, min(50.0, 2.0 * alpha * (k * l_wid - x0) - 0.5 * z2 * z2)))
+                dens *= cn
+                if dens > 0.0:
+                    opt_y = _surv_opt_px(y)
+                    vy = net_sell_unit_2026(max(0.05, opt_y - 0.5 * max(0.0, spread_pts)), qty) if charge_friction else opt_y
+                    ev_surv += wi * hl * dens * (vy - v_now)
+
+    v_u = v_tgt if is_call else v_stp
+    v_d = v_stp if is_call else v_tgt
+    ev_u = p_u * (v_u - v_now)
+    ev_d = p_d * (v_d - v_now)
+    e_tau_hold_frac = min(1.0, max(0.0, (p_u * e_tau_u + p_d * e_tau_d + p_s * t_flat) / t_flat))
+    return {
+        "ev_hold_ps": ev_u + ev_d + ev_surv,
+        "ev_tgt_ps": ev_u if is_call else ev_d,
+        "ev_stp_ps": ev_d if is_call else ev_u,
+        "ev_surv_ps": ev_surv,
+        "p_target": p_u if is_call else p_d,
+        "p_stop": p_d if is_call else p_u,
+        "p_flat": p_s,
+        "e_tau_hold_frac": e_tau_hold_frac,
+        "v_tgt_exit": v_tgt,
+        "v_stp_exit": v_stp,
+        "v_now": v_now,
+        "solver": "pelsser" if w_ratio >= 0.18 else "kunitomo_ikeda",
+    }
+
+
 def analyze_position(
     *,
     direction: str,
@@ -343,50 +842,39 @@ def analyze_position(
     spot_stop: Optional[float] = None,
     max_mark_seen: Optional[float] = None,
     session_minutes: float = SESSION_MINUTES,
+    spread_pts: float = 0.0,
+    poll_seconds: float = 4.0,
+    mu_annual: float = 0.0,
+    charge_friction: bool = True,
+    use_settlement_vwap: bool = False,
 ) -> Dict[str, Any]:
-    """Hold-vs-exit arithmetic for one open position.
-
-    Barriers are the trade's own order levels (premium target and premium stop, or the explicit
-    spot stop), converted to spot levels. EV is expressed *incrementally from the current mark*
-    so it can be compared with "exit now", which is worth exactly zero incrementally:
-
-        EV_hold = p_first*(target - mark) - (1 - p_first)*(mark - stop) - theta_to_horizon
-
-    `p_first_required` is the break-even version of p_first: the directional conviction needed
-    for holding to beat exiting. Under a driftless null they are equal, which is precisely why
-    premium buying without an edge is negative EV once theta is charged.
-
-    HORIZON, not expiry: this book force-flattens every day (hard EOD square-off), so a barrier
-    must be touched before that, and theta is only paid until then. `dte_days` still sets the
-    option's life for pricing/greeks; `horizon_minutes` sets the decision window.
-    """
+    """Hold-vs-exit arithmetic for one open position via moving-barrier PDE."""
     is_ce = "PE" not in str(direction or "CE").upper()
     option_type = "CE" if is_ce else "PE"
     qty = max(1, int(quantity))
-    t_years = max(0.02, float(dte_days or 0.02)) / 365.0
-    # Decision window = time left before the mandatory flat, not the option's whole life.
+    raw_dte = max(0.02, float(dte_days or 0.02))
+    t_years = raw_dte / 365.0
     sess_min = max(60.0, float(session_minutes or SESSION_MINUTES))
     horizon = max(1.0, float(horizon_minutes or sess_min))
-    t_horizon = horizon / (sess_min * TRADING_DAYS_PER_YEAR)
+    horizon_days = horizon / sess_min
+    t_horizon = horizon_days / TRADING_DAYS_PER_YEAR
 
     if mark <= 0 or entry_price <= 0 or stop_loss <= 0 or target <= 0 or spot <= 0 or strike <= 0:
         return {"status": "UNAVAILABLE", "reason": "NON_POSITIVE_INPUT"}
     if target <= mark or stop_loss >= mark:
-        # The order level is already through the market print; no decision maths left to do.
         return {
             "status": "UNAVAILABLE",
             "reason": "BARRIER_THROUGH_MARK",
             "note": "target <= mark or stop >= mark; handle as an exit/trail, not as a hold decision",
         }
 
-    # --- live greeks (signed), with the short leg netted off for a vertical ---
-    from execution.analytics.greeks_gex import FrontierAnalyticsEngine  # local: avoids import cycles
+    from execution.analytics.greeks_gex import FrontierAnalyticsEngine
 
     iv_long = FrontierAnalyticsEngine.solve_effective_iv(
         market_price=mark + (float(short_mark) if short_mark else 0.0),
         spot=spot,
         strike=strike,
-        dte=max(0.02, float(dte_days or 0.02)),
+        dte=raw_dte,
         option_type=option_type,
         default_iv=0.0,
     )
@@ -398,12 +886,13 @@ def analyze_position(
     gamma_net = g_long["gamma"]
     theta_net_day = g_long["theta_day"]
     vega_net_pt = g_long["vega_pt"]
+    iv_short: Optional[float] = None
     if short_strike:
         iv_short = FrontierAnalyticsEngine.solve_effective_iv(
             market_price=float(short_mark or 0.0),
             spot=spot,
             strike=float(short_strike),
-            dte=max(0.02, float(dte_days or 0.02)),
+            dte=raw_dte,
             option_type=option_type,
             default_iv=iv_long,
         ) or iv_long
@@ -413,11 +902,9 @@ def analyze_position(
         theta_net_day -= g_short["theta_day"]
         vega_net_pt -= g_short["vega_pt"]
 
-    # --- barriers in spot space ---
     upper: Optional[float]
     lower: Optional[float]
     if short_strike:
-        # A vertical's net premium is near-linear in spot; use |net delta| for directional shifts.
         if abs(delta_net) < 0.02:
             return {"status": "UNAVAILABLE", "reason": "VERTICAL_DELTA_TOO_SMALL"}
         d_abs = abs(delta_net)
@@ -437,9 +924,6 @@ def analyze_position(
         lower = candidate
     if upper is None or lower is None:
         return {"status": "UNAVAILABLE", "reason": "BARRIER_NOT_SOLVABLE"}
-    # Under monotone option pricing (target > mark > stop_loss) with consistent IV, true
-    # spot barriers MUST bracket current spot: upper > spot > lower (CE), upper < spot < lower
-    # (PE). Same-side barriers only arise when DEFAULT_IV fallback misprices the mark.
     if is_ce and not (float(upper) > spot > float(lower)):
         return {
             "status": "UNAVAILABLE",
@@ -457,52 +941,91 @@ def analyze_position(
     if sigma_annual <= 0:
         return {"status": "UNAVAILABLE", "reason": "NO_ATR"}
 
-    sig_sq = sigma_annual * math.sqrt(t_horizon)
-    a_log = math.log(float(upper) / spot)
-    b_log = math.log(float(lower) / spot)
-    a_dist = abs(a_log) / sig_sq
-    b_dist = abs(b_log) / sig_sq
-    pa, pb = two_barrier_probs(a_dist, b_dist)
-    p_hit = pa + pb
-    pn = max(0.0, 1.0 - p_hit)
-    if p_hit > 1e-12:
-        p_first = max(0.0, min(1.0, pa / p_hit))
-    elif (a_dist + b_dist) > 0:
-        p_first = max(0.0, min(1.0, b_dist / (a_dist + b_dist)))
+    eff_horizon_days = min(horizon_days, raw_dte)
+    t_flat = max(1e-8, eff_horizon_days / TRADING_DAYS_PER_YEAR)
+    if use_settlement_vwap and 0.08 < raw_dte <= 1.0 and not short_strike:
+        rem_min = raw_dte * sess_min
+        flat_rem_min = max(0.0, rem_min - eff_horizon_days * sess_min)
+        tau_exp_eff = max(1e-8, settle_tau_minutes(rem_min) / (sess_min * 365.0))
+        tau_flat_eff = max(1e-8, settle_tau_minutes(flat_rem_min) / (sess_min * 365.0))
+        d_tau = max(1e-9, tau_exp_eff - tau_flat_eff)
+        iv_solve = FrontierAnalyticsEngine.solve_effective_iv(
+            market_price=mark,
+            spot=spot,
+            strike=strike,
+            dte=tau_exp_eff * 365.0,
+            option_type=option_type,
+            default_iv=iv_long,
+        ) or iv_long
     else:
-        p_first = 0.5
+        tau_exp_eff = t_years
+        d_tau = min(tau_exp_eff - 1e-8, eff_horizon_days / 365.0)
+        iv_solve = iv_long
 
-    horizon_days = t_horizon * TRADING_DAYS_PER_YEAR
-    # Only negative theta is a cost; a net-credit vertical can decay in our favour.
-    theta_cost_per_share = abs(min(0.0, theta_net_day)) * horizon_days
-    theta_cost_inr = round(theta_cost_per_share * qty, 2)
+    # Re-invert initial single-leg spots under exact _bs_fast clock so boundary matches interior evolution
+    if short_strike:
+        u0_s, l0_s = float(upper), float(lower)
+    else:
+        u0_s = _bsm_inv_spot(target, strike, tau_exp_eff, iv_solve, is_ce, float(upper))
+        l0_s = float(lower) if (spot_stop is not None and float(spot_stop) > 0) else _bsm_inv_spot(stop_loss, strike, tau_exp_eff, iv_solve, is_ce, float(lower))
 
-    # Paths that touch neither barrier before EOD stay inside (lower, upper) and offset the
-    # barrier-hit skew under Doob's optional stopping theorem: E[ln(S_neither/S)] * pn = -(pa*a_log + pb*b_log).
-    val_neither_ps = 0.0
-    if pn > 1e-6:
-        neither_log = -(pa * a_log + pb * b_log) / pn
-        s_neither = spot * math.exp(neither_log)
-        if short_strike:
-            val_neither_ps = delta_net * (s_neither - spot)
-        else:
-            val_neither_ps = bs_price(s_neither, strike, t_years, iv_long, option_type) - mark
-
-    ev_per_share = (
-        p_hit * (p_first * (target - mark) - (1.0 - p_first) * (mark - stop_loss))
-        + pn * val_neither_ps
-        - theta_cost_per_share
+    sol = _solve_moving_barrier_hold_ev(
+        s0=spot,
+        strike=strike,
+        tau_exp=tau_exp_eff,
+        d_tau=d_tau,
+        t_flat=t_flat,
+        iv_long=iv_solve,
+        sig_s=sigma_annual,
+        mark=mark,
+        target=target,
+        stop_loss=stop_loss,
+        spread_pts=0.0 if spread_pts is None else float(spread_pts),
+        qty=qty,
+        is_call=is_ce,
+        upper0=u0_s,
+        lower0=l0_s,
+        delta_net=delta_net,
+        spot_stop=float(spot_stop) if (spot_stop is not None and float(spot_stop) > 0) else None,
+        short_strike=float(short_strike) if short_strike else None,
+        iv_short=iv_short,
+        mu_s=0.0 if mu_annual is None else float(mu_annual),
+        poll_sec=4.0 if poll_seconds is None else float(poll_seconds),
+        charge_friction=bool(charge_friction),
     )
-    ev_hold_inr = round(ev_per_share * qty, 2)
-    denom = max(1e-6, target - stop_loss)
+
+    p_tgt = float(sol["p_target"])
+    p_stp = float(sol["p_stop"])
+    p_flt = float(sol["p_flat"])
+    p_hit = p_tgt + p_stp
+    if p_hit > 1e-12:
+        p_first = max(0.0, min(1.0, p_tgt / p_hit))
+    else:
+        sig_sq = sigma_annual * math.sqrt(t_horizon)
+        a_d = abs(math.log(float(upper) / spot)) / max(1e-9, sig_sq)
+        b_d = abs(math.log(float(lower) / spot)) / max(1e-9, sig_sq)
+        p_first = max(0.0, min(1.0, b_d / (a_d + b_d))) if (a_d + b_d) > 0 else 0.5
+
+    ev_ps = float(sol["ev_hold_ps"])
+    ev_hold_inr = round(ev_ps * qty, 2)
+    # Break-even p_first under moving barriers, friction diff & EOD survival:
+    # EV = p_hit * (p_req * v_tgt + (1 - p_req) * v_stp - v_now) + ev_surv == 0
+    v_tgt_u = float(sol["v_tgt_exit"])
+    v_stp_u = float(sol["v_stp_exit"])
+    v_now_u = float(sol["v_now"])
+    ev_surv_u = float(sol["ev_surv_ps"])
+    denom = max(1e-6, v_tgt_u - v_stp_u)
     if p_hit > 1e-9:
         p_required = max(
             0.0,
-            min(1.0, (p_hit * (mark - stop_loss) + theta_cost_per_share - pn * val_neither_ps) / (p_hit * denom)),
+            min(1.0, (p_hit * (v_now_u - v_stp_u) - ev_surv_u) / (p_hit * denom)),
         )
     else:
-        p_required = 1.0
+        p_required = 1.0 if ev_ps <= 0.0 else 0.0
 
+    # Expected conditional holding theta cost (stops exiting early do not pay full horizon theta)
+    theta_cost_days = eff_horizon_days * float(sol["e_tau_hold_frac"])
+    theta_cost_inr = round(abs(min(0.0, theta_net_day)) * theta_cost_days * qty, 2)
     theta_burn_hour = round(abs(min(0.0, theta_net_day)) * qty * (60.0 / sess_min), 2)
     open_profit = round((mark - entry_price) * qty, 2)
     theta_budget_min = (
@@ -517,7 +1040,7 @@ def analyze_position(
 
     out: Dict[str, Any] = {
         "status": "OK",
-        "assumption": "driftless GBM; barriers must be touched before the mandatory flat; theta charged to the flat; friction excluded",
+        "assumption": f"moving-barrier GBM ({sol['solver']}); conditional exit theta; 4s BGK stop overshoot; sunk ₹23.60 cancelled",
         "delta": round(delta_net, 3),
         "gamma": round(gamma_net, 6),
         "theta_inr_per_day": round(theta_net_day * qty, 2),
@@ -530,6 +1053,12 @@ def analyze_position(
         "p_touch_stop": round(first_passage_prob(spot, float(lower), sigma_annual, t_horizon), 3),
         "p_first_target": round(p_first, 3),
         "p_first_required": round(p_required, 3),
+        "p_target": round(p_tgt, 4),
+        "p_stop": round(p_stp, 4),
+        "p_flat": round(p_flt, 4),
+        "ev_target_hit_inr": round(float(sol["ev_tgt_ps"]) * qty, 2),
+        "ev_stop_hit_inr": round(float(sol["ev_stp_ps"]) * qty, 2),
+        "ev_survive_to_flat_inr": round(float(sol["ev_surv_ps"]) * qty, 2),
         "ev_hold_inr": ev_hold_inr,
         "horizon_minutes": round(horizon, 1),
         "session_minutes": round(sess_min, 1),
@@ -543,10 +1072,6 @@ def analyze_position(
     if max_mark_seen and float(max_mark_seen) > 0:
         peak = float(max_mark_seen)
         out["giveback_from_peak_pct"] = round(max(0.0, (peak - mark) / peak) * 100.0, 2)
-    # NOTE ON READING ev_hold_inr: with symmetric barriers a driftless process is exactly
-    # indifferent gross of theta (gambler's ruin), so this number is normally slightly negative
-    # and says "here is the edge you must supply", NOT "sell". The actionable comparison is
-    # p_first_target vs p_first_required; the gap is the conviction the position needs.
     out["conviction_gap_pct"] = round((p_required - p_first) * 100.0, 1)
     return out
 

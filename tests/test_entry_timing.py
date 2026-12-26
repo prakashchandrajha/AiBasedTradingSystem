@@ -156,6 +156,7 @@ def test_cockpit_setup_surfaces_p4_shadows_and_overpay_rupees(tmp_path: Path, mo
     market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
     cp = _make_test_cockpit(cp_dir, now_dt=market_dt)
     cp._mc_engine = None
+    cp._mc_engine_attempted = True
 
     price_hist = [25360.0 + i * 0.9 + ((-1) ** i) * 1.2 for i in range(45)]
     snap = LiveMarketSnapshot(
@@ -207,4 +208,109 @@ def test_cockpit_setup_surfaces_p4_shadows_and_overpay_rupees(tmp_path: Path, mo
     assert isinstance(setup["score_strike_grid_shadow"], list) and len(setup["score_strike_grid_shadow"]) >= 1
     assert setup["score_strike_grid_shadow"][0]["shadow_only"] is True
     assert "j_score_inr" in setup["score_strike_grid_shadow"][0]
+
+    # Bearish PE setup must use put theta (smaller magnitude by risk-free carry than call theta)
+    bear_hist = [25460.0 - i * 0.9 + ((-1) ** i) * 1.2 for i in range(45)]
+    bear_snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25400.0,
+        vwap_live=25430.0,
+        prev_close=25450.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=[
+            OptionStrikeData(
+                strike=25200.0,
+                call_oi=200_000,
+                put_oi=2_500_000,
+                call_ltp=240.0,
+                call_bid=239.0,
+                call_ask=241.0,
+                call_delta=0.78,
+                call_iv=0.14,
+                put_ltp=55.0,
+                put_bid=54.5,
+                put_ask=55.5,
+                put_delta=-0.22,
+                put_iv=0.14,
+            ),
+            OptionStrikeData(
+                strike=25400.0,
+                call_oi=2_300_000,
+                put_oi=900_000,
+                call_ltp=125.0,
+                call_bid=124.5,
+                call_ask=125.5,
+                call_delta=0.45,
+                call_iv=0.14,
+                put_ltp=150.0,
+                put_bid=149.5,
+                put_ask=150.5,
+                put_delta=-0.55,
+                put_iv=0.14,
+            ),
+        ],
+        contract_map={
+            (25200.0, "CE"): "NIFTY26DEC25200CE",
+            (25200.0, "PE"): "NIFTY26DEC25200PE",
+            (25400.0, "CE"): "NIFTY26DEC25400CE",
+            (25400.0, "PE"): "NIFTY26DEC25400PE",
+        },
+        price_history=bear_hist,
+        volume_history=[10000] * 45,
+        fetched_at=market_dt.timestamp(),
+    )
+    bear_bars = [
+        {"date": f"2026-12-23T10:{i:02d}:00+05:30", "open": 25420.0, "high": 25425.0, "low": 25398.0, "close": 25400.0, "volume": 10000}
+        for i in range(20)
+    ]
+    bear_setup = cp.analyze_symbol_setup("NIFTY", snapshot=bear_snap, hist_bars=bear_bars, breadth_row={"spot_l1_imb": -0.35})
+    assert bear_setup is not None and bear_setup["bias"] == "PE"
+    from execution.analytics.greeks_gex import FrontierAnalyticsEngine
+    from execution.analytics.offline_edge import remaining_edge_shadow as _re_fn
+
+    eff_dte_pe = max(0.02, float(bear_setup["effective_dte_days"]))
+    top_rec = bear_setup["contracts"]["recommended"][0]
+    top_k = float(top_rec["strike"])
+    gk_pe = FrontierAnalyticsEngine.calculate_greeks(25400.0, top_k, eff_dte_pe, iv=float(top_rec["iv"] or 0.14))
+    r_rf = 0.053
+    disc_carry = r_rf * math.exp(-r_rf * (eff_dte_pe / 365.0)) / 365.0
+    put_th_expected = round(float(gk_pe.theta_call) + disc_carry * top_k, 2)
+    exp_m = max(bear_setup["atr_5m"] * 1.5, bear_setup["atr_15m"])
+    pw = (bear_setup.get("sensibull") or {}).get("put_wall")
+    w_room = max(0.0, 25400.0 - float(pw)) if pw else exp_m * 2.0
+    sess_m = float(cp.policy.get_session_minutes(market_dt.date()))
+    re_put = _re_fn(
+        expected_move_pts=exp_m,
+        wall_room_pts=w_room,
+        dt_exec_s=10.0,
+        tau_s=180.0,
+        delta=float(top_rec["delta"]),
+        gamma=float(gk_pe.gamma),
+        theta_day=put_th_expected,
+        hold_minutes=20.0,
+        overpay_pts=float(bear_setup["entry_placement"]["overpay_pts"] or 0.0),
+        quantity=65,
+        rt_friction_inr=float(top_rec["friction_1lot_inr"]),
+        session_minutes=sess_m,
+    )
+    re_call = _re_fn(
+        expected_move_pts=exp_m,
+        wall_room_pts=w_room,
+        dt_exec_s=10.0,
+        tau_s=180.0,
+        delta=float(top_rec["delta"]),
+        gamma=float(gk_pe.gamma),
+        theta_day=float(gk_pe.theta_call),
+        hold_minutes=20.0,
+        overpay_pts=float(bear_setup["entry_placement"]["overpay_pts"] or 0.0),
+        quantity=65,
+        rt_friction_inr=float(top_rec["friction_1lot_inr"]),
+        session_minutes=sess_m,
+    )
+    assert bear_setup["remaining_edge_shadow"]["remaining_edge_inr"] == re_put["remaining_edge_inr"]
+    assert bear_setup["remaining_edge_shadow"]["remaining_edge_inr"] > re_call["remaining_edge_inr"]
+
 

@@ -72,6 +72,68 @@ TRADING_DAYS = 252.0
 CAL_YEAR_MINUTES = 365.0 * 24.0 * 60.0
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
 
+
+def settle_tau_years_scalar(tau_yr: float, settle_window_minutes: float = 30.0) -> float:
+    """Effective NSE final-30m VWAP settlement time (calendar years) on expiry day."""
+    rem_min = max(0.0, float(tau_yr) * CAL_YEAR_MINUTES)
+    win = max(1.0, float(settle_window_minutes))
+    if rem_min >= win:
+        eff_min = rem_min - (2.0 / 3.0) * win
+    else:
+        ratio = rem_min / win
+        eff_min = ratio * ratio * (rem_min / 3.0)
+    return max(1e-7, eff_min / CAL_YEAR_MINUTES)
+
+
+def settle_tau_years_tensor(tau: torch.Tensor, settle_window_minutes: float = 30.0) -> torch.Tensor:
+    """Vectorized effective final-30m VWAP settlement time (calendar years)."""
+    w_yr = max(1.0, float(settle_window_minutes)) / CAL_YEAR_MINUTES
+    t = tau.clamp_min(0.0)
+    ratio = (t / w_yr).clamp_max(1.0)
+    settled = torch.where(
+        t >= w_yr,
+        t - (2.0 / 3.0) * w_yr,
+        ratio * ratio * (t / 3.0),
+    )
+    return settled.clamp_min(1e-7)
+
+
+def build_session_tau_grid(
+    tau0: torch.Tensor,
+    w_slice: torch.Tensor,
+    dtau: float,
+    K: int,
+    *,
+    sync_variance_clock: bool = True,
+    use_expiry_settle_tau: bool = True,
+    settle_window_minutes: float = 30.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build synced node [K+1, 1] and interval-midpoint [K, 1] tau tensors (CUDA-Graph safe)."""
+    dev, f32 = tau0.device, torch.float32
+    kvec = torch.arange(K + 1, device=dev, dtype=f32).unsqueeze(1)
+    cum_cal = dtau * kvec
+    if sync_variance_clock:
+        dte_cal = tau0 * 365.0
+        alpha_cal = ((dte_cal - 0.26041667) / 1.0).clamp(0.0, 1.0)
+        cum_w = torch.cat(
+            [torch.zeros(1, device=dev, dtype=f32), torch.cumsum(w_slice, dim=0)]
+        ).unsqueeze(1) / 365.0
+        tau_raw = (tau0 - ((1.0 - alpha_cal) * cum_cal + alpha_cal * cum_w)).clamp_min(1e-7)
+    else:
+        tau_raw = (tau0 - cum_cal).clamp_min(1e-7)
+
+    if use_expiry_settle_tau:
+        is_0dte = (tau0 * 365.0) <= 0.35
+        tau_cl = torch.where(
+            is_0dte,
+            settle_tau_years_tensor(tau_raw, settle_window_minutes),
+            tau_raw,
+        )
+    else:
+        tau_cl = tau_raw
+    tau_mid = (0.5 * (tau_cl[:-1] + tau_cl[1:])).clamp_min(1e-7)
+    return tau_cl, tau_mid
+
 # Exit-reason codes
 HARD_STOP, BE_RATCHET, TRAIL_STOP, TARGET, WALL_EXIT, TIME_STOP, EOD_EXIT = range(7)
 REASON_NAMES = (
@@ -200,6 +262,10 @@ class APEXConfig:
                                              # bar's intrabar extreme (adversarial, legacy). Set to
                                              # guardian.py --poll (4.0) to price a polled executor:
                                              # stop overshoot then scales with sqrt(poll/bar).
+    sync_variance_clock: bool = True         # multi-DTE tau_cl burns w_k / 365 per bar (stops phantom drift)
+    use_expiry_settle_tau: bool = True       # 0-DTE final-30m VWAP Asian variance compression (settle_tau)
+    expiry_ou_cutoff_bar: int = 64           # 0-DTE OU detachment bar (64 = 14:35 IST; kmr=0 afterward)
+    vwap_min_weight: float = 0.0             # opt-in late-session VWAP floor (e.g. 1/18 = 0.0556)
 
     # ---- statutory friction (NSE Options, Rates Effective 1-Apr-2026) -----
     stt_sell_pct: float = 0.0015             # 0.15% on sell-side premium turnover
@@ -245,6 +311,10 @@ class APEXConfig:
                 f"executor_poll_seconds must be within 0.5..{BAR_MINUTES * 60} (one bar); "
                 f"got {self.executor_poll_seconds}"
             )
+        if not (0.0 <= self.vwap_min_weight <= 1.0):
+            raise ValueError("vwap_min_weight must be in [0.0, 1.0]")
+        if self.expiry_ou_cutoff_bar < 0:
+            raise ValueError("expiry_ou_cutoff_bar must be non-negative")
 
     @staticmethod
     def _merge_calibration_mapping(raw: Any) -> Tuple[Dict[str, Any], bool]:
@@ -826,8 +896,11 @@ class EnhancedAPEXOptionMonteCarlo:
         w_prior = max(float(vw[:entry_bar].sum()), float(vw[entry_bar]))
         wk = vw[sl]
         cum = w_prior + np.cumsum(wk)
-        a_k = ((cum - wk) / cum).tolist()
-        b_k = (wk / cum).tolist()
+        b_arr = wk / cum
+        if c.vwap_min_weight > 0.0:
+            b_arr = np.maximum(b_arr, min(1.0, float(c.vwap_min_weight)))
+        a_k = (1.0 - b_arr).tolist()
+        b_k = b_arr.tolist()
 
         # ============ 2. Sequential spot + Hawkes + HMM recursion =============
         x = torch.log(s0) + torch.zeros(P, device=dev, dtype=f32)
@@ -838,6 +911,16 @@ class EnhancedAPEXOptionMonteCarlo:
         H = torch.full((P,), h0_val, device=dev, dtype=f32)
 
         dyn_vwap = c.dynamic_vwap
+        is_0dte_t = (tau0 * 365.0) <= 0.35
+        if c.expiry_ou_cutoff_bar > 0:
+            bar_idx_t = torch.arange(entry_bar, entry_bar + K, device=dev)
+            ou_mult_k = torch.where(
+                is_0dte_t & (bar_idx_t >= c.expiry_ou_cutoff_bar),
+                torch.zeros(K, device=dev, dtype=f32),
+                torch.ones(K, device=dev, dtype=f32),
+            )
+        else:
+            ou_mult_k = torch.ones(K, device=dev, dtype=f32)
         use_rv_stoch = c.realized_volvol > 0.0
         if use_rv_stoch:
             z_rv_ind = torch.randn(K, P, device=dev)
@@ -907,7 +990,7 @@ class EnhancedAPEXOptionMonteCarlo:
             row = hmm_tbl[st]                                                 # [P, 5]
             uhk = u_hmm[k]
             st = (uhk > row[:, 0]).to(torch.int64) + (uhk > row[:, 1]).to(torch.int64)
-            kmr_k = row[:, 2]
+            kmr_k = row[:, 2] * ou_mult_k[k]
             dr_k = row[:, 3]
             vm_k = row[:, 4]
 
@@ -976,7 +1059,15 @@ class EnhancedAPEXOptionMonteCarlo:
         ivfac = torch.exp(ln_iv_cum - 0.5 * (c.iv_noise_per_bar ** 2) * kvec) # [K+1, P]
 
         # ============ 4. Black-76 Close Grid + Exact Greeks ===================
-        tau_cl = (tau0 - self._dtau * kvec).clamp_min(1e-7)                   # [K+1, 1]
+        w_sl = self._sqrt_w[sl].square()
+        tau_cl, tau_mid_grid = build_session_tau_grid(
+            tau0,
+            w_sl,
+            self._dtau,
+            K,
+            sync_variance_clock=bool(c.sync_variance_clock),
+            use_expiry_settle_tau=bool(c.use_expiry_settle_tau),
+        )
         X0 = X[0, 0]
         m0 = torch.log(strike) - X0 - (c.risk_free - c.dividend_yield) * tau_cl[0, 0]
 
@@ -1032,7 +1123,7 @@ class EnhancedAPEXOptionMonteCarlo:
 
             # Single fused [2, K, P] Black-76 pricing pass for intrabar adverse & favorable
             X_ext = torch.stack([X_adv, X_fav], dim=0)                        # [2, K, P]
-            tau_mid = (tau_cl[1:] + 0.5 * self._dtau).clamp_min(1e-7).unsqueeze(0)  # [1, K, 1]
+            tau_mid = tau_mid_grid.unsqueeze(0)                               # [1, K, 1]
             ivfac_mid = (0.5 * (ivfac[:-1] + ivfac[1:])).unsqueeze(0)         # [1, K, P]
             prem_ext = self._price_b76(
                 X_ext, tau_mid, strike, phi, iv0, X0, m0, ivfac_mid, need_greeks=False
@@ -1427,10 +1518,15 @@ class EnhancedAPEXOptionMonteCarlo:
             raise ValueError("stop_loss_pct must be in (0, 1)")
 
         tau0 = days_to_expiry / 365.0
-        F0 = spot * math.exp((c.risk_free - c.dividend_yield) * tau0)
+        tau0_inv = (
+            settle_tau_years_scalar(tau0)
+            if (c.use_expiry_settle_tau and days_to_expiry <= 0.35)
+            else tau0
+        )
+        F0 = spot * math.exp((c.risk_free - c.dividend_yield) * tau0_inv)
         if entry_premium is not None:
             iv_used = implied_vol_black76(
-                entry_premium, F0, strike, tau0, phi, c.risk_free
+                entry_premium, F0, strike, tau0_inv, phi, c.risk_free
             )
             if not (c.iv_min <= iv_used <= c.iv_max):
                 warnings.warn(
@@ -1447,9 +1543,9 @@ class EnhancedAPEXOptionMonteCarlo:
         if daily_vol is None:
             if entry_premium is not None and days_to_expiry < 0.5:
                 # 0-DTE calendar days_to_expiry puts tau0 on a 24h clock, inflating iv_used ~2.37x.
-                # Recover remaining-session stdev = iv_used * sqrt(tau0) and scale to 1 trading day.
+                # Recover remaining-session stdev = iv_used * sqrt(tau0_inv) and scale to 1 trading day.
                 rem_frac = max(1.0 / max(1.0, float(c.eod_bar)), float(K) / max(1.0, float(c.eod_bar)))
-                daily_vol = max(0.0025, min(0.08, c.rv_iv_ratio * (iv_used * math.sqrt(tau0)) / math.sqrt(rem_frac)))
+                daily_vol = max(0.0025, min(0.08, c.rv_iv_ratio * (iv_used * math.sqrt(tau0_inv)) / math.sqrt(rem_frac)))
             else:
                 daily_vol = c.rv_iv_ratio * iv_used / math.sqrt(TRADING_DAYS)
         vwap = spot if vwap is None else vwap

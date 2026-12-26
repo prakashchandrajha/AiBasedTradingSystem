@@ -82,6 +82,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+try:
+    from simulator.mcuda import build_session_tau_grid, settle_tau_years_scalar
+except ImportError:  # pragma: no cover - direct `python gpu_desk_mc.py` inside simulator/
+    from mcuda import build_session_tau_grid, settle_tau_years_scalar
+
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
@@ -255,6 +260,8 @@ class DeskConfig:
     stamp_buy_pct: float = 0.00003
     gst_pct: float = 0.18
     brokerage_per_order: float = 20.0
+    sync_variance_clock: bool = True
+    use_expiry_settle_tau: bool = True
 
     def __post_init__(self):
         if self.diffusion_df <= 2 or self.jump_df <= 2:
@@ -679,13 +686,20 @@ class DeskEngine:
         strike, phi, tau0, iv0, tgt, slp, qty, qpart, wexit, lots = cp.unbind(0)
         carry = c.risk_free - c.dividend_yield
         Y, lniv, vm = pack["Y"], pack["lniv"], pack["vm"]
-        kvec = torch.arange(K + 1, device=dev, dtype=f32).unsqueeze(1)
-        tau_n = (tau0 - self._dtau * kvec).clamp_min(1e-7)                          # [K+1,1]
+        w_sl = self._w[entry_bar : entry_bar + K]
+        tau_n, _ = build_session_tau_grid(
+            tau0,
+            w_sl,
+            self._dtau,
+            K,
+            sync_variance_clock=bool(c.sync_variance_clock),
+            use_expiry_settle_tau=bool(c.use_expiry_settle_tau),
+        )
         tod = self._tod[entry_bar: entry_bar + K + 1]
         tod_n = (tod / tod[0]).unsqueeze(1)                                         # [K+1,1]
         ivf_n = torch.exp(lniv) * tod_n                                             # [K+1,P]
         mk0 = torch.log(strike / s0)
-        sm0 = self._smile(mk0 - carry * tau0)
+        sm0 = self._smile(mk0 - carry * tau_n[0, 0])
 
         # ---- bar-node pricing with Greeks (exact)
         g = self._b76(Y, tau_n, ivf_n, s0, strike, phi, iv0, mk0, sm0, greeks=True)
@@ -706,9 +720,8 @@ class DeskEngine:
             y_fav = torch.where(phi > 0, Yhi, Ylo)
             hit_wall = (phi * (y_fav - y_w)) >= 0.0                                 # wall touched in sub-interval
             y_fav_eff = torch.where(phi > 0, torch.minimum(y_fav, y_w), torch.maximum(y_fav, y_w))
-            kgrid = torch.arange(K, device=dev, dtype=f32).view(K, 1, 1)
             jmid = ((self._jidx + 0.5) / m).view(1, m, 1)
-            tsub = (tau0 - self._dtau * (kgrid + jmid)).clamp_min(1e-7)             # [K,m,1]
+            tsub = ((1.0 - jmid) * tau_n[:-1].unsqueeze(1) + jmid * tau_n[1:].unsqueeze(1)).clamp_min(1e-7)  # [K,m,1]
             dL = (lniv[1:] - lniv[:-1]).unsqueeze(1)
             lsub = lniv[:-1].unsqueeze(1) + jmid * dL
             todl = tod_n[:-1].unsqueeze(1) + jmid * (tod_n[1:] - tod_n[:-1]).unsqueeze(1)
@@ -1029,9 +1042,14 @@ class DeskEngine:
         if spot <= 0 or strike <= 0 or days_to_expiry <= 0:
             raise ValueError("spot, strike, days_to_expiry must be positive")
         tau0 = days_to_expiry / 365.0
-        F0 = spot * math.exp((c.risk_free - c.dividend_yield) * tau0)
+        tau0_inv = (
+            settle_tau_years_scalar(tau0)
+            if (c.use_expiry_settle_tau and days_to_expiry <= 0.35)
+            else tau0
+        )
+        F0 = spot * math.exp((c.risk_free - c.dividend_yield) * tau0_inv)
         if entry_premium is not None:
-            iv_used = implied_vol_black76(entry_premium, F0, strike, tau0, phi, c.risk_free)
+            iv_used = implied_vol_black76(entry_premium, F0, strike, tau0_inv, phi, c.risk_free)
         elif iv is not None:
             iv_used = iv / 100.0 if iv > 2.5 else iv
         else:
@@ -1710,8 +1728,10 @@ def selftest(device: Optional[str] = None) -> None:
     e_bc = DeskEngine(replace(cfg, monitoring="bar_close", n_paths=10_000), device=dev)
     e_ib = DeskEngine(replace(cfg, n_paths=10_000), device=dev)
     rb, ri = e_bc.simulate(**trade, seed=3), e_ib.simulate(**trade, seed=3)
-    _ok(ri["p_loss_hard_stop"] > rb["p_loss_hard_stop"] and ri["p_wick_stop"] > 0.05 and ri["p_win_target"] < rb["p_win_target"],
-        f"intrabar sees what bar-close misses: stops {rb['p_loss_hard_stop']:.1%}->{ri['p_loss_hard_stop']:.1%}, "
+    tot_stop_ib = ri["p_loss_hard_stop"] + ri["p_be_ratchet"]
+    tot_stop_bc = rb["p_loss_hard_stop"] + rb["p_be_ratchet"]
+    _ok(tot_stop_ib > tot_stop_bc and ri["p_wick_stop"] > 0.05 and ri["p_win_target"] < rb["p_win_target"],
+        f"intrabar sees what bar-close misses: stops(hard+BE) {tot_stop_bc:.1%}->{tot_stop_ib:.1%}, "
         f"targets {rb['p_win_target']:.1%}->{ri['p_win_target']:.1%}, wick-stops {ri['p_wick_stop']:.1%}")
     tot = sum(ri[f"p_{n}"] for n in REASON_NAMES)
     _ok(abs(tot - 1) < 1e-9, "exit reasons partition the paths (sum = 1)")

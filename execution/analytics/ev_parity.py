@@ -80,6 +80,7 @@ def _mcuda_ev(
     trade: Dict[str, Any],
     poll_seconds: float = 300.0,
     calib_path: Optional[str] = None,
+    zero_ou_trend: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Runs the PRODUCTION engine (the one that actually vetoes live entries).
 
@@ -92,12 +93,22 @@ def _mcuda_ev(
         print(f"  [skip] mcuda unavailable: {exc}")
         return None
     try:
+        z_kw: Dict[str, Any] = {}
+        if zero_ou_trend:
+            z_kw = {
+                "ou_half_life_bars": 1e9,
+                "hmm_trend_drift_sigma": 0.0,
+                "hmm_range_vol_mult": 1.0,
+                "hmm_trend_vol_mult": 1.0,
+            }
         if calib_path:
-            cfg = APEXConfig.from_calibration_file(calib_path, executor_poll_seconds=float(poll_seconds))
+            cfg = APEXConfig.from_calibration_file(
+                calib_path, executor_poll_seconds=float(poll_seconds), **z_kw
+            )
             vp = variance_profile_from_calibration_file(calib_path, n_bars=cfg.session_bars)
             eng = EnhancedAPEXOptionMonteCarlo(cfg, variance_profile=vp)
         else:
-            eng = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=float(poll_seconds)))
+            eng = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=float(poll_seconds), **z_kw))
         res = eng.simulate(seed=7, **trade)
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] mcuda simulate failed: {exc}")
@@ -119,6 +130,7 @@ def _reference_ev(
     substeps: int,
     paths: int = 60_000,
     calib_path: Optional[str] = None,
+    zero_ou_trend: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Runs the fine-grid reference engine at an explicit monitoring resolution."""
     try:
@@ -133,6 +145,13 @@ def _reference_ev(
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     chunk = max(2_000, min(10_000, paths))
     try:
+        z_dkw: Dict[str, Any] = {}
+        if zero_ou_trend:
+            z_dkw = {
+                "ou_half_life_bars": float("inf"),
+                "p_trend_day": 0.0,
+                "trend_drift_sigma": 0.0,
+            }
         vp = None
         if calib_path:
             raw = json.loads(Path(calib_path).read_text(encoding="utf-8"))
@@ -140,11 +159,11 @@ def _reference_ev(
             d_kw = {k: src[k] for k in DeskConfig.__dataclass_fields__ if k in src and src[k] is not None}
             if d_kw.get("ou_half_life_bars") == "inf":
                 d_kw["ou_half_life_bars"] = float("inf")
-            d_kw.update({"n_paths": chunk, "monitoring": monitoring, "substeps": substeps})
+            d_kw.update({"n_paths": chunk, "monitoring": monitoring, "substeps": substeps, **z_dkw})
             dcfg = DeskConfig(**d_kw)
             vp = variance_profile_from_calibration_file(calib_path, n_bars=75)
         else:
-            dcfg = DeskConfig(n_paths=chunk, monitoring=monitoring, substeps=substeps)
+            dcfg = DeskConfig(n_paths=chunk, monitoring=monitoring, substeps=substeps, **z_dkw)
         eng = DeskEngine(dcfg, device=dev, variance_profile=vp)
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] reference engine init failed: {exc}")
@@ -191,6 +210,7 @@ def parity_report(
     truth_substeps: int = 75,
     paths: int = 60_000,
     calib_path: Optional[str] = None,
+    zero_ou_trend: bool = False,
 ) -> Dict[str, Any]:
     """Compares production vs reference on one trade at three monitoring resolutions."""
     m = guardian_grid(poll_seconds)
@@ -200,17 +220,21 @@ def parity_report(
     ticket = prem * lot * lots
     friction = _friction_inr(prem, lot * lots)
 
-    print(f"\n=== {label}{' [CALIBRATED]' if calib_path else ''} ===")
+    tags = "".join([
+        " [CALIBRATED]" if calib_path else "",
+        " [ZERO-OU/TREND]" if zero_ou_trend else "",
+    ])
+    print(f"\n=== {label}{tags} ===")
     print(
         f"  ticket Rs {ticket:,.0f} (Rs {prem:.2f} x {lot * lots}) | "
         f"round-trip friction Rs {friction:,.2f} ({friction / max(ticket, 1e-9):.2%} of ticket)"
     )
     print(f"  guardian grid: {poll_seconds:.0f}s poll -> m={m} steps per 5-min bar")
 
-    prod = _mcuda_ev(trade, poll_seconds, calib_path=calib_path)
-    bar_close = _reference_ev(trade, "bar_close", 1, paths, calib_path=calib_path)
-    at_guardian = _reference_ev(trade, "intrabar", m, paths, calib_path=calib_path)
-    truth = _reference_ev(trade, "intrabar", max(truth_substeps, m), paths, calib_path=calib_path)
+    prod = _mcuda_ev(trade, poll_seconds, calib_path=calib_path, zero_ou_trend=zero_ou_trend)
+    bar_close = _reference_ev(trade, "bar_close", 1, paths, calib_path=calib_path, zero_ou_trend=zero_ou_trend)
+    at_guardian = _reference_ev(trade, "intrabar", m, paths, calib_path=calib_path, zero_ou_trend=zero_ou_trend)
+    truth = _reference_ev(trade, "intrabar", max(truth_substeps, m), paths, calib_path=calib_path, zero_ou_trend=zero_ou_trend)
 
     rows: List[Tuple[str, Optional[Dict[str, Any]]]] = [
         ("PRODUCTION mcuda", prod),
@@ -315,6 +339,7 @@ def main() -> None:
     ap.add_argument("--truth", type=int, default=75, help="Reference substeps for the 'truth' row (default 75 = 4 s)")
     ap.add_argument("--paths", type=int, default=60_000)
     ap.add_argument("--calib", type=str, default=None, help="Optional calib.json path for calibrated parity check")
+    ap.add_argument("--zero-ou", action="store_true", help="Disable OU/trend/HMM drift for unbiased zero-alpha parity")
     args = ap.parse_args()
 
     print("=" * 96)
@@ -322,7 +347,10 @@ def main() -> None:
     print("=" * 96)
 
     results = [
-        parity_report(lbl, tr, args.poll, args.truth, args.paths, calib_path=args.calib)
+        parity_report(
+            lbl, tr, args.poll, args.truth, args.paths,
+            calib_path=args.calib, zero_ou_trend=args.zero_ou,
+        )
         for lbl, tr in _scenarios()
     ]
 

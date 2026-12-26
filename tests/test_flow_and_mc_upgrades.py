@@ -595,6 +595,170 @@ def test_mcuda_oi_wall_sign_pin_and_breakout_squeeze() -> None:
     assert dx_sq > 0.0 and dx_sq > dx_fr + 4e-5
 
 
+def test_mcuda_multi_dte_variance_clock_stops_phantom_drift() -> None:
+    import math
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    common = dict(
+        n_paths=20_000,
+        use_cuda_graph=False,
+        ou_half_life_bars=1e9,
+        jump_intensity_per_day=0.0,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        realized_volvol=0.0,
+        wall_drift_gamma=0.0,
+        jump_vol_beta=0.0,
+        iv_noise_per_bar=0.0,
+        skew_beta=0.0,
+        svi_b=0.0,
+        risk_free=0.0,
+        rv_iv_ratio=math.sqrt(252.0 / 365.0),
+        base_slippage_pct=0.0,
+        depth_impact_per_sqrt_lot=0.0,
+        brokerage_per_order=0.0,
+        stt_sell_pct=0.0,
+        nse_txn_pct=0.0,
+        sebi_pct=0.0,
+        stamp_buy_pct=0.0,
+        gst_pct=0.0,
+        tick_size=0.0,
+        min_premium=1e-6,
+        stagnation_bars=999,
+    )
+    trade = dict(
+        spot=25_000.0,
+        strike=25_000.0,
+        option_type="CE",
+        days_to_expiry=2.0,
+        iv=0.14,
+        target_pct=10.0,
+        stop_loss_pct=0.999,
+        entry_bar=0,
+        seed=42,
+        return_paths=True,
+    )
+    mc_old = EnhancedAPEXOptionMonteCarlo(APEXConfig(sync_variance_clock=False, **common), device=dev)
+    mc_new = EnhancedAPEXOptionMonteCarlo(APEXConfig(sync_variance_clock=True, **common), device=dev)
+
+    p_old = mc_old.simulate(**trade)["paths"]["premium"]
+    p_new = mc_new.simulate(**trade)["paths"]["premium"]
+    ev_old = float((p_old[-1] - p_old[0]).mean().item() * 65.0)
+    ev_new = float((p_new[-1] - p_new[0]).mean().item() * 65.0)
+    assert ev_old > 900.0  # legacy 0.26/365 clock printed massive fake multi-DTE drift
+    assert abs(ev_new) < 60.0  # synced clock eliminates phantom drift
+
+
+def test_mcuda_zero_dte_settle_tau_and_post_1435_ou_cutoff() -> None:
+    import torch
+    import execution.analytics.position_math as pm
+    from simulator.mcuda import (
+        APEXConfig,
+        CAL_YEAR_MINUTES,
+        EnhancedAPEXOptionMonteCarlo,
+        settle_tau_years_scalar,
+    )
+
+    # Shared exact 30m Asian settlement formula across position_math and mcuda
+    for rem_m in (120.0, 30.0, 15.0, 5.0):
+        got_yr = settle_tau_years_scalar(rem_m / CAL_YEAR_MINUTES)
+        exp_yr = pm.settle_tau_minutes(rem_m, 30.0) / CAL_YEAR_MINUTES
+        assert got_yr == pytest.approx(exp_yr, rel=1e-5, abs=1e-7)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    base_cfg = dict(
+        n_paths=4_000,
+        use_cuda_graph=False,
+        ou_half_life_bars=5.0,
+        hmm_p_range_stay=0.999999,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        breakout_z=100.0,
+        dynamic_vwap=False,
+        jump_intensity_per_day=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+        expiry_ou_cutoff_bar=64,
+    )
+    mc_cut = EnhancedAPEXOptionMonteCarlo(APEXConfig(**base_cfg), device=dev)
+    mc_off = EnhancedAPEXOptionMonteCarlo(
+        APEXConfig(**{**base_cfg, "ou_half_life_bars": 1e9}), device=dev
+    )
+
+    # Before 14:35 (entry_bar=50..64): OU pulls spot toward vwap=25000
+    r_pre = mc_cut.simulate(
+        spot=25_200.0, strike=25_200.0, option_type="CE", days_to_expiry=0.26,
+        entry_premium=57.94, vwap=25_000.0, daily_vol=0.008, entry_bar=50, seed=5, return_paths=True,
+    )
+    r_off = mc_off.simulate(
+        spot=25_200.0, strike=25_200.0, option_type="CE", days_to_expiry=0.26,
+        entry_premium=57.94, vwap=25_000.0, daily_vol=0.008, entry_bar=50, seed=5, return_paths=True,
+    )
+    assert abs(float(r_pre["paths"]["premium"][0, 0].item()) - 57.94) < 1e-2
+    assert float(r_pre["paths"]["spot"][14].mean().item()) < float(r_off["paths"]["spot"][14].mean().item()) - 50.0
+
+    # At/after 14:35 (entry_bar=65..72): kmr=0 so OU detaches completely on 0-DTE
+    r_late = mc_cut.simulate(
+        spot=25_200.0, strike=25_200.0, option_type="CE", days_to_expiry=0.08,
+        iv=0.14, vwap=25_000.0, daily_vol=0.008, entry_bar=65, seed=5, return_paths=True,
+    )
+    r_late_off = mc_off.simulate(
+        spot=25_200.0, strike=25_200.0, option_type="CE", days_to_expiry=0.08,
+        iv=0.14, vwap=25_000.0, daily_vol=0.008, entry_bar=65, seed=5, return_paths=True,
+    )
+    assert float((r_late["paths"]["spot"] - r_late_off["paths"]["spot"]).abs().max().item()) < 1e-2
+
+
+def test_mcuda_vwap_min_weight_flag_prevents_late_freeze() -> None:
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    base = dict(
+        n_paths=2_000,
+        use_cuda_graph=False,
+        ou_half_life_bars=3.0,
+        hmm_p_range_stay=0.999999,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        breakout_z=100.0,
+        dynamic_vwap=True,
+        jump_intensity_per_day=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+        expiry_ou_cutoff_bar=0,
+    )
+    mc_frozen = EnhancedAPEXOptionMonteCarlo(APEXConfig(vwap_min_weight=0.0, **base), device=dev)
+    mc_floor = EnhancedAPEXOptionMonteCarlo(APEXConfig(vwap_min_weight=1.0 / 18.0, **base), device=dev)
+
+    # Late bar 68, spot +350 above morning vwap=25000: b_eff>=1/18 adapts v faster toward 25350,
+    # so OU pullback toward stale 25000 is materially smaller than frozen VWAP.
+    kw = dict(spot=25_350.0, strike=25_350.0, option_type="CE", days_to_expiry=2.0,
+              iv=0.14, vwap=25_000.0, daily_vol=0.008, entry_bar=58, seed=9, return_paths=True)
+    s_frozen = float(mc_frozen.simulate(**kw)["paths"]["spot"][-1].mean().item())
+    s_floor = float(mc_floor.simulate(**kw)["paths"]["spot"][-1].mean().item())
+    assert s_floor > s_frozen + 15.0
+
+
+def test_ev_parity_default_and_zero_ou_sync() -> None:
+    import execution.analytics.ev_parity as evp
+
+    for lbl, tr in evp._scenarios():
+        res_def = evp.parity_report(lbl, tr, poll_seconds=4.0, truth_substeps=75, paths=20_000)
+        assert res_def.get("verdict") == "AGREE"
+        res_zou = evp.parity_report(
+            lbl, tr, poll_seconds=4.0, truth_substeps=75, paths=20_000, zero_ou_trend=True
+        )
+        assert res_zou.get("verdict") != "DIVERGENT"
+
+
+
 
 
 

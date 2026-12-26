@@ -95,6 +95,7 @@ class TradingPolicy:
     safe_mode_exit_cooldown_minutes: float = 30.0
     # Low-premium / friction-drag guard (default shadow warning only; owner decides hard block).
     low_premium_hard_block: bool = False
+    heuristic_flow_drift_enabled: bool = False
     low_premium_index_floor_inr: float = 25.0
     low_premium_stock_floor_inr: float = 30.0
     max_stagnation_minutes: float = 45.0
@@ -340,6 +341,7 @@ def get_trading_policy() -> TradingPolicy:
         zero_dte_mandatory_flat=zero_dte_flat,
         safe_mode_exit_cooldown_minutes=safe_mode_cooldown,
         low_premium_hard_block=str(risk.get("low_premium_hard_block", False)).strip().lower() in ("true", "1", "yes", "on"),
+        heuristic_flow_drift_enabled=str(risk.get("heuristic_flow_drift_enabled", False)).strip().lower() in ("true", "1", "yes", "on"),
         low_premium_index_floor_inr=max(0.0, float(risk.get("low_premium_index_floor_inr", 25.0))),
         low_premium_stock_floor_inr=max(0.0, float(risk.get("low_premium_stock_floor_inr", 30.0))),
         max_stagnation_minutes=max_stag_min,

@@ -2093,15 +2093,19 @@ class TraderCockpit:
             try:
                 mfc = macro_flow_ctx or {}
                 b_row = breadth_row or {}
-                flow_drift = _compute_flow_alpha_drift(
-                    direction=bias,
-                    spot_price=float(snap.spot_price),
-                    vwap=float(vwap_ref or 0.0),
-                    gen_weighted_avg=float(mfc.get("gen_weighted_avg") or 0.0),
-                    gen_delta_15m=float(mfc.get("gen_delta_15m") or 0.0),
-                    ad_ratio=float(mfc.get("ad_ratio") or 1.0),
-                    fut_depth_imb=float(mfc.get("fut_depth_imb") or 0.0),
-                    l1_imb=float(b_row.get("spot_l1_imb") or 0.0),
+                flow_drift = (
+                    _compute_flow_alpha_drift(
+                        direction=bias,
+                        spot_price=float(snap.spot_price),
+                        vwap=float(vwap_ref or 0.0),
+                        gen_weighted_avg=float(mfc.get("gen_weighted_avg") or 0.0),
+                        gen_delta_15m=float(mfc.get("gen_delta_15m") or 0.0),
+                        ad_ratio=float(mfc.get("ad_ratio") or 1.0),
+                        fut_depth_imb=float(mfc.get("fut_depth_imb") or 0.0),
+                        l1_imb=float(b_row.get("spot_l1_imb") or 0.0),
+                    )
+                    if bool(getattr(self.policy, "heuristic_flow_drift_enabled", False))
+                    else 0.0
                 )
                 mc_summary = self._run_option_monte_carlo(
                     snap=snap,
@@ -3514,15 +3518,19 @@ class TraderCockpit:
                 auth_cw = float(raw_cw) if (raw_cw is not None and float(raw_cw) > sim_spot) else None
                 auth_pw = float(raw_pw) if (raw_pw is not None and float(raw_pw) < sim_spot) else None
 
-                auth_drift = _compute_flow_alpha_drift(
-                    direction=d_upper,
-                    spot_price=sim_spot,
-                    vwap=sim_vwap,
-                    gen_weighted_avg=float(b_gen.get("weighted_avg_chg_pct") or 0.0),
-                    gen_delta_15m=float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
-                    ad_ratio=float(b_mb.get("ad_ratio") or 1.0),
-                    fut_depth_imb=float(b_dm.get("dhan_fut_depth_imb") or 0.0),
-                    l1_imb=float(cached_tech.get("spot_l1_imb") or 0.0),
+                auth_drift = (
+                    _compute_flow_alpha_drift(
+                        direction=d_upper,
+                        spot_price=sim_spot,
+                        vwap=sim_vwap,
+                        gen_weighted_avg=float(b_gen.get("weighted_avg_chg_pct") or 0.0),
+                        gen_delta_15m=float(b_gen.get("delta_15m_pct") or b_gen.get("delta_5m_pct") or 0.0),
+                        ad_ratio=float(b_mb.get("ad_ratio") or 1.0),
+                        fut_depth_imb=float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+                        l1_imb=float(cached_tech.get("spot_l1_imb") or 0.0),
+                    )
+                    if bool(getattr(self.policy, "heuristic_flow_drift_enabled", False))
+                    else 0.0
                 )
                 sim_daily_vol = rv_daily if rv_daily is not None else self._implied_daily_vol_fallback(
                     sim,

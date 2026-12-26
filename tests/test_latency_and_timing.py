@@ -291,6 +291,35 @@ def test_authorize_entry_preserves_zero_drift_ev_and_cached_walls(
     cockpit._mc_engine = sim
     cockpit._mc_engines = {75: sim, 78: sim}
 
+    # Default policy (heuristic_flow_drift_enabled=False): zero-drift MC only, cached walls preserved
+    assert bool(getattr(cockpit.policy, "heuristic_flow_drift_enabled", False)) is False
+    res0 = _authorize(
+        cockpit,
+        "NIFTY",
+        "CE",
+        "NIFTY26DEC24500CE",
+        lots=1,
+        stop_loss_option=90.0,
+        spot_stop_loss=24450.0,
+        target_option=150.0,
+        now_ist=market_dt,
+    )
+    assert res0["status"] == "OPENED_TRADE", res0
+    assert len(calls) == 1
+    assert calls[0]["vwap"] == 24440.0
+    assert calls[0]["alpha_drift"] == 0.0
+    assert calls[0]["call_wall"] == 24700.0
+    assert calls[0]["put_wall"] == 24350.0
+    assert calls[0]["call_oi_density"] == 1.0
+    assert calls[0]["put_oi_density"] == 1.0
+    assert res0["monte_carlo"]["ev_0drift_inr"] == -65.0
+    assert res0["monte_carlo"]["expected_value_inr"] == -65.0
+    assert res0["monte_carlo"]["alpha_drift_used"] == 0.0
+
+    # Opt-in heuristic_flow_drift_enabled=True exercises dual-pass while preserving ev_0drift_inr
+    cockpit.ledger.close_trade(int(res0["trade_id"]), 110.0, "Reset before dual-pass test")
+    calls.clear()
+    cockpit.policy = dataclasses.replace(cockpit.policy, heuristic_flow_drift_enabled=True)
     res = _authorize(
         cockpit,
         "NIFTY",
@@ -304,13 +333,8 @@ def test_authorize_entry_preserves_zero_drift_ev_and_cached_walls(
     )
     assert res["status"] == "OPENED_TRADE", res
     assert len(calls) == 2
-    assert calls[0]["vwap"] == 24440.0
     assert calls[0]["alpha_drift"] == 0.0
     assert calls[1]["alpha_drift"] > 0.002
-    assert calls[0]["call_wall"] == 24700.0
-    assert calls[0]["put_wall"] == 24350.0
-    assert calls[0]["call_oi_density"] == 1.0
-    assert calls[0]["put_oi_density"] == 1.0
     assert res["monte_carlo"]["ev_0drift_inr"] == -65.0
     assert res["monte_carlo"]["expected_value_inr"] == 210.0
 

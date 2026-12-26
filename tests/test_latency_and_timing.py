@@ -766,3 +766,37 @@ def test_guardian_enforces_1455_zero_dte_mandatory_flat_only_on_expiring_contrac
     alerts = check_alerts(mark_read=True).get("alerts") or []
     assert any(a.get("code") == "EXPIRY_DAY_FLAT_1455" and a.get("level") == "CRITICAL" for a in alerts)
 
+
+def test_build_briefing_skips_mc_on_non_actionable_stocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
+    orig_fetch = cockpit.feed.fetch_spot_and_option_chain
+
+    def _fetch_wrap(symbol: str, num_strikes: int = 6):
+        snap = orig_fetch(symbol, num_strikes=num_strikes)
+        if snap is not None and snap.symbol == "RELIANCE":
+            snap.prev_close = round(snap.spot_price * 0.96, 2)  # +4.17% -> OVEREXTENDED
+        return snap
+
+    monkeypatch.setattr(cockpit.feed, "fetch_spot_and_option_chain", _fetch_wrap)
+    mc_syms: List[str] = []
+
+    def _spy_mc(snap, **_kw):
+        mc_syms.append(snap.symbol)
+        return {"status": "OK", "expected_value_inr": 10.0, "ev_0drift_inr": 10.0, "p_win_target": 50.0}
+
+    monkeypatch.setattr(cockpit, "_run_option_monte_carlo", _spy_mc)
+    brief = cockpit.build_briefing(top_n=4, force_refresh=True, include_indices=True)
+    assert brief["status"] == "OK"
+    by_sym = {s["symbol"]: s for s in (brief.get("all_finalists") or [])}
+    assert by_sym["RELIANCE"]["setup_type"] == "OVEREXTENDED"
+    assert by_sym["RELIANCE"]["monte_carlo"] is None
+    assert "RELIANCE" not in mc_syms
+    assert "NIFTY" in mc_syms and "INFY" in mc_syms
+
+

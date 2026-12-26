@@ -935,8 +935,9 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         vw_tag = "v" if r.get("vwap_aligned", True) else "xVW"
         er_str = f" ER={r['efficiency_ratio']}" if r.get("efficiency_ratio") is not None else ""
         rviv_str = f" RV/IV={r['rv_iv_ratio']}" if r.get("rv_iv_ratio") is not None else ""
-        ev_str = f"EV=₹{r['mc_ev_inr']}"
-        if r.get("mc_ev_0drift_inr") is not None and r.get("mc_ev_0drift_inr") != r.get("mc_ev_inr"):
+        ev_val = r.get("mc_ev_inr")
+        ev_str = f"EV=₹{ev_val}" if ev_val is not None else "EV=skipped"
+        if ev_val is not None and r.get("mc_ev_0drift_inr") is not None and r.get("mc_ev_0drift_inr") != ev_val:
             ev_str += f"(0d:{r['mc_ev_0drift_inr']})"
         lines.append(
             f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{ban_tag}"

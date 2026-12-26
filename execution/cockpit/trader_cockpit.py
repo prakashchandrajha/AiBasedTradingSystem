@@ -1844,6 +1844,7 @@ class TraderCockpit:
         screener_intel: Optional[Dict[str, Any]] = None,
         _snapshot_out: Optional[Dict[str, LiveMarketSnapshot]] = None,
         macro_flow_ctx: Optional[Dict[str, Any]] = None,
+        skip_non_actionable_mc: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Runs Coiled EMA + TechnicalLens + Sensibull + Nuvama/GEX + Telemetry selection on a single symbol."""
         sym = str(symbol or "").upper().strip()
@@ -2082,7 +2083,12 @@ class TraderCockpit:
             score -= 35.0
 
         mc_summary = None
-        if primary_list:
+        run_mc = bool(primary_list) and (
+            (not skip_non_actionable_mc)
+            or (setup_type in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK"))
+            or (sym in ("NIFTY", "BANKNIFTY", "FINNIFTY"))
+        )
+        if run_mc:
             top_c = primary_list[0]
             try:
                 mfc = macro_flow_ctx or {}
@@ -2670,6 +2676,7 @@ class TraderCockpit:
                 screener_intel=screener_intel,
                 _snapshot_out=snap_map,
                 macro_flow_ctx=macro_flow_ctx,
+                skip_non_actionable_mc=True,
             )
             if res:
                 setups.append(res)

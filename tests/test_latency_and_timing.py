@@ -93,6 +93,7 @@ def test_guardian_trigger_reuses_prefetched_quotes_and_spot(
     market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
 
     counts = {"quotes": 0, "spots": 0}
     orig_q = cockpit.feed.fetch_contract_quotes
@@ -156,6 +157,7 @@ def test_build_briefing_prefetches_snapshots_in_parallel(
     feed = _SlowParallelFeed()
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, feed=feed)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
     # Force fallback spot quotes cleanly for extra symbols in fake breadth
     t0 = time.monotonic()
     brief = cockpit.build_briefing(top_n=6, force_refresh=True, include_indices=False)
@@ -187,6 +189,7 @@ def test_guardian_breakeven_unlocks_on_calm_atr_and_emits_stagnation_warning(
     )
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
     cockpit.feed.spot_ltps["NIFTY"] = 25400.0
     # Very calm ~6pt 5m bars (~10pt 15m ATR -> ~5-6pt option cushion on Rs 200 option = +3%)
     cockpit.feed.fetch_spot_atr_15m = lambda _s, days=5: (25400.0, 10.0)  # type: ignore[method-assign]
@@ -495,6 +498,7 @@ def test_arm_trigger_auto_arms_exit_plan_on_fill_and_books_target(
     market_dt = datetime(2026, 12, 23, 9, 46, tzinfo=IST)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
 
     # Invalid exit_plan fails closed at arm_trigger() time
     bad = armed_triggers.arm_trigger(
@@ -577,6 +581,7 @@ def test_authorize_entry_atomic_exit_plan_validation_and_fill_arming(
     market_dt = datetime(2026, 12, 23, 10, 15, tzinfo=IST)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
     cockpit.feed.spot_ltps["NIFTY"] = 25450.0
     cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 139.5, "ask": 140.0, "ltp": 139.8}
 
@@ -648,6 +653,7 @@ def test_mcp_pulse_and_radar_reuse_warm_cache_with_pro_movers_and_kite_sector_in
     market_dt = datetime(2026, 12, 23, 10, 20, tzinfo=IST)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
     cockpit.ledger.open_trade(
         "NIFTY", "NIFTY26DEC25450CE", "CE", 140.0, 108.0, 185.0,
         lots=1, lot_size=65, entry_ts=market_dt.isoformat(),
@@ -704,6 +710,7 @@ def test_inspect_symbol_parallel_nse_mcp_execution(
     market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
     cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
 
     def _slow(val: Any):
         def _fn(**_kw: Any) -> Any:

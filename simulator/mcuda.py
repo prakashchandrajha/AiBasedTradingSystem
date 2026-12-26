@@ -210,6 +210,8 @@ class APEXConfig:
     brokerage_per_order: float = 20.0        # Rs 20/order (Rs 40 round-trip, Rs 60 w/ partial)
 
     def __post_init__(self) -> None:
+        if self.ou_half_life_bars <= 0.0:
+            raise ValueError("ou_half_life_bars must be positive")
         if self.diffusion_df <= 2.0 or self.jump_df <= 2.0:
             raise ValueError("Student-t degrees of freedom must be > 2 (finite variance)")
         if not (0.0 <= self.hawkes_branching < 0.95):
@@ -244,6 +246,39 @@ class APEXConfig:
                 f"got {self.executor_poll_seconds}"
             )
 
+    @staticmethod
+    def _merge_calibration_mapping(raw: Any) -> Tuple[Dict[str, Any], bool]:
+        if not isinstance(raw, dict):
+            return {}, False
+        cfg_block = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+        prm_block = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+        merged: Dict[str, Any] = {**cfg_block, **prm_block}
+        # DeskConfig uses `jump_vol_beta` (~0.8) for Cox jump intensity and `iv_jump_beta` (~0.0)
+        # for jump-in-IV, whereas APEXConfig uses `jump_vol_beta` strictly for jump-in-IV.
+        is_desk_schema = any(
+            k in merged for k in ("iv_jump_beta", "monitoring", "half_spread_floor_pct")
+        )
+        return merged, is_desk_schema
+
+    @classmethod
+    def calibration_schema_summary(cls, path: Union[str, Path]) -> Dict[str, Any]:
+        """Inspect key mapping vs DeskConfig-only / unmapped parameters in a calibration JSON."""
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        merged, is_desk_schema = cls._merge_calibration_mapping(raw)
+        valid_fields = {f.name for f in fields(cls)}
+        aliased = {"iv_jump_beta", "volvol", "vol_persistence"}
+        ignored_collisions = {"jump_vol_beta"} if is_desk_schema else set()
+        unmapped = sorted(
+            k for k in merged
+            if k not in valid_fields and k not in aliased
+        )
+        return {
+            "is_desk_schema": is_desk_schema,
+            "ignored_collisions": sorted(ignored_collisions & set(merged)),
+            "mapped_iv_jump_beta": merged.get("iv_jump_beta") if is_desk_schema else None,
+            "unmapped_keys": unmapped,
+        }
+
     @classmethod
     def from_calibration_file(
         cls, path: Union[str, Path], **overrides: Any
@@ -252,25 +287,36 @@ class APEXConfig:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         valid_fields = {f.name: f for f in fields(cls)}
         kwargs: Dict[str, Any] = {}
-        params = raw.get("params") if isinstance(raw, dict) else None
-        if isinstance(params, dict):
-            for k, v in params.items():
-                if k in valid_fields and v is not None:
-                    default_val = getattr(cls, k, None)
-                    if isinstance(default_val, bool):
-                        kwargs[k] = bool(v)
-                    elif isinstance(default_val, int):
-                        kwargs[k] = int(round(float(v)))
-                    elif isinstance(v, (int, float)):
-                        kwargs[k] = float(v)
-                    else:
-                        kwargs[k] = v
+        merged, is_desk_schema = cls._merge_calibration_mapping(raw)
+        for k, v in merged.items():
+            if v is None or k not in valid_fields:
+                continue
+            if is_desk_schema and k == "jump_vol_beta":
+                continue  # DeskConfig Cox intensity coeff; map `iv_jump_beta` instead
+            default_val = getattr(cls, k, None)
+            if isinstance(default_val, bool):
+                kwargs[k] = bool(v)
+            elif isinstance(default_val, int):
+                kwargs[k] = int(round(float(v)))
+            elif isinstance(default_val, float) or isinstance(v, (int, float)):
+                kwargs[k] = float(v)
+            else:
+                kwargs[k] = v
+        if is_desk_schema and merged.get("iv_jump_beta") is not None:
+            kwargs["jump_vol_beta"] = float(merged["iv_jump_beta"])
+        elif is_desk_schema and "jump_vol_beta" not in kwargs:
+            kwargs["jump_vol_beta"] = 0.0
+
         vol_state = raw.get("vol_state") if isinstance(raw, dict) else None
         if isinstance(vol_state, dict):
             if vol_state.get("nu") is not None:
                 kwargs["realized_volvol"] = max(0.0, float(vol_state["nu"]))
             if vol_state.get("phi") is not None:
                 kwargs["realized_vol_persistence"] = min(0.999, max(0.0, float(vol_state["phi"])))
+        if "realized_volvol" not in kwargs and merged.get("volvol") is not None:
+            kwargs["realized_volvol"] = max(0.0, float(merged["volvol"]))
+        if "realized_vol_persistence" not in kwargs and merged.get("vol_persistence") is not None:
+            kwargs["realized_vol_persistence"] = min(0.999, max(0.0, float(merged["vol_persistence"])))
         if isinstance(raw, dict) and raw.get("spot_vol_rho") is not None:
             rho = float(raw["spot_vol_rho"])
             kwargs["spot_realized_vol_corr"] = max(-0.99, min(0.99, rho))
@@ -506,6 +552,20 @@ class EnhancedAPEXOptionMonteCarlo:
         self._gl_jup = torch.tensor(j_up, dtype=f32, device=dev)
         self._gl_jdn = torch.tensor(j_dn, dtype=f32, device=dev)
         self._gl_w = torch.tensor(pdf_y, dtype=f32, device=dev)
+        beta_iv = float(c.jump_vol_beta)
+        if beta_iv != 0.0:
+            e_dn = float(np.sum(np.expm1(beta_iv * (-j_dn)) * pdf_y))
+            self._iv_m1 = (1.0 - c.jump_p_up) * e_dn
+            sum_ud = np.maximum(0.0, -(j_up[:, None] + j_dn[None, :]))
+            ex_ud = float(np.sum(np.expm1(beta_iv * sum_ud) * (pdf_y[:, None] * pdf_y[None, :])))
+            e_dndn = ((1.0 + e_dn) ** 2) - 1.0
+            self._iv_m2 = (
+                ((1.0 - c.jump_p_up) ** 2) * e_dndn
+                + 2.0 * c.jump_p_up * (1.0 - c.jump_p_up) * ex_ud
+            )
+        else:
+            self._iv_m1 = 0.0
+            self._iv_m2 = 0.0
 
         # 2. Hawkes discrete-time decay & self-excitation parameters
         self._gamma_h = math.exp(-math.log(2.0) / c.hawkes_half_life_bars)
@@ -780,6 +840,9 @@ class EnhancedAPEXOptionMonteCarlo:
         nks: List[torch.Tensor] = []
         wproxs: List[torch.Tensor] = []
         wbrks: List[torch.Tensor] = []
+        use_iv_comp = float(c.jump_vol_beta) != 0.0
+        iv_m1, iv_m2 = self._iv_m1, self._iv_m2
+        iv_comps: List[torch.Tensor] = []
 
         for k in range(K):
             # (a) Hawkes intensity & branchless 2-jump exact truncated Poisson
@@ -793,6 +856,9 @@ class EnhancedAPEXOptionMonteCarlo:
             jk = b1 * jm1[k] + b2 * jm2[k]
             mgf_delta = ((2.0 - el - p1) * kappa_ex + (1.0 - p1) * kappa_sq).clamp_min(-0.9999)
             comp_k = torch.log1p(mgf_delta)
+            if use_iv_comp:
+                iv_mgf_delta = ((p1 - el) * iv_m1 + (1.0 - p1) * iv_m2).clamp_min(-0.9999)
+                iv_comps.append(torch.log1p(iv_mgf_delta))
 
             # (b) 3-state HMM gather + transition
             row = hmm_tbl[st]                                                 # [P, 5]
@@ -852,10 +918,13 @@ class EnhancedAPEXOptionMonteCarlo:
 
         # ============ 3. Correlated IV Dynamics (Spot-Vol + Jump-in-Vol) ======
         z_iv_ind = torch.randn(K, P, device=dev)
-        d_ln_iv = (
-            c.iv_noise_per_bar * (c.spot_vol_corr * eps + self._iv_corr_orth * z_iv_ind)
-            + c.jump_vol_beta * (-J_arr / dvol).clamp_min(0.0)
-        )
+        d_ln_iv = c.iv_noise_per_bar * (c.spot_vol_corr * eps + self._iv_corr_orth * z_iv_ind)
+        if use_iv_comp:
+            d_ln_iv = (
+                d_ln_iv
+                + c.jump_vol_beta * (-J_arr / dvol).clamp_min(0.0)
+                - torch.stack(iv_comps, dim=0)
+            )
         ln_iv_cum = torch.cat(
             [torch.zeros(1, P, device=dev, dtype=f32), torch.cumsum(d_ln_iv, dim=0)],
             dim=0,
@@ -1058,6 +1127,7 @@ class EnhancedAPEXOptionMonteCarlo:
             "exit_idx": exit_idx,
             "spot": S_cl,
             "premium": prem_cl,
+            "ivfac": ivfac,
             "n_jumps": N_arr,
         }
 
@@ -1442,7 +1512,7 @@ class EnhancedAPEXOptionMonteCarlo:
         if return_paths:
             res["paths"] = {
                 k: out[k].clone()
-                for k in ("spot", "premium", "net", "reason", "exit_idx", "n_jumps")
+                for k in ("spot", "premium", "ivfac", "net", "reason", "exit_idx", "n_jumps")
             }
         return res
 

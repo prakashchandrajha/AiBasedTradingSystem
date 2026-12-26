@@ -76,19 +76,28 @@ def _friction_inr(entry_premium: float, quantity: int) -> float:
         return round(40.0 * 1.18 + 0.0015 * turnover + 0.0003553 * 2 * turnover, 2)
 
 
-def _mcuda_ev(trade: Dict[str, Any], poll_seconds: float = 300.0) -> Optional[Dict[str, Any]]:
+def _mcuda_ev(
+    trade: Dict[str, Any],
+    poll_seconds: float = 300.0,
+    calib_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Runs the PRODUCTION engine (the one that actually vetoes live entries).
 
     `poll_seconds` must match the executor. The default 300 s (one bar) reproduces the legacy
     bar-extreme stop fill; passing the guardian's 4 s prices the polled executor correctly.
     """
     try:
-        from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+        from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo, variance_profile_from_calibration_file
     except Exception as exc:  # pragma: no cover - environment dependent
         print(f"  [skip] mcuda unavailable: {exc}")
         return None
     try:
-        eng = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=float(poll_seconds)))
+        if calib_path:
+            cfg = APEXConfig.from_calibration_file(calib_path, executor_poll_seconds=float(poll_seconds))
+            vp = variance_profile_from_calibration_file(calib_path, n_bars=cfg.session_bars)
+            eng = EnhancedAPEXOptionMonteCarlo(cfg, variance_profile=vp)
+        else:
+            eng = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=float(poll_seconds)))
         res = eng.simulate(seed=7, **trade)
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] mcuda simulate failed: {exc}")
@@ -104,11 +113,19 @@ def _mcuda_ev(trade: Dict[str, Any], poll_seconds: float = 300.0) -> Optional[Di
     }
 
 
-def _reference_ev(trade: Dict[str, Any], monitoring: str, substeps: int, paths: int = 60_000) -> Optional[Dict[str, Any]]:
+def _reference_ev(
+    trade: Dict[str, Any],
+    monitoring: str,
+    substeps: int,
+    paths: int = 60_000,
+    calib_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Runs the fine-grid reference engine at an explicit monitoring resolution."""
     try:
+        import json
         import torch
         from simulator.gpu_desk_mc import DeskConfig, DeskEngine
+        from simulator.mcuda import variance_profile_from_calibration_file
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] reference engine unavailable: {exc}")
         return None
@@ -116,7 +133,19 @@ def _reference_ev(trade: Dict[str, Any], monitoring: str, substeps: int, paths: 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     chunk = max(2_000, min(10_000, paths))
     try:
-        eng = DeskEngine(DeskConfig(n_paths=chunk, monitoring=monitoring, substeps=substeps), device=dev)
+        vp = None
+        if calib_path:
+            raw = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+            src = {**(raw.get("config") or {}), **(raw.get("params") or {})}
+            d_kw = {k: src[k] for k in DeskConfig.__dataclass_fields__ if k in src and src[k] is not None}
+            if d_kw.get("ou_half_life_bars") == "inf":
+                d_kw["ou_half_life_bars"] = float("inf")
+            d_kw.update({"n_paths": chunk, "monitoring": monitoring, "substeps": substeps})
+            dcfg = DeskConfig(**d_kw)
+            vp = variance_profile_from_calibration_file(calib_path, n_bars=75)
+        else:
+            dcfg = DeskConfig(n_paths=chunk, monitoring=monitoring, substeps=substeps)
+        eng = DeskEngine(dcfg, device=dev, variance_profile=vp)
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] reference engine init failed: {exc}")
         return None
@@ -161,6 +190,7 @@ def parity_report(
     poll_seconds: float = 4.0,
     truth_substeps: int = 75,
     paths: int = 60_000,
+    calib_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compares production vs reference on one trade at three monitoring resolutions."""
     m = guardian_grid(poll_seconds)
@@ -170,17 +200,17 @@ def parity_report(
     ticket = prem * lot * lots
     friction = _friction_inr(prem, lot * lots)
 
-    print(f"\n=== {label} ===")
+    print(f"\n=== {label}{' [CALIBRATED]' if calib_path else ''} ===")
     print(
         f"  ticket Rs {ticket:,.0f} (Rs {prem:.2f} x {lot * lots}) | "
         f"round-trip friction Rs {friction:,.2f} ({friction / max(ticket, 1e-9):.2%} of ticket)"
     )
     print(f"  guardian grid: {poll_seconds:.0f}s poll -> m={m} steps per 5-min bar")
 
-    prod = _mcuda_ev(trade, poll_seconds)
-    bar_close = _reference_ev(trade, "bar_close", 1, paths)
-    at_guardian = _reference_ev(trade, "intrabar", m, paths)
-    truth = _reference_ev(trade, "intrabar", max(truth_substeps, m), paths)
+    prod = _mcuda_ev(trade, poll_seconds, calib_path=calib_path)
+    bar_close = _reference_ev(trade, "bar_close", 1, paths, calib_path=calib_path)
+    at_guardian = _reference_ev(trade, "intrabar", m, paths, calib_path=calib_path)
+    truth = _reference_ev(trade, "intrabar", max(truth_substeps, m), paths, calib_path=calib_path)
 
     rows: List[Tuple[str, Optional[Dict[str, Any]]]] = [
         ("PRODUCTION mcuda", prod),
@@ -284,13 +314,17 @@ def main() -> None:
     ap.add_argument("--poll", type=float, default=4.0, help="Guardian poll interval seconds (default 4.0)")
     ap.add_argument("--truth", type=int, default=75, help="Reference substeps for the 'truth' row (default 75 = 4 s)")
     ap.add_argument("--paths", type=int, default=60_000)
+    ap.add_argument("--calib", type=str, default=None, help="Optional calib.json path for calibrated parity check")
     args = ap.parse_args()
 
     print("=" * 96)
     print("EXECUTOR EV PARITY -- production mcuda vs fine-grid reference, same trade, same friction")
     print("=" * 96)
 
-    results = [parity_report(lbl, tr, args.poll, args.truth, args.paths) for lbl, tr in _scenarios()]
+    results = [
+        parity_report(lbl, tr, args.poll, args.truth, args.paths, calib_path=args.calib)
+        for lbl, tr in _scenarios()
+    ]
 
     print("\n" + "=" * 96)
     bad = [r for r in results if r.get("verdict") == "DIVERGENT"]

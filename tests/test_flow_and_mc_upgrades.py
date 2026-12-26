@@ -283,3 +283,83 @@ def test_briefing_calls_nifty_key_and_reports_ofi_offline(
     assert brief["telemetry_macro"]["dhan_ofi_status"] == "OFI_OFFLINE"
     assert brief["telemetry_macro"]["dhan_fut_depth_imb"] is None
 
+
+def test_calib_json_decouples_iv_jump_beta_and_preserves_ou_inf() -> None:
+    """DeskConfig jump_vol_beta=0.8 (Cox intensity) must never bleed into APEXConfig IV-jump coeff."""
+    import math
+    from simulator.mcuda import APEXConfig
+
+    cal_path = EXECUTION_DIR / "runtime" / "calib.json"
+    syn_path = EXECUTION_DIR / "runtime" / "calib_synthetic.json"
+    for p in (cal_path, syn_path):
+        summary = APEXConfig.calibration_schema_summary(p)
+        assert summary["is_desk_schema"] is True
+        assert summary["ignored_collisions"] == ["jump_vol_beta"]
+        assert summary["mapped_iv_jump_beta"] == 0.0
+
+        cfg = APEXConfig.from_calibration_file(p, n_paths=512, use_cuda_graph=False)
+        assert cfg.jump_vol_beta == 0.0
+        assert math.isinf(cfg.ou_half_life_bars)
+        assert cfg.realized_volvol > 0.0
+        assert 0.0 < cfg.realized_vol_persistence < 1.0
+
+
+def test_mcuda_iv_jump_compensator_martingale_both_configs() -> None:
+    """Under jump_vol_beta=0.8 and zero drift/OU/walls/HMM, E[ivfac[k]]==1 and E[S_K/S_0]==1 within 3*SE."""
+    import math
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    cal_path = EXECUTION_DIR / "runtime" / "calib.json"
+    cfg_def = APEXConfig(
+        n_paths=20_000,
+        jump_vol_beta=0.8,
+        jump_intensity_per_day=4.0,
+        use_cuda_graph=False,
+        ou_half_life_bars=float("inf"),
+        dynamic_vwap=False,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        realized_volvol=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+    )
+    cfg_cal = dataclasses.replace(
+        APEXConfig.from_calibration_file(cal_path, n_paths=20_000, use_cuda_graph=False),
+        jump_vol_beta=0.8,
+        dynamic_vwap=False,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        realized_volvol=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+    )
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for cfg in (cfg_def, cfg_cal):
+        mc = EnhancedAPEXOptionMonteCarlo(cfg, device=dev)
+        res = mc.simulate(
+            spot=25500.0,
+            strike=25500.0,
+            option_type="CE",
+            days_to_expiry=2.0,
+            iv=0.14,
+            daily_vol=0.14 / math.sqrt(252.0),
+            entry_bar=0,
+            alpha_drift=0.0,
+            seed=42,
+            return_paths=True,
+        )
+        s_paths = res["paths"]["spot"].float()
+        iv_paths = res["paths"]["ivfac"].float()
+        n = s_paths.shape[1]
+        s_ratio = s_paths / s_paths[0:1]
+        s_z = float((((s_ratio.mean(dim=1) - 1.0) / (s_ratio.std(dim=1).clamp_min(1e-9) / math.sqrt(n))).abs()).max())
+        iv_z = float((((iv_paths.mean(dim=1) - 1.0) / (iv_paths.std(dim=1).clamp_min(1e-9) / math.sqrt(n))).abs()[1:]).max())
+        assert s_z <= 3.0, f"Spot martingale broken: max |z|={s_z:.2f}"
+        assert iv_z <= 3.0, f"IV martingale broken: max |z|={iv_z:.2f}"
+
+

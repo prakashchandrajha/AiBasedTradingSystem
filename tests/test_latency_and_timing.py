@@ -800,3 +800,19 @@ def test_build_briefing_skips_mc_on_non_actionable_stocks(
     assert "NIFTY" in mc_syms and "INFY" in mc_syms
 
 
+def test_stage1_prioritizes_coiled_bottom_accumulation_over_chase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cp = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 12, 23, 10, 30, tzinfo=IST))
+    cp._mc_engine = None
+    cp._mc_engine_attempted = True
+    breadth = {
+        "stock_moves": [
+            {"symbol": "COILPRO", "ltp": 1001.0, "vwap": 1000.0, "chg_pct": 0.10, "turnover_cr": 40.0, "spot_l1_imb": 0.35},
+            {"symbol": "MIDRUN", "ltp": 1014.0, "vwap": 1005.0, "chg_pct": 1.40, "turnover_cr": 40.0, "spot_l1_imb": 0.15},
+            {"symbol": "LATECHASE", "ltp": 1028.0, "vwap": 1010.0, "chg_pct": 2.80, "turnover_cr": 40.0, "spot_l1_imb": 0.10},
+        ]
+    }
+    picked = cp._select_stage1_finalists(breadth, varuma_symbols=[], telemetry_open=[], max_finalists=3)
+    assert [p["symbol"] for p in picked] == ["COILPRO", "MIDRUN", "LATECHASE"]
+
+

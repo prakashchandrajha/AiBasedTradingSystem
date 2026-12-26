@@ -2377,19 +2377,22 @@ class TraderCockpit:
                 continue
 
             stage1 = min(18.0, turnover * 0.18) + min(14.0, math.log1p(max(0.0, turnover - 100.0)) * 2.2)
-            # Favor early/mid directional ignition or pre-move high-turnover coil; penalize late >2% chase
-            if 0.15 <= abs(chg) <= 1.60:
+            # Favor tight-VWAP coiled accumulation with hidden order-book imbalance first, then early-mid flow; penalize >2% chase
+            if abs(chg) <= 0.35 and vwap_dist <= 0.005 and turnover >= 5.0 and abs(imb) >= 0.15:
+                stage1 += 24.0 + min(14.0, abs(imb) * 20.0)
+            elif 0.15 <= abs(chg) <= 1.60:
                 vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
-                stage1 += 24.0 if vwap_side_ok else 6.0
+                stage1 += 22.0 if vwap_side_ok else 6.0
                 if chg * imb > 0:
                     stage1 += min(12.0, abs(imb) * 20.0)
+            elif 1.60 < abs(chg) <= 2.00:
+                vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
+                stage1 += 14.0 if vwap_side_ok else 4.0
             elif abs(chg) > 2.0:
                 vwap_side_ok = (chg > 0 and ltp >= vwap) or (chg < 0 and ltp <= vwap)
                 stage1 += (10.0 if vwap_side_ok else 2.0) - min(18.0, (abs(chg) - 2.0) * 10.0)
             elif abs(chg) < 0.15 and vwap_dist <= 0.005 and turnover >= 5.0:
                 stage1 += 18.0
-                if abs(imb) >= 0.18:
-                    stage1 += min(10.0, abs(imb) * 16.0)
 
             if sym in varuma_set:
                 stage1 += 18.0

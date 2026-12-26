@@ -868,6 +868,7 @@ class TraderCockpit:
         self._telemetry_solver_attempted = telemetry_solver is not None
         self._mc_engine = None
         self._mc_engines: Dict[int, Any] = {}
+        self._mc_engines_by_horizon: Dict[Tuple[int, int], Any] = {}
         self._mc_engine_attempted = False
         self._mc_lock = threading.RLock()
         self._last_briefing_snapshots: Dict[str, LiveMarketSnapshot] = {}
@@ -892,7 +893,24 @@ class TraderCockpit:
         # BSM bisection fallback, so a missing solver only means that fallback is used.
         return self._telemetry_solver
 
-    def _get_mc_engine(self, session_bars: Optional[int] = None) -> Optional[Any]:
+    def _resolve_policy_eod_bar(
+        self,
+        now: datetime,
+        target_bars: int,
+        is_zero_dte: bool = False,
+    ) -> int:
+        if is_zero_dte:
+            hh, mm = getattr(self.policy, "zero_dte_mandatory_flat", (14, 55))
+        else:
+            hh, mm = self.policy.get_eod_square_off(now.date())
+        bar = ((int(hh) * 60 + int(mm)) - (9 * 60 + 15)) // 5
+        return min(int(target_bars) - 1, max(2, bar))
+
+    def _get_mc_engine(
+        self,
+        session_bars: Optional[int] = None,
+        eod_bar: Optional[int] = None,
+    ) -> Optional[Any]:
         lock = getattr(self, "_mc_lock", None)
         if lock is None:
             lock = threading.RLock()
@@ -901,20 +919,42 @@ class TraderCockpit:
             now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
             is_exp = self.policy.is_expiry_day(now.date())
             target_bars = int(session_bars or self.policy.get_session_bars(now.date(), is_expiry=is_exp))
-            if self._mc_engine_attempted:
-                if self._mc_engine is None:
-                    return None
-                cur_bars = getattr(getattr(self._mc_engine, "cfg", None), "session_bars", target_bars)
-                if int(cur_bars) == target_bars:
-                    return self._mc_engine
-
+            resolved_eod = (
+                min(target_bars - 1, max(2, int(eod_bar)))
+                if eod_bar is not None
+                else self._resolve_policy_eod_bar(now, target_bars, is_zero_dte=False)
+            )
             engines = getattr(self, "_mc_engines", None)
             if engines is None:
                 engines = {}
                 self._mc_engines = engines
-            if target_bars in engines:
-                self._mc_engine = engines[target_bars]
-                return self._mc_engine
+            by_horizon = getattr(self, "_mc_engines_by_horizon", None)
+            if by_horizon is None:
+                by_horizon = {}
+                self._mc_engines_by_horizon = by_horizon
+
+            if eod_bar is None and self._mc_engine_attempted:
+                if self._mc_engine is None:
+                    return None
+                cur_cfg = getattr(self._mc_engine, "cfg", None)
+                cur_bars = getattr(cur_cfg, "session_bars", target_bars)
+                cur_eod = getattr(cur_cfg, "eod_bar", resolved_eod)
+                is_mock = type(self._mc_engine).__name__ != "EnhancedAPEXOptionMonteCarlo"
+                if int(cur_bars) == target_bars and (is_mock or int(cur_eod) == resolved_eod):
+                    return self._mc_engine
+
+            if (target_bars, resolved_eod) in by_horizon:
+                sim = by_horizon[(target_bars, resolved_eod)]
+                if eod_bar is None:
+                    self._mc_engine = sim
+                return sim
+
+            if eod_bar is None and target_bars in engines:
+                cached = engines[target_bars]
+                cur_eod = getattr(getattr(cached, "cfg", None), "eod_bar", resolved_eod)
+                if type(cached).__name__ != "EnhancedAPEXOptionMonteCarlo" or int(cur_eod) == resolved_eod:
+                    self._mc_engine = cached
+                    return self._mc_engine
 
             self._mc_engine_attempted = True
             try:
@@ -928,7 +968,6 @@ class TraderCockpit:
                 # 5-minute bar's low. Without this the gate overstates stop losses ~2x on 0-DTE
                 # and rejects trades whose true EV is positive.
                 poll_s = float(getattr(self.policy, "executor_poll_seconds", 4.0))
-                eod_bar = min(target_bars - 1, 74 if target_bars >= 78 else (73 if is_exp else 72))
                 v_prof = None
                 if MC_CALIBRATION_PATH.exists():
                     cfg = APEXConfig.from_calibration_file(
@@ -937,7 +976,7 @@ class TraderCockpit:
                         use_cuda_graph=True,
                         executor_poll_seconds=poll_s,
                         session_bars=target_bars,
-                        eod_bar=eod_bar,
+                        eod_bar=resolved_eod,
                     )
                     v_prof = variance_profile_from_calibration_file(MC_CALIBRATION_PATH, n_bars=target_bars)
                 else:
@@ -946,25 +985,93 @@ class TraderCockpit:
                         use_cuda_graph=True,
                         executor_poll_seconds=poll_s,
                         session_bars=target_bars,
-                        eod_bar=eod_bar,
+                        eod_bar=resolved_eod,
                     )
                 sim = EnhancedAPEXOptionMonteCarlo(config=cfg, variance_profile=v_prof)
-                engines[target_bars] = sim
-                self._mc_engine = sim
+                by_horizon[(target_bars, resolved_eod)] = sim
+                if eod_bar is None:
+                    engines[target_bars] = sim
+                    self._mc_engine = sim
+                return sim
             except Exception:
-                self._mc_engine = None
-            return self._mc_engine
+                if eod_bar is None:
+                    self._mc_engine = None
+                return None
 
-    def _estimate_current_bar_index(self, session_bars: Optional[int] = None) -> int:
+    def _get_mc_engine_for_dte(
+        self,
+        cal_dte_days: Optional[float] = None,
+        trading_dte_days: Optional[float] = None,
+    ) -> Optional[Any]:
+        """Selects 14:55 (eod_bar=68) MC engine for 0-DTE contracts without breaking test mocks."""
+        base = self._get_mc_engine()
+        if base is None or type(base).__name__ != "EnhancedAPEXOptionMonteCarlo":
+            return base
+        is_zero_dte = (
+            (trading_dte_days is not None and float(trading_dte_days) <= 0.0)
+            or (cal_dte_days is not None and float(cal_dte_days) < 0.5)
+        )
+        if not is_zero_dte:
+            return base
         now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
-        sess_bars = int(session_bars or self.policy.get_session_bars(now.date()))
-        max_bar = 73 if sess_bars >= 78 else 71
+        is_exp = self.policy.is_expiry_day(now.date())
+        target_bars = int(self.policy.get_session_bars(now.date(), is_expiry=is_exp))
+        want_eod = self._resolve_policy_eod_bar(now, target_bars, is_zero_dte=True)
+        cur_eod = getattr(getattr(base, "cfg", None), "eod_bar", None)
+        if cur_eod is not None and int(cur_eod) == want_eod:
+            return base
+        return self._get_mc_engine(session_bars=target_bars, eod_bar=want_eod)
+
+    def _estimate_current_bar_index(
+        self,
+        session_bars: Optional[int] = None,
+        eod_bar: Optional[int] = None,
+    ) -> int:
+        now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
+        is_exp = self.policy.is_expiry_day(now.date())
+        sess_bars = int(session_bars or self.policy.get_session_bars(now.date(), is_expiry=is_exp))
+        resolved_eod = (
+            int(eod_bar)
+            if eod_bar is not None
+            else self._resolve_policy_eod_bar(now, sess_bars, is_zero_dte=False)
+        )
+        max_bar = max(0, resolved_eod - 1)
         open_time = now.replace(hour=9, minute=15, second=0, microsecond=0)
         diff_minutes = (now - open_time).total_seconds() / 60.0
         if diff_minutes <= 0:
             return 0
         bar = int(diff_minutes // 5)
         return max(0, min(max_bar, bar))
+
+    @staticmethod
+    def _implied_daily_vol_fallback(
+        sim: Any,
+        *,
+        ask_px: float,
+        spot: float,
+        strike: float,
+        cal_dte: float,
+        eff_dte: Optional[float],
+        opt: str,
+    ) -> Optional[float]:
+        """Converts calendar-B76 option IV into trading-day volatility when <20 5m bars exist."""
+        if eff_dte is None or float(eff_dte) <= 0.0 or ask_px <= 0.0 or spot <= 0.0 or strike <= 0.0:
+            return None
+        cal_val = max(1e-4, float(cal_dte))
+        iv_cal = FrontierAnalyticsEngine.solve_effective_iv(
+            market_price=float(ask_px),
+            spot=float(spot),
+            strike=float(strike),
+            dte=cal_val,
+            option_type=opt,
+            r=0.053,
+            default_iv=0.0,
+        )
+        if iv_cal <= 0.0:
+            return None
+        sig_rem = float(iv_cal) * math.sqrt(cal_val / 365.0)
+        rv_iv = float(getattr(getattr(sim, "cfg", None), "rv_iv_ratio", 0.85) or 0.85)
+        return round(max(0.0025, min(0.08, rv_iv * sig_rem / math.sqrt(max(0.02, float(eff_dte))))), 6)
 
     def _run_option_monte_carlo(
         self,
@@ -981,8 +1088,13 @@ class TraderCockpit:
         target_pct: float = 0.35,
         stop_loss_pct: float = 0.18,
         alpha_drift: float = 0.0,
+        eff_dte_days: Optional[float] = None,
+        trading_days_to_expiry: Optional[int] = None,
     ) -> Dict[str, Any]:
-        sim = self._get_mc_engine()
+        sim = self._get_mc_engine_for_dte(
+            cal_dte_days=t_days,
+            trading_dte_days=trading_days_to_expiry,
+        )
         if sim is None:
             return {"status": "UNAVAILABLE", "reason": "MC_ENGINE_NOT_AVAILABLE"}
 
@@ -991,21 +1103,30 @@ class TraderCockpit:
         ask_px = float(contract_info.get("ask") or contract_info.get("premium") or 1.0)
         lot_sz = int(contract_info.get("lot_size") or snap.lot_size or 1)
         dte = max(0.005, float(t_days))
+        opt = "CE" if str(direction).upper() == "CE" else "PE"
 
         valid_cw = float(call_wall) if (call_wall is not None and float(call_wall) > spot_px) else None
         valid_pw = float(put_wall) if (put_wall is not None and float(put_wall) < spot_px) else None
         daily_vol = (
             round(max(0.0025, float(realized_vol_annual) / math.sqrt(252.0)), 6)
             if (realized_vol_annual is not None and float(realized_vol_annual) > 0.04)
-            else None
+            else self._implied_daily_vol_fallback(
+                sim,
+                ask_px=ask_px,
+                spot=spot_px,
+                strike=strike,
+                cal_dte=dte,
+                eff_dte=eff_dte_days,
+                opt=opt,
+            )
         )
         cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
-        entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
+        entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index(eod_bar=cfg_eod))
 
         base_kw = dict(
             spot=spot_px,
             strike=strike,
-            option_type="CE" if str(direction).upper() == "CE" else "PE",
+            option_type=opt,
             days_to_expiry=dte,
             entry_premium=ask_px,
             vwap=float(vwap or spot_px),
@@ -1883,6 +2004,8 @@ class TraderCockpit:
                     t_days=cal_dte,
                     realized_vol_annual=tech.realized_vol_annual if len(snap.price_history) >= 20 else None,
                     alpha_drift=flow_drift,
+                    eff_dte_days=eff_dte,
+                    trading_days_to_expiry=t_days,
                 )
             except Exception as e:
                 mc_summary = {"status": "ERROR", "error": str(e)}
@@ -3057,7 +3180,7 @@ class TraderCockpit:
 
         # 7. GPU Monte Carlo Pre-Flight Sanity Check (single-leg only; net debit spread has bounded payoff)
         mc_eval: Optional[Dict[str, Any]] = None
-        sim = self._get_mc_engine()
+        sim = self._get_mc_engine_for_dte(cal_dte_days=cal_dte, trading_dte_days=t_days)
         if short_tsym:
             mc_eval = {
                 "status": "SKIPPED_VERTICAL_SPREAD",
@@ -3073,7 +3196,7 @@ class TraderCockpit:
                 tgt_pct = round(max(0.05, (tgt_px - exec_px) / max(0.1, exec_px)), 3)
                 sl_pct = round(min(0.90, max(0.05, (exec_px - sl_px) / max(0.1, exec_px))), 3)
                 cfg_eod = int(getattr(getattr(sim, "cfg", None), "eod_bar", 72))
-                entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index())
+                entry_bar = min(max(0, cfg_eod - 1), self._estimate_current_bar_index(eod_bar=cfg_eod))
 
                 cached_b = cached_b_pre
                 b_gen = cached_b.get("six_generals") or {}
@@ -3097,6 +3220,15 @@ class TraderCockpit:
                     fut_depth_imb=float(b_dm.get("dhan_fut_depth_imb") or 0.0),
                     l1_imb=float(cached_tech.get("spot_l1_imb") or 0.0),
                 )
+                sim_daily_vol = rv_daily if rv_daily is not None else self._implied_daily_vol_fallback(
+                    sim,
+                    ask_px=exec_px,
+                    spot=sim_spot,
+                    strike=strike_val,
+                    cal_dte=cal_dte,
+                    eff_dte=dte,
+                    opt=d_upper,
+                )
 
                 base_kw = dict(
                     spot=sim_spot,
@@ -3105,7 +3237,7 @@ class TraderCockpit:
                     days_to_expiry=cal_dte,
                     entry_premium=exec_px,
                     vwap=sim_vwap,
-                    daily_vol=rv_daily,
+                    daily_vol=sim_daily_vol,
                     call_wall=auth_cw,
                     put_wall=auth_pw,
                     call_oi_density=1.0 if auth_cw is not None else 0.0,

@@ -1332,7 +1332,13 @@ class EnhancedAPEXOptionMonteCarlo:
             raise ValueError("provide either iv or entry_premium")
 
         if daily_vol is None:
-            daily_vol = c.rv_iv_ratio * iv_used / math.sqrt(TRADING_DAYS)
+            if entry_premium is not None and days_to_expiry < 0.5:
+                # 0-DTE calendar days_to_expiry puts tau0 on a 24h clock, inflating iv_used ~2.37x.
+                # Recover remaining-session stdev = iv_used * sqrt(tau0) and scale to 1 trading day.
+                rem_frac = max(1.0 / max(1.0, float(c.eod_bar)), float(K) / max(1.0, float(c.eod_bar)))
+                daily_vol = max(0.0025, min(0.08, c.rv_iv_ratio * (iv_used * math.sqrt(tau0)) / math.sqrt(rem_frac)))
+            else:
+                daily_vol = c.rv_iv_ratio * iv_used / math.sqrt(TRADING_DAYS)
         vwap = spot if vwap is None else vwap
 
         cw = call_wall if (call_wall is not None and call_wall > spot) else spot

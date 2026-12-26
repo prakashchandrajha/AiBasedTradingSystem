@@ -274,3 +274,49 @@ def test_trail_and_sl_audit_use_exact_bsm_convexity(tmp_path: Path, monkeypatch:
     assert trail["option_atr_15m"] == pytest.approx(cal["option_atr_15m"], abs=0.25)
     assert trail["atr_cushion"] == pytest.approx(cal["atr_cushion"], abs=0.35)
 
+
+def test_zero_dte_mc_eod_bar_68_and_daily_vol_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """0-DTE MC uses 14:55 flat (eod_bar=68) on CAS expiry and avoids 2.37x calendar IV inflation."""
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+    from execution.analytics.greeks_gex import calendar_session_dte, effective_dte_days
+    from tests.test_ai_trader_system import _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    dt_exp = datetime(2026, 12, 8, 9, 20, tzinfo=IST)  # Tuesday CAS expiry (session_bars=78)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=dt_exp)
+    cockpit._mc_engine = None
+    cockpit._mc_engines = {}
+    cockpit._mc_engines_by_horizon = {}
+    cockpit._mc_engine_attempted = False
+
+    eng_default = cockpit._get_mc_engine()
+    if eng_default is not None:
+        assert eng_default.cfg.eod_bar == 73
+        cal_0 = calendar_session_dte(0, now_ist=dt_exp, session_minutes=390.0)
+        eff_0 = effective_dte_days(0, now_ist=dt_exp, session_minutes=390.0)
+        eng_0dte = cockpit._get_mc_engine_for_dte(cal_dte_days=cal_0, trading_dte_days=0)
+        eng_far = cockpit._get_mc_engine_for_dte(cal_dte_days=7.25, trading_dte_days=7)
+        assert eng_0dte is not None and eng_0dte.cfg.eod_bar == 68
+        assert eng_far is not None and eng_far.cfg.eod_bar == 73
+
+        dv_fb = cockpit._implied_daily_vol_fallback(
+            eng_0dte, ask_px=91.50, spot=25500.0, strike=25500.0,
+            cal_dte=cal_0, eff_dte=eff_0, opt="CE",
+        )
+        assert dv_fb is not None and 0.005 < dv_fb < 0.011
+
+    dt_norm = datetime(2026, 12, 9, 9, 20, tzinfo=IST)  # Wednesday CAS normal
+    cockpit.now_fn = lambda: dt_norm
+    eng_norm = cockpit._get_mc_engine()
+    if eng_norm is not None:
+        assert eng_norm.cfg.eod_bar == 74
+
+    # Standalone mcuda with entry_premium and daily_vol=None on 0-DTE must recover ~0.0077, not ~0.018
+    mc = EnhancedAPEXOptionMonteCarlo(APEXConfig(n_paths=256, eod_bar=68, use_cuda_graph=False), device="cpu")
+    res = mc.simulate(
+        spot=25500.0, strike=25500.0, option_type="CE",
+        days_to_expiry=0.2569, entry_premium=91.50, daily_vol=None, entry_bar=1, seed=7,
+    )
+    assert 0.005 < float(res["daily_vol_used"]) < 0.011
+
+

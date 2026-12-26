@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 
 TERMINAL_STATES = {"FIRE", "SHADOW_FIRE", "ABORTED", "EXPIRED"}
@@ -109,6 +109,8 @@ class IgnitionStateMachine:
         ofi_norm: float,
         option_ask: float,
         now_ts: Optional[float] = None,
+        spot_history: Optional[Sequence[float]] = None,
+        atr_5m: float = 0.0,
     ) -> Dict[str, Any]:
         """Advances `script` by one tick/poll and returns an explicit event dictionary."""
         ts = float(now_ts if now_ts is not None else time.time())
@@ -185,11 +187,24 @@ class IgnitionStateMachine:
                     script.last_reason = f"ASK_SLIPPAGE:{option_ask:.2f}>{script.max_ask_price:.2f}"
                     return {"script_id": script.script_id, "state": script.state, "event": "WAIT_ASK", "reason": script.last_reason}
 
+                timing_shadow: Optional[Dict[str, Any]] = None
+                try:
+                    from execution.analytics.entry_timing import evaluate_entry_timing_shadow
+
+                    timing_shadow = evaluate_entry_timing_shadow(
+                        spot=float(spot),
+                        prices_midquote=spot_history,
+                        atr_5m=float(atr_5m or 0.0) or max(1.0, float(recent_range_pts or 0.0)),
+                        expected_move_pts=max(0.0, abs(float(spot) - float(script.spot_stop_loss))),
+                    )
+                except Exception:
+                    timing_shadow = None
+
                 script.fired_once = True
                 script.state = "SHADOW_FIRE" if script.shadow_only else "FIRE"
                 script.last_reason = f"FIRED:dwell={script.dwell_count},cusum={script.cusum_s:.3f},ask={option_ask:.2f}"
                 self._cooldown_until[sym] = ts + float(script.cooldown_s)
-                return {
+                out: Dict[str, Any] = {
                     "script_id": script.script_id,
                     "state": script.state,
                     "event": script.state,
@@ -207,6 +222,9 @@ class IgnitionStateMachine:
                     },
                     "reason": script.last_reason,
                 }
+                if timing_shadow is not None:
+                    out["entry_timing_shadow"] = timing_shadow
+                return out
             return {"script_id": script.script_id, "state": script.state, "event": "WAITING_CONFIRM", "reason": f"dwell={script.dwell_count}/{script.dwell_polls},cusum={script.cusum_s:.3f}"}
 
         return {"script_id": script.script_id, "state": script.state, "event": "NO_OP", "reason": ""}

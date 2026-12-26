@@ -55,11 +55,24 @@ def test_full_coil_absorb_ignite_shadow_fire_and_idempotency() -> None:
     assert r_ask["event"] == "WAIT_ASK"
     assert sc.fired_once is False
 
-    # Ask returns inside cap -> SHADOW_FIRE with idempotency key
-    r4 = sm.step(sc, spot=25443.0, recent_range_pts=14.0, ofi_norm=0.35, option_ask=143.0, now_ts=1020.0)
+    # Ask returns inside cap -> SHADOW_FIRE with idempotency key + shadow entry_timing diagnostics
+    spot_hist = [25410.0 + i * 0.8 + ((-1) ** i) * 1.5 for i in range(40)]
+    r4 = sm.step(
+        sc,
+        spot=25443.0,
+        recent_range_pts=14.0,
+        ofi_norm=0.35,
+        option_ask=143.0,
+        now_ts=1020.0,
+        spot_history=spot_hist,
+        atr_5m=14.0,
+    )
     assert r4["event"] == "SHADOW_FIRE"
     assert r4["idempotency_key"] == "IGN-NIFTY-01:FIRE:1"
     assert sc.fired_once is True
+    assert r4["entry_timing_shadow"]["shadow_only"] is True
+    assert r4["entry_timing_shadow"]["reclaim_jumps_j"] == 0
+    assert r4["entry_timing_shadow"]["vr_midquote"]["status"] == "ok"
 
     # Second tick cannot double-fire
     r5 = sm.step(sc, spot=25450.0, recent_range_pts=10.0, ofi_norm=0.80, option_ask=144.0, now_ts=1024.0)

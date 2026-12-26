@@ -184,3 +184,31 @@ def test_journal_line_format():
     line = res.format_line()
     assert line.startswith("PLACEMENT ")
     assert "d_atr=" in line and "premium_overpay=" in line
+
+
+def test_overpay_rupee_and_risk_fraction_logging():
+    from execution.analytics.entry_placement import PLACEMENT_POLICY
+
+    res = assess_entry_placement(
+        side="PE",
+        spot=25900.0,
+        price_history=[25900.0, 25912.0, 25906.0, 25900.0],
+        high_history=[25900.0, 25912.0, 25906.0, 25900.0],
+        atr=5.0,
+        efficiency_ratio=0.15,
+        premium=100.0,
+        delta=-0.5,
+        lot_size=65,
+        max_risk_inr=2500.0,
+    )
+    assert res.overpay_pts is not None and res.overpay_pts == 6.0
+    assert res.overpay_inr_per_lot == 390.0
+    assert res.overpay_risk_frac == round(390.0 / 2500.0, 4)
+    d = res.to_dict()
+    assert d["overpay_pts"] == 6.0
+    assert d["overpay_inr_per_lot"] == 390.0
+    assert d["overpay_risk_frac"] == round(390.0 / 2500.0, 4)
+    assert d["control"] == "RANK_PENALTY_ONLY"
+    assert PLACEMENT_POLICY["fitted_parameters"] == 0
+    assert PLACEMENT_POLICY["veto_enabled"] is False
+    assert "₹390/lot" in res.format_line()

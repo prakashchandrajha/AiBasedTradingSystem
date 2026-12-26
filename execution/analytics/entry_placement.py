@@ -145,6 +145,9 @@ class EntryPlacement:
     premium: Optional[float] = None
     premium_at_extreme: Optional[float] = None
     overpay_pct: Optional[float] = None
+    overpay_pts: Optional[float] = None
+    overpay_inr_per_lot: Optional[float] = None
+    overpay_risk_frac: Optional[float] = None
     reasons: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -162,6 +165,9 @@ class EntryPlacement:
             "premium": self.premium,
             "premium_at_extreme": self.premium_at_extreme,
             "overpay_pct": self.overpay_pct,
+            "overpay_pts": self.overpay_pts,
+            "overpay_inr_per_lot": self.overpay_inr_per_lot,
+            "overpay_risk_frac": self.overpay_risk_frac,
             "reasons": list(self.reasons),
             "control": PLACEMENT_POLICY["control"],
         }
@@ -170,10 +176,11 @@ class EntryPlacement:
         """One journal line. Kept short so it fits the briefing text."""
         d = "n/a" if self.d_atr is None else f"{self.d_atr:.2f}"
         o = "n/a" if self.overpay_pct is None else f"{self.overpay_pct:+.1f}%"
+        r_inr = "n/a" if self.overpay_inr_per_lot is None else f"₹{self.overpay_inr_per_lot:.0f}/lot"
         s = "n/a" if self.bars_since_extreme is None else str(self.bars_since_extreme)
         return (
             f"PLACEMENT {self.verdict} side={self.side} shape={self.shape} "
-            f"d_atr={d}/{self.max_distance_atr:.2f} premium_overpay={o} "
+            f"d_atr={d}/{self.max_distance_atr:.2f} premium_overpay={o} ({r_inr}) "
             f"bars_since_extreme={s}"
         )
 
@@ -189,6 +196,8 @@ def assess_entry_placement(
     premium: Optional[float] = None,
     delta: Optional[float] = None,
     window_bars: int = EXTREME_WINDOW_BARS,
+    lot_size: Optional[int] = None,
+    max_risk_inr: Optional[float] = None,
 ) -> EntryPlacement:
     """
     Measures the entry distance from the leg extreme in the direction that would have been
@@ -235,6 +244,9 @@ def assess_entry_placement(
 
     prem_at_extreme: Optional[float] = None
     overpay: Optional[float] = None
+    overpay_pts: Optional[float] = None
+    overpay_inr_per_lot: Optional[float] = None
+    overpay_risk_frac: Optional[float] = None
     if premium and float(premium) > 0 and delta:
         delta_v = float(delta)
         # Signed linear repricing: PE delta is negative, so a higher extreme gives a
@@ -242,6 +254,11 @@ def assess_entry_placement(
         prem_at_extreme = round(float(premium) + delta_v * (extreme - spot), 4)
         if prem_at_extreme > 0:
             overpay = round((float(premium) - prem_at_extreme) / prem_at_extreme * 100.0, 2)
+            overpay_pts = round(max(0.0, float(premium) - prem_at_extreme), 2)
+            if lot_size and int(lot_size) > 0:
+                overpay_inr_per_lot = round(overpay_pts * int(lot_size), 2)
+                if max_risk_inr and float(max_risk_inr) > 0:
+                    overpay_risk_frac = round(overpay_inr_per_lot / float(max_risk_inr), 4)
 
     if d_atr > cap:
         reasons.append(f"DISTANCE_{d_atr:.2f}ATR_GT_{cap:.2f}")
@@ -265,5 +282,8 @@ def assess_entry_placement(
         premium=None if premium is None else round(float(premium), 2),
         premium_at_extreme=prem_at_extreme,
         overpay_pct=overpay,
+        overpay_pts=overpay_pts,
+        overpay_inr_per_lot=overpay_inr_per_lot,
+        overpay_risk_frac=overpay_risk_frac,
         reasons=reasons,
     )

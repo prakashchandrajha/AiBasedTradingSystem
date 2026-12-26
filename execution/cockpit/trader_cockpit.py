@@ -2129,6 +2129,8 @@ class TraderCockpit:
             efficiency_ratio=er,
             premium=float(top_contract.get("premium") or 0.0) or None,
             delta=float(top_contract.get("delta") or 0.0) or None,
+            lot_size=snap.lot_size,
+            max_risk_inr=float(getattr(self.policy, "max_single_trade_risk_inr", 2500.0) or 2500.0),
         )
         # A late entry is not a rejected entry: it ranks lower, and the penalty is visible in
         # the returned score. Hard blocking stays behind VETO_ENABLED in entry_placement.py
@@ -2161,6 +2163,80 @@ class TraderCockpit:
             )
         except Exception:
             flow_shadow = None
+
+        entry_timing_shadow: Optional[Dict[str, Any]] = None
+        remaining_edge_out: Optional[Dict[str, Any]] = None
+        strike_grid_shadow: List[Dict[str, Any]] = []
+        try:
+            from execution.analytics.entry_timing import evaluate_entry_timing_shadow
+            from execution.analytics.offline_edge import remaining_edge_shadow, score_strike_grid
+
+            exp_move = max(atr_5m * 1.5, atr_15m)
+            wall_room = float(
+                sensi.call_wall_strike - snap.spot_price
+                if (sensi and bias == "CE" and sensi.call_wall_strike)
+                else (
+                    snap.spot_price - sensi.put_wall_strike
+                    if (sensi and bias == "PE" and sensi.put_wall_strike)
+                    else exp_move * 2.0
+                )
+            )
+            wall_room = max(0.0, wall_room)
+            entry_timing_shadow = evaluate_entry_timing_shadow(
+                spot=float(snap.spot_price),
+                prices_midquote=snap.price_history,
+                atr_5m=atr_5m,
+                expected_move_pts=exp_move,
+                cost_pts=float(placement.overpay_pts or 0.0),
+            )
+            if top_contract:
+                k_top = float(top_contract.get("strike") or snap.spot_price)
+                iv_top = float(top_contract.get("iv") or atm_iv or 0.14)
+                gk_top = FrontierAnalyticsEngine.calculate_greeks(
+                    float(snap.spot_price), k_top, max(0.02, float(eff_dte)), iv=max(0.04, iv_top)
+                )
+                remaining_edge_out = remaining_edge_shadow(
+                    expected_move_pts=exp_move,
+                    wall_room_pts=wall_room,
+                    dt_exec_s=10.0,
+                    tau_s=180.0,
+                    delta=float(top_contract.get("delta") or (gk_top.delta_call if bias == "CE" else gk_top.delta_put)),
+                    gamma=float(gk_top.gamma),
+                    theta_day=float(gk_top.theta_call),
+                    hold_minutes=20.0,
+                    overpay_pts=float(placement.overpay_pts or 0.0),
+                    quantity=int(snap.lot_size or 1),
+                    rt_friction_inr=float(top_contract.get("friction_1lot_inr") or 65.0),
+                    session_minutes=float(sess_minutes or 375.0),
+                )
+                grid_in = []
+                for cand in primary_list:
+                    kc = float(cand.get("strike") or snap.spot_price)
+                    ivc = float(cand.get("iv") or atm_iv or 0.14)
+                    gkc = FrontierAnalyticsEngine.calculate_greeks(
+                        float(snap.spot_price), kc, max(0.02, float(eff_dte)), iv=max(0.04, ivc)
+                    )
+                    grid_in.append(
+                        {
+                            "tradingsymbol": cand.get("tradingsymbol"),
+                            "ask": cand.get("ask"),
+                            "bid": cand.get("bid"),
+                            "delta": cand.get("delta"),
+                            "gamma": gkc.gamma,
+                            "theta_day": gkc.theta_call,
+                        }
+                    )
+                strike_grid_shadow = score_strike_grid(
+                    grid_in,
+                    expected_move_pts=exp_move,
+                    wall_room_pts=wall_room,
+                    lot_size=int(snap.lot_size or 65),
+                    max_budget_inr=float(getattr(self.policy, "demat_budget_inr", 20000.0) or 20000.0),
+                    rt_friction_per_lot_inr=float(top_contract.get("friction_1lot_inr") or 70.0),
+                    session_minutes=float(sess_minutes or 375.0),
+                )
+        except Exception:
+            pass
 
         return {
             "symbol": sym,
@@ -2244,6 +2320,9 @@ class TraderCockpit:
             },
             "monte_carlo": mc_summary,
             "flow_predictor_shadow": flow_shadow,
+            "entry_timing_shadow": entry_timing_shadow,
+            "remaining_edge_shadow": remaining_edge_out,
+            "score_strike_grid_shadow": strike_grid_shadow,
             "entry_placement": placement.to_dict(),
             "screener": sc_match,
         }

@@ -372,6 +372,13 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
                 f" Tgt={pmn['distance_to_target_atr']}ATR R={pmn['r_multiple_open']:+.2f}"
                 + (f" Giveback={pmn['giveback_from_peak_pct']}%" if pmn.get("giveback_from_peak_pct") is not None else "")
             )
+            dyn = pmn.get("dynamic_exit_shadow") or {}
+            if dyn.get("shadow_only"):
+                lines.append(
+                    f"  DynShadow: chi={dyn.get('chi')}({dyn.get('carry_regime')}) "
+                    f"keepLots={dyn.get('recommended_keep_lots')}/{dyn.get('n_open_lots')} "
+                    f"cusumTrailSL=₹{dyn.get('shadow_trail_sl')} hint={dyn.get('shadow_hint')}"
+                )
 
     trgs = rep["armed_triggers"]
     lines.append(f"ArmedTriggers ({len(trgs)}): " + (", ".join(f"{x['trigger_id']} {x['contract']} ({x['spot_condition']} {x['spot_trigger']}, maxAsk=₹{x.get('max_ask_price')})" for x in trgs) if trgs else "NONE"))
@@ -800,6 +807,11 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
     gex = st.get("gex_nuvama") or {}
     tech = st.get("technicals") or {}
     mc = st.get("monte_carlo") or {}
+    place = st.get("entry_placement") or {}
+    re_sh = st.get("remaining_edge_shadow") or {}
+    tm_sh = st.get("entry_timing_shadow") or {}
+    fp_sh = st.get("flow_predictor_shadow") or {}
+    sg_sh = st.get("score_strike_grid_shadow") or []
     rec = ((st.get("contracts") or {}).get("recommended") or [{}])[0]
     return {
         "symbol": st.get("symbol"),
@@ -835,6 +847,16 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "mc_ev_inr": mc.get("expected_value_inr"),
         "mc_ev_0drift_inr": mc.get("ev_0drift_inr"),
         "mc_p_win_pct": mc.get("p_win_target"),
+        "placement_verdict": place.get("verdict"),
+        "placement_d_atr": place.get("d_atr"),
+        "overpay_pct": place.get("overpay_pct"),
+        "overpay_inr_per_lot": place.get("overpay_inr_per_lot"),
+        "remaining_edge_inr": re_sh.get("remaining_edge_inr"),
+        "timing_hint": tm_sh.get("timing_hint"),
+        "pullback_depth_pts": tm_sh.get("pullback_depth_pts"),
+        "flow_shadow_alpha": fp_sh.get("shadow_alpha_drift"),
+        "top_grid_contract": sg_sh[0].get("tradingsymbol") if sg_sh else None,
+        "top_grid_j_inr": sg_sh[0].get("j_score_inr") if sg_sh else None,
     }
 
 
@@ -939,8 +961,14 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         ev_str = f"EV=₹{ev_val}" if ev_val is not None else "EV=skipped"
         if ev_val is not None and r.get("mc_ev_0drift_inr") is not None and r.get("mc_ev_0drift_inr") != ev_val:
             ev_str += f"(0d:{r['mc_ev_0drift_inr']})"
+        place_str = ""
+        if r.get("placement_verdict"):
+            inr_p = f",₹{r['overpay_inr_per_lot']:.0f}" if r.get("overpay_inr_per_lot") is not None else ""
+            place_str = f" Place={r['placement_verdict']}(d={r.get('placement_d_atr')}{inr_p})"
+        re_str = f" RE=₹{r['remaining_edge_inr']}" if r.get("remaining_edge_inr") is not None else ""
+        tm_str = f" Timing={r['timing_hint']}" if r.get("timing_hint") else ""
         lines.append(
-            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{ban_tag}"
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{place_str}{re_str}{tm_str}{ban_tag}"
         )
     return "\n".join(lines)
 

@@ -313,4 +313,21 @@ def test_cockpit_setup_surfaces_p4_shadows_and_overpay_rupees(tmp_path: Path, mo
     assert bear_setup["remaining_edge_shadow"]["remaining_edge_inr"] == re_put["remaining_edge_inr"]
     assert bear_setup["remaining_edge_shadow"]["remaining_edge_inr"] > re_call["remaining_edge_inr"]
 
+    insp_txt = cp._format_symbol_inspection(bear_setup)
+    assert "ShadowAnalytics:" in insp_txt
+    assert "RE=₹" in insp_txt and "FlowP_up=" in insp_txt and "Timing=" in insp_txt
+    assert "StrikeGrid(shadow):" in insp_txt
+    assert "/lot" in insp_txt
+
+    from execution.cockpit.cio_helper import _compact_setup_row, _format_radar_text
+
+    row = _compact_setup_row(bear_setup)
+    assert row["remaining_edge_inr"] == re_put["remaining_edge_inr"]
+    assert row["timing_hint"] == bear_setup["entry_timing_shadow"]["timing_hint"]
+    radar_txt = _format_radar_text({
+        "session": {}, "telemetry_macro": {}, "six_generals": {}, "market_breadth": {}, "sector_heatmap": {},
+        "candidates": [row],
+    })
+    assert "RE=₹" in radar_txt and "Timing=" in radar_txt
+
 

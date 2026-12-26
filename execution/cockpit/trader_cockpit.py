@@ -4062,15 +4062,26 @@ class TraderCockpit:
                     er_s = f" ER={tech.get('efficiency_ratio')}" if tech.get("efficiency_ratio") is not None else ""
                     rviv_s = f" RV/IV={gex.get('rv_iv_ratio')}" if gex.get("rv_iv_ratio") is not None else ""
                     place = st.get("entry_placement") or {}
+                    inr_part = f"/₹{place['overpay_inr_per_lot']:.0f}" if place.get("overpay_inr_per_lot") is not None else ""
                     place_s = (
                         f" Place={place.get('verdict')} dATR={place.get('d_atr')}"
-                        f"/{place.get('max_distance_atr')} overpay={place.get('overpay_pct')}%"
+                        f"/{place.get('max_distance_atr')} overpay={place.get('overpay_pct')}%{inr_part}"
                         if place.get("verdict")
+                        else ""
+                    )
+                    re_s = (
+                        f" RE=₹{st['remaining_edge_shadow'].get('remaining_edge_inr')}"
+                        if isinstance(st.get("remaining_edge_shadow"), dict) and st["remaining_edge_shadow"].get("remaining_edge_inr") is not None
+                        else ""
+                    )
+                    tm_s = (
+                        f" Timing={st['entry_timing_shadow'].get('timing_hint')}"
+                        if isinstance(st.get("entry_timing_shadow"), dict) and st["entry_timing_shadow"].get("timing_hint")
                         else ""
                     )
                     lines.append(
                         f"  {st['symbol']} [{st['bias']}] score={st['score']} spot={st['spot']} ({st['chg_pct']:+}%) "
-                        f"W_atr={tech.get('ribbon_width_atr')} Zvw={tech.get('z_vwap')}{er_s}{rviv_s}{place_s} "
+                        f"W_atr={tech.get('ribbon_width_atr')} Zvw={tech.get('z_vwap')}{er_s}{rviv_s}{place_s}{re_s}{tm_s} "
                         f"GEX={gex.get('gex_regime')} Walls={sens.get('put_wall')}/{sens.get('call_wall')} "
                         f"Best={rec.get('tradingsymbol','-')} @₹{rec.get('premium','-')} (3xHurdle={rec.get('hurdle_3x_pts','-')})"
                     )
@@ -4137,13 +4148,41 @@ class TraderCockpit:
             lines.append("DhanPro: " + " | ".join(d_parts))
         place = st.get("entry_placement") or {}
         if place.get("verdict"):
+            inr_txt = f" (₹{place['overpay_inr_per_lot']:.0f}/lot" if place.get("overpay_inr_per_lot") is not None else ""
+            if inr_txt and place.get("overpay_risk_frac") is not None:
+                inr_txt += f", {float(place['overpay_risk_frac']) * 100.0:.1f}% risk)"
+            elif inr_txt:
+                inr_txt += ")"
             lines.append(
                 f"Entry Placement: {place.get('verdict')} | shape={place.get('shape')} "
                 f"dATR={place.get('d_atr')} (cap {place.get('max_distance_atr')}) | "
                 f"leg extreme={place.get('extreme')} | premium now={place.get('premium')} "
-                f"vs at-extreme={place.get('premium_at_extreme')} (overpay {place.get('overpay_pct')}%) | "
+                f"vs at-extreme={place.get('premium_at_extreme')} (overpay {place.get('overpay_pct')}%{inr_txt}) | "
                 f"bars_since_extreme={place.get('bars_since_extreme')} | {','.join(place.get('reasons') or []) or 'none'}"
             )
+        shadow_bits: List[str] = []
+        re_sh = st.get("remaining_edge_shadow") or {}
+        if re_sh.get("remaining_edge_inr") is not None:
+            shadow_bits.append(f"RE=₹{re_sh['remaining_edge_inr']:.0f}(m_eff={re_sh.get('m_eff_pts')}pts)")
+        fp_sh = st.get("flow_predictor_shadow") or {}
+        if fp_sh:
+            shadow_bits.append(
+                f"FlowP_up={fp_sh.get('p_up_unclipped')}(alphaEff={fp_sh.get('effective_alpha_drift')}/sh={fp_sh.get('shadow_alpha_drift')})"
+            )
+        tm_sh = st.get("entry_timing_shadow") or {}
+        if tm_sh:
+            shadow_bits.append(
+                f"Timing={tm_sh.get('timing_hint')}(pb={tm_sh.get('pullback_depth_pts')}pts,spitzer={tm_sh.get('spitzer_recommended_polls')})"
+            )
+        if shadow_bits:
+            lines.append("ShadowAnalytics: " + " | ".join(shadow_bits))
+        sg_sh = st.get("score_strike_grid_shadow") or []
+        if isinstance(sg_sh, list) and sg_sh:
+            top_g = ", ".join(
+                f"{g.get('tradingsymbol')}@₹{g.get('ask')}:J=₹{g.get('j_score_inr')}(x{g.get('affordable_lots')})"
+                for g in sg_sh[:2]
+            )
+            lines.append(f"StrikeGrid(shadow): {top_g}")
         for c in (st.get("contracts", {}).get("recommended") or [])[:2]:
             lines.append(
                 f"  Opt {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['premium']} spread={c['spread_pct']}% IV={c['iv']} Δ={c['delta']} 1Lot=₹{c['ticket_1lot_inr']} 3xHurdle={c['hurdle_3x_pts']}pts"

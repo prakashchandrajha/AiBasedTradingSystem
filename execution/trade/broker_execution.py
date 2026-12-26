@@ -952,7 +952,11 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
       BUY short -> SELL long on exit) so ₹50k capital receives full hedge margin benefit.
     - Places Marketable Limit orders with 2% protection rounded to ₹0.05 tick instead of raw MARKET orders.
     - Enforces <10 OPS throttling, LPP band clamping, Error 17070 exit recovery, and anti-short safety lock.
+    - WARNING: Does NOT place resting exchange `SL-L` catastrophe stop orders (`supports_exchange_sl_l=False`);
+      single-leg stops rely on software Guardian polling unless `LiveDhanExecutionBroker` is used.
     """
+
+    supports_exchange_sl_l: bool = False
 
     def __init__(
         self,
@@ -1193,6 +1197,27 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                 "risk_inr": round(max_risk, 2),
             },
         )
+        if not short_contract:
+            try:
+                from execution.cockpit.trader_cockpit import append_alert
+
+                append_alert(
+                    "WARN",
+                    "LIVE_SL_L_UNPROTECTED",
+                    (
+                        f"Kite LIVE entry {tid} ({contract}) has no resting exchange SL-L; "
+                        "stop protection depends solely on local Guardian polling."
+                    ),
+                    {
+                        "trade_id": tid,
+                        "broker": "kite",
+                        "contract": contract,
+                        "sl": round(sl, 2),
+                        "supports_exchange_sl_l": False,
+                    },
+                )
+            except Exception:
+                pass
         out: Dict[str, Any] = {
             "status": "OPENED_TRADE",
             "venue": "LIVE",
@@ -1210,6 +1235,8 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         if short_contract:
             out["short_contract"] = short_contract
             out["short_entry_price"] = round(short_px, 2) if short_px is not None else None
+        else:
+            out["sl_protection_mode"] = "POLL_ONLY_KITE"
         if spot_stop_loss is not None:
             out["spot_stop_loss"] = spot_stop_loss
         return out

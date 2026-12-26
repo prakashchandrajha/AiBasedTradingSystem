@@ -89,6 +89,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
     """
 
     is_paper_broker: bool = False
+    supports_exchange_sl_l: bool = True
 
     def __init__(
         self,
@@ -538,6 +539,62 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             if self._extract_order_status(post) in _DHAN_SUCCESS_STATUSES:
                 return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
         return False, None, fallback_px
+
+    def monitor_resting_sl_l(
+        self,
+        trade: Dict[str, Any],
+        *,
+        current_mark: float = 0.0,
+        regime: str = "NORMAL_DAY",
+    ) -> Optional[Dict[str, Any]]:
+        """Polls a live single-leg trade's resting exchange SL-L order; re-arms on post-gap LPP rejection or reconciles if filled."""
+        if not trade or trade.get("short_contract"):
+            return None
+        sl_oid = str(trade.get("exchange_sl_order_id") or "").strip()
+        if not sl_oid:
+            return None
+        tid = int(trade.get("trade_id") or 0)
+        contract = str(trade.get("symbol") or "").upper()
+        qty = int(trade.get("quantity") or 0)
+        sl_px = float(trade.get("stop_loss") or 0.0)
+        if tid <= 0 or not contract or qty <= 0 or sl_px <= 0.0:
+            return None
+
+        dhan = self._get_dhan()
+        info = self._query_order(dhan, sl_oid, "")
+        st = self._extract_order_status(info)
+        if st in _DHAN_SUCCESS_STATUSES:
+            fill_px = self._extract_fill_price(info, current_mark or sl_px)
+            res = self.execute_exit(
+                trade=trade,
+                mark=round(fill_px, 2),
+                action="EXIT",
+                reason="EXCHANGE_SL_ALREADY_TRADED",
+                regime=regime,
+            )
+            return {"status": "ALREADY_TRADED", "trade_id": tid, "order_id": sl_oid, "exit_result": res}
+
+        if st not in _DHAN_TERMINAL_FAIL_STATUSES:
+            return None
+
+        # Resting SL-L died on exchange (e.g. post-gap LPP band rejection or expiry). Re-arm if still open above SL.
+        new_oid = self._place_catastrophe_sl_l(dhan, contract, qty, sl_px)
+        self.ledger.update_exchange_sl_order_id(tid, new_oid)
+        if new_oid:
+            try:
+                from execution.cockpit.trader_cockpit import append_alert
+
+                append_alert(
+                    "WARN",
+                    "LIVE_SL_L_REARMED",
+                    f"Resting SL-L {sl_oid} for #{tid} {contract} became {st}; re-armed #{new_oid} @ trig ₹{sl_px:.2f}",
+                    {"trade_id": tid, "contract": contract, "old_order_id": sl_oid, "new_order_id": new_oid, "prior_status": st},
+                )
+            except Exception:
+                pass
+            return {"status": "SL_L_REARMED", "trade_id": tid, "old_order_id": sl_oid, "new_order_id": new_oid, "prior_status": st}
+
+        return {"status": "SL_L_REARM_FAILED", "trade_id": tid, "old_order_id": sl_oid, "prior_status": st}
 
     def _place_second_leg_with_chase(
         self,

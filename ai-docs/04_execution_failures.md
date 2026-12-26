@@ -30,6 +30,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 |---|---|---|
 
 | `ALL_SQUARED_OFF` | Nothing is open. | None; manage nothing, start from `00_START_HERE.md`. |
+| `ALREADY_TRADED` | Dhan resting exchange `SL-L` order already executed on exchange. | Guardian reconciles the filled price and closes the local ledger without placing a duplicate sell. |
 | `ASK_SLIPPAGE_VETO` | The option or hedge ask moved past the allowed slippage. | No order at that ask; re-arm only if the ask returns inside the cap. |
 | `ATR_BREAKEVEN_VETO` | A trail to breakeven would land inside option ATR noise. | Keep the current stop; retry once the ATR band clears. |
 | `ATR_CHANDELIER_VETO` | A chandelier trail would cross the live mark. | Keep the current stop; re-audit the band. |
@@ -109,7 +110,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `LIVE_KITE_BATCH` | Live breadth came from Kite in one batch. | Normal; not an error. |
 | `LIVE_ORDER_REJECTED` | The broker rejected the order. | Read the typed reason; do not resubmit blindly. |
 | `LIVE_PARTIAL_REJECTED` | A partial fill was rejected. | Reconcile quantity before any new order. |
-| `LIVE_SL_L_UNPROTECTED` | Placing the resting Dhan catastrophe `SL-L` failed after retry. | Position has software Guardian stops only; inspect Dhan order book immediately and place/protect stop before adding risk. |
+| `LIVE_SL_L_REARMED` | Resting Dhan `SL-L` was rejected/cancelled on exchange (e.g. post-gap LPP shift) and Guardian re-armed a fresh resting `SL-L`. | Verify updated `exchange_sl_order_id` in portfolio/order book. |
+| `LIVE_SL_L_UNPROTECTED` | Resting exchange `SL-L` could not be placed/re-armed (or `LiveKiteExecutionBroker` was used where `supports_exchange_sl_l=False`). | Position has software Guardian stops only; inspect broker order book or keep `live_broker: dhan`. |
 | `LOGGED_STAND_ASIDE` | The no-trade decision was journaled. | None; that is the correct outcome. |
 | `LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE` | The long leg could not be sold after the hedge leg closed. | Reduce-only until reconciled; the leg is unprotected. |
 | `LOW_PREMIUM_DRAG` | Entry premium sits below the floor (`₹25` index / `₹30` stock) with `low_premium_hard_block: true`. | Pick a liquid closer-to-ATM strike or stand aside. |
@@ -165,6 +167,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Monte Carlo EV at the stop is below zero. | No entry; the payoff does not pay for the risk. |
 | `SHORT_BID_VETO` | The hedge leg's bid is outside the allowed band. | No spread at that bid; re-arm later. |
 | `SKIPPED_VERTICAL_SPREAD` | Monte Carlo was skipped for a spread. | Expected: a spread's payoff is capped. |
+| `SL_L_REARMED` | Guardian detected a cancelled/rejected resting Dhan `SL-L` and re-armed a replacement order. | Verify `LIVE_SL_L_REARMED` alert and replacement `exchange_sl_order_id`. |
+| `SL_L_REARM_FAILED` | Guardian detected a dead resting Dhan `SL-L` and re-arming failed (e.g., LPP band rejection). | Inspect `LIVE_SL_L_UNPROTECTED` alert; Guardian software stops remain active while manual order-book check runs. |
 | `SL_UPDATED` | The stop move was accepted. | None; continue managing. |
 | `SNIPER_ASK_DEPTH_VETO` | Armed sniper saw zero ask depth on the option leg. | Keep trigger armed; wait for ask liquidity to return. |
 | `SNIPER_EXHAUSTION_VETO` | Armed sniper saw 2-minute option rank above `max_2m_rank` (chasing spike top). | Keep trigger armed; wait for a pullback inside the rank cap. |

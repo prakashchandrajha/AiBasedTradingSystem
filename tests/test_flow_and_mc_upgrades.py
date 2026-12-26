@@ -808,6 +808,64 @@ def test_mcuda_bridge_mode_flag_and_adverse_bgk() -> None:
             assert 0.0 <= float(r["p_win_target"]) <= 1.0
 
 
+def test_mcuda_lifecycle_gap_below_parity() -> None:
+    import torch
+    from simulator.gpu_desk_mc import DeskConfig, DeskEngine
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    common = dict(
+        spot=25_000.0,
+        strike=25_000.0,
+        option_type="CE",
+        days_to_expiry=2.0,
+        iv=0.14,
+        vwap=25_000.0,
+        daily_vol=0.0085,
+        lot_size=65,
+        lots=1,
+        target_pct=0.40,
+        stop_loss_pct=0.20,
+        entry_bar=3,
+        seed=17,
+    )
+    z_mcfg = dict(
+        n_paths=8_000,
+        bridge_mode="legacy",
+        use_cuda_graph=False,
+        ou_half_life_bars=1e9,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+    )
+    mc_4s = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=4.0, **z_mcfg), device=dev)
+    mc_300s = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=300.0, **z_mcfg), device=dev)
+    r_4s = mc_4s.simulate(**common)
+    r_300s = mc_300s.simulate(**common)
+
+    # 4s resting SL-L / poll scaling removes phantom full-bar gap_below slippage present at 300s.
+    assert float(r_4s["expected_value_inr"]) > float(r_300s["expected_value_inr"])
+    assert float(r_4s["cvar5_inr"]) > float(r_300s["cvar5_inr"])
+
+    z_dcfg = dict(
+        n_paths=8_000,
+        use_cuda_graph=False,
+        ou_half_life_bars=float("inf"),
+        p_trend_day=0.0,
+        trend_drift_sigma=0.0,
+    )
+    desk_ib = DeskEngine(DeskConfig(monitoring="intrabar", substeps=75, **z_dcfg), device=dev).simulate(**common)
+    desk_bc = DeskEngine(DeskConfig(monitoring="bar_close", substeps=1, **z_dcfg), device=dev).simulate(**common)
+
+    assert float(desk_ib["cvar5_inr"]) > float(desk_bc["cvar5_inr"])
+    gap_4s_vs_ib = abs(float(r_4s["expected_value_inr"]) - float(desk_ib["expected_value_inr"]))
+    gap_300s_vs_ib = abs(float(r_300s["expected_value_inr"]) - float(desk_ib["expected_value_inr"]))
+    assert gap_4s_vs_ib < gap_300s_vs_ib
+    assert gap_4s_vs_ib < 150.0
+    assert abs(float(r_4s["p_loss_hard_stop"]) - float(desk_ib["p_hard_stop"])) < 0.03
+
+
+
 
 
 

@@ -620,3 +620,116 @@ def test_dhan_partial_exit_sell_failure_restores_resting_sll_qty(tmp_path: Path)
     assert mod_qtys == [65, 130]
 
 
+def test_guardian_monitors_resting_dhan_sll_rearm_and_already_traded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import execution.trade.guardian as guardian
+    import execution.cockpit.trader_cockpit as trader_cockpit
+    from tests.test_ai_trader_system import _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 24, 10, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
+    pol_dhan = dataclasses.replace(get_trading_policy(), target_venue="LIVE", live_broker="dhan")
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol_dhan)
+
+    dhan = _make_mock_dhan()
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker_dhan = LiveDhanExecutionBroker(
+        ledger=cockpit.ledger, dhan_feed=dfeed, dhan_client=dhan, policy=pol_dhan, poll_attempts=2, poll_interval_seconds=0.0
+    )
+    assert broker_dhan.supports_exchange_sl_l is True
+    assert LiveKiteExecutionBroker.supports_exchange_sl_l is False
+    cockpit.broker = broker_dhan
+
+    cockpit.feed.spot_ltps["NIFTY"] = 25450.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 139.0, "ask": 140.0, "ltp": 139.5, "mark": 139.5}
+
+    # 1. Open trade #1 with resting SL-1
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-1"}},
+        {"status": "success", "data": {"orderId": "SL-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 140.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+    ]
+    ent1 = broker_dhan.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=1, lot_size=65,
+        exec_px=140.0, sl=115.0, target=190.0, thesis="sll monitor test 1",
+        clock=_test_clock(), max_risk=1625.0, ticket=9100.0,
+    )
+    tid1 = ent1["trade_id"]
+
+    # Cycle A: SL-1 became REJECTED (post-gap LPP); Guardian re-arms SL-2 & emits LIVE_SL_L_REARMED.
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "REJECTED"}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+    ]
+    dhan.place_order.side_effect = [{"status": "success", "data": {"orderId": "SL-2"}}]
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tmp_path / "t.json", exit_path=tmp_path / "e.json")
+    t1_after_rearm = next(t for t in cockpit.ledger.get_open_trades() if t["trade_id"] == tid1)
+    assert t1_after_rearm["exchange_sl_order_id"] == "SL-2"
+
+    # Cycle B: SL-2 died & re-arm fails -> exchange_sl_order_id cleared & LIVE_SL_L_UNPROTECTED logged.
+    dhan.get_order_by_id.side_effect = [{"status": "success", "data": {"orderStatus": "CANCELLED"}}]
+    dhan.place_order.side_effect = RuntimeError("LPP_BAND_REJECT")
+    guardian.run_guardian_cycle(cockpit, now_ist=market_dt, trigger_path=tmp_path / "t.json", exit_path=tmp_path / "e.json")
+    t1_after_fail = next(t for t in cockpit.ledger.get_open_trades() if t["trade_id"] == tid1)
+    assert t1_after_fail.get("exchange_sl_order_id") is None
+
+    # Close trade #1 cleanly via ledger, then verify exchange TRADED SL-10 closes trade #2 with ZERO double-SELL.
+    cockpit.ledger.close_trade(tid1, exit_price=140.0, exit_reason="MANUAL_CLOSE")
+    dhan.place_order.reset_mock()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-2"}},
+        {"status": "success", "data": {"orderId": "SL-10"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 140.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+    ]
+    ent2 = broker_dhan.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=1, lot_size=65,
+        exec_px=140.0, sl=115.0, target=190.0, thesis="sll traded test 2",
+        clock=_test_clock(), max_risk=1625.0, ticket=9100.0,
+    )
+    tid2 = ent2["trade_id"]
+
+    dhan.place_order.reset_mock()
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 114.5, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 114.5, "filledQty": 65}},
+    ]
+    cyc_tr = guardian.run_guardian_cycle(
+        cockpit, now_ist=market_dt, trigger_path=tmp_path / "t.json", exit_path=tmp_path / "e.json"
+    )
+    assert any(e["rule"] == "EXCHANGE_SL_ALREADY_TRADED" and e["trade_id"] == tid2 for e in cyc_tr["exits"])
+    assert cockpit.ledger.get_open_trades() == []
+    dhan.place_order.assert_not_called()
+
+    # Kite single-leg LIVE entry emits LIVE_SL_L_UNPROTECTED alert & returns sl_protection_mode=POLL_ONLY_KITE.
+    kite = MagicMock()
+    pol_kite = dataclasses.replace(get_trading_policy(), target_venue="LIVE", live_broker="kite")
+    broker_kite = LiveKiteExecutionBroker(
+        ledger=cockpit.ledger,
+        policy=pol_kite,
+    )
+    monkeypatch.setattr(broker_kite, "_get_kite", lambda: kite)
+    monkeypatch.setattr(broker_kite, "_place_protected_order", lambda *_a, **_k: ("KITE-1", 140.0))
+    res_k = broker_kite.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=1, lot_size=65,
+        exec_px=140.0, sl=115.0, target=190.0, thesis="kite poll-only check",
+        clock=_test_clock(), max_risk=1625.0, ticket=9100.0,
+    )
+    assert res_k["sl_protection_mode"] == "POLL_ONLY_KITE"
+
+    alerts = [json.loads(ln) for ln in trader_cockpit.ALERTS_LOG_PATH.read_text().splitlines() if ln.strip()]
+    codes = [a["code"] for a in alerts]
+    assert "LIVE_SL_L_REARMED" in codes
+    assert codes.count("LIVE_SL_L_UNPROTECTED") >= 2
+
+
+

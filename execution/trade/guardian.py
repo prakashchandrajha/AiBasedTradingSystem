@@ -846,20 +846,35 @@ def run_guardian_cycle(
             )
             append_alert("CRITICAL", exit_code, exit_msg, {"trade_id": tid, "result": res})
             exits.append({"trade_id": tid, "rule": exit_code, "result": res})
-        elif mark > 0 and quotes.get(long_sym):
-            trailed = _maybe_auto_trail_open_trade(
-                cockpit, trade, mark, quotes, regime=clock["expiry_regime"]
-            )
-            if trailed:
-                trailed_stops.append(trailed)
-            _check_stagnation_alert(
-                trade=trade,
-                mark=mark,
-                now_ts=ts,
-                is_expiry_day=bool(clock.get("is_expiry_day")),
-                policy=cockpit.policy,
-            )
-            _check_open_trade_inflection_alerts(trade=trade, mark=mark)
+        else:
+            sll_mon: Optional[Dict[str, Any]] = None
+            if hasattr(cockpit.broker, "monitor_resting_sl_l"):
+                try:
+                    sll_mon = cockpit.broker.monitor_resting_sl_l(
+                        trade, current_mark=mark, regime=clock["expiry_regime"]
+                    )
+                except Exception:
+                    sll_mon = None
+            if isinstance(sll_mon, dict) and sll_mon.get("status") == "ALREADY_TRADED":
+                exits.append(
+                    {"trade_id": tid, "rule": "EXCHANGE_SL_ALREADY_TRADED", "result": sll_mon.get("exit_result")}
+                )
+            elif mark > 0 and quotes.get(long_sym):
+                if isinstance(sll_mon, dict) and sll_mon.get("new_order_id"):
+                    trade = {**trade, "exchange_sl_order_id": sll_mon["new_order_id"]}
+                trailed = _maybe_auto_trail_open_trade(
+                    cockpit, trade, mark, quotes, regime=clock["expiry_regime"]
+                )
+                if trailed:
+                    trailed_stops.append(trailed)
+                _check_stagnation_alert(
+                    trade=trade,
+                    mark=mark,
+                    now_ts=ts,
+                    is_expiry_day=bool(clock.get("is_expiry_day")),
+                    policy=cockpit.policy,
+                )
+                _check_open_trade_inflection_alerts(trade=trade, mark=mark)
 
     # 2B. Evaluate Master-Armed Exit Rules (Target / Spot-Barrier / Post-Profit Giveback / Spot Trail)
     exit_rule_events: List[Dict[str, Any]] = []

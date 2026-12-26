@@ -2,7 +2,7 @@
 """
 Shadow Optimal Entry Timing, Pooled Mid-Quote Variance Ratio & Spitzer Filter (`P4`).
 
-Design rules (`md files/whattodopart2.md` Items 45-50):
+Design rules (P4 entry timing specification):
 1. Computes Variance Ratios strictly on underlying SPOT/FUTURES MID-QUOTES with `>= 30` ticks guard
    (option bid-ask bounce fakes microstructure statistics).
 2. Uses pooled multi-day OU `kappa` (`nifty_5m.csv` + `tape_*.db`) — never estimates `kappa` live

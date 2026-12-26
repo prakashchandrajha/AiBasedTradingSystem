@@ -554,18 +554,30 @@ class EnhancedAPEXOptionMonteCarlo:
         self._gl_w = torch.tensor(pdf_y, dtype=f32, device=dev)
         beta_iv = float(c.jump_vol_beta)
         if beta_iv != 0.0:
-            e_dn = float(np.sum(np.expm1(beta_iv * (-j_dn)) * pdf_y))
-            self._iv_m1 = (1.0 - c.jump_p_up) * e_dn
-            sum_ud = np.maximum(0.0, -(j_up[:, None] + j_dn[None, :]))
-            ex_ud = float(np.sum(np.expm1(beta_iv * sum_ud) * (pdf_y[:, None] * pdf_y[None, :])))
-            e_dndn = ((1.0 + e_dn) ** 2) - 1.0
-            self._iv_m2 = (
-                ((1.0 - c.jump_p_up) ** 2) * e_dndn
-                + 2.0 * c.jump_p_up * (1.0 - c.jump_p_up) * ex_ud
-            )
+            half_bins = 400
+            l_grid = 2 * half_bins + 1
+            cap = max(float(c.jump_cap_sigma), 1e-6)
+            dz = cap / float(half_bins)
+            p_hist = np.zeros(l_grid, dtype=np.float64)
+            for vals, wt_scale in ((j_up, c.jump_p_up), (j_dn, 1.0 - c.jump_p_up)):
+                pos = (vals + cap) / dz
+                idx = np.clip(np.floor(pos).astype(np.int64), 0, l_grid - 2)
+                frac = np.clip(pos - idx, 0.0, 1.0)
+                np.add.at(p_hist, idx, (1.0 - frac) * pdf_y * wt_scale)
+                np.add.at(p_hist, idx + 1, frac * pdf_y * wt_scale)
+            p_hist /= max(1e-18, float(np.sum(p_hist)))
+            nfft = 4096  # >= 4 * (l_grid - 1) + 1 = 3201: zero circular aliasing
+            fk = np.fft.rfft(p_hist, n=nfft)
+            fk_pow = np.ones_like(fk)
+            iv_m = []
+            for m_order in range(1, 5):
+                fk_pow = fk_pow * fk
+                conv = np.fft.irfft(fk_pow, n=nfft)[: m_order * (l_grid - 1) + 1]
+                z_k = np.linspace(-m_order * cap, m_order * cap, len(conv))
+                iv_m.append(float(np.sum(np.expm1(beta_iv * np.maximum(0.0, -z_k)) * conv)))
+            self._iv_moments = tuple(iv_m)
         else:
-            self._iv_m1 = 0.0
-            self._iv_m2 = 0.0
+            self._iv_moments = (0.0, 0.0, 0.0, 0.0)
 
         # 2. Hawkes discrete-time decay & self-excitation parameters
         self._gamma_h = math.exp(-math.log(2.0) / c.hawkes_half_life_bars)
@@ -609,6 +621,22 @@ class EnhancedAPEXOptionMonteCarlo:
             if c.realized_volvol > 0.0
             else 0.0
         )
+        if self._rv_sigma_stat > 0.0:
+            x_gh, w_gh = np.polynomial.hermite.hermgauss(64)
+            z_gh = x_gh * math.sqrt(2.0)
+            w_prob = w_gh / math.sqrt(math.pi)
+            lo_c, hi_c = -4.0, 4.0
+            sig_rv = self._rv_sigma_stat
+            for _ in range(52):
+                mid_c = 0.5 * (lo_c + hi_c)
+                ex2 = float(np.sum(w_prob * np.exp(2.0 * np.clip(sig_rv * z_gh - mid_c, -2.0, 2.0))))
+                if ex2 > 1.0:
+                    lo_c = mid_c
+                else:
+                    hi_c = mid_c
+            self._rv_ell_shift = 0.5 * (lo_c + hi_c)
+        else:
+            self._rv_ell_shift = 0.0
 
     def set_variance_profile(self, w: Optional[np.ndarray] = None) -> None:
         """Install an intraday variance-share profile matching cfg.session_bars (75 or 78)."""
@@ -765,18 +793,13 @@ class EnhancedAPEXOptionMonteCarlo:
             eps = eps_h
             tmix = tmix_h
 
-        # Pre-draw up to 2 truncated asymmetric Student-t jump candidates per bar
-        up1 = torch.rand(K, P, device=dev) < c.jump_p_up
-        tj1 = torch.randn(K, P, device=dev).abs() * _t_mixer((K, P), c.jump_df, dev)
-        jm1 = (
-            torch.where(up1, c.jump_scale_up, -c.jump_scale_dn) * tj1
+        # Pre-draw up to 4 truncated asymmetric Student-t jump candidates per bar in one vectorized batch
+        up_j = torch.rand(4, K, P, device=dev) < c.jump_p_up
+        tj_j = torch.randn(4, K, P, device=dev).abs() * _t_mixer((4, K, P), c.jump_df, dev)
+        jm_all = (
+            torch.where(up_j, c.jump_scale_up, -c.jump_scale_dn) * tj_j
         ).clamp(-c.jump_cap_sigma, c.jump_cap_sigma) * dvol
-
-        up2 = torch.rand(K, P, device=dev) < c.jump_p_up
-        tj2 = torch.randn(K, P, device=dev).abs() * _t_mixer((K, P), c.jump_df, dev)
-        jm2 = (
-            torch.where(up2, c.jump_scale_up, -c.jump_scale_dn) * tj2
-        ).clamp(-c.jump_cap_sigma, c.jump_cap_sigma) * dvol
+        jm1, jm2, jm3, jm4 = jm_all.unbind(0)
 
         u_pois = torch.rand(K, P, device=dev)
         u_hmm = torch.rand(K, P, device=dev)
@@ -818,7 +841,7 @@ class EnhancedAPEXOptionMonteCarlo:
         use_rv_stoch = c.realized_volvol > 0.0
         if use_rv_stoch:
             z_rv_ind = torch.randn(K, P, device=dev)
-            ell_shift = self._rv_sigma_stat ** 2
+            ell_shift = self._rv_ell_shift
             ell = self._rv_sigma_stat * torch.randn(P, device=dev)
             phi_rv = c.realized_vol_persistence
             nu_rv = c.realized_volvol
@@ -831,7 +854,11 @@ class EnhancedAPEXOptionMonteCarlo:
         sq_gain, vol_exp = c.wall_squeeze_gain, c.wall_vol_expand
         sign_brk, sign_pin = self._sign_brk, self._sign_pin
         hmm_tbl = self._hmm_tbl
-        kappa_sq = kappa_ex * kappa_ex
+        one_p_kap = 1.0 + kappa_ex
+        kap_m1 = kappa_ex
+        kap_m2 = one_p_kap * one_p_kap - 1.0
+        kap_m3 = one_p_kap * one_p_kap * one_p_kap - 1.0
+        kap_m4 = (one_p_kap * one_p_kap) ** 2 - 1.0
 
         xs: List[torch.Tensor] = [x]
         js: List[torch.Tensor] = []
@@ -841,23 +868,39 @@ class EnhancedAPEXOptionMonteCarlo:
         wproxs: List[torch.Tensor] = []
         wbrks: List[torch.Tensor] = []
         use_iv_comp = float(c.jump_vol_beta) != 0.0
-        iv_m1, iv_m2 = self._iv_m1, self._iv_m2
+        iv_m1, iv_m2, iv_m3, iv_m4 = self._iv_moments
         iv_comps: List[torch.Tensor] = []
 
         for k in range(K):
-            # (a) Hawkes intensity & branchless 2-jump exact truncated Poisson
+            # (a) Hawkes intensity & branchless 4-jump exact truncated Poisson
             lam = (H + mu_k[k]).clamp_max(lam_cap)
             el = torch.exp(-lam)
+            lam2 = 0.5 * lam * lam
+            lam3 = (lam2 * lam) / 3.0
             p1 = el * (1.0 + lam)
+            p2 = el * (1.0 + lam + lam2)
+            p3 = el * (1.0 + lam + lam2 + lam3)
             upk = u_pois[k]
             b1 = (upk > el).to(f32)
             b2 = (upk > p1).to(f32)
-            nk = b1 + b2
-            jk = b1 * jm1[k] + b2 * jm2[k]
-            mgf_delta = ((2.0 - el - p1) * kappa_ex + (1.0 - p1) * kappa_sq).clamp_min(-0.9999)
+            b3 = (upk > p2).to(f32)
+            b4 = (upk > p3).to(f32)
+            nk = b1 + b2 + b3 + b4
+            jk = b1 * jm1[k] + b2 * jm2[k] + b3 * jm3[k] + b4 * jm4[k]
+            mgf_delta = (
+                (p1 - el) * kap_m1
+                + (p2 - p1) * kap_m2
+                + (p3 - p2) * kap_m3
+                + (1.0 - p3) * kap_m4
+            ).clamp_min(-0.9999)
             comp_k = torch.log1p(mgf_delta)
             if use_iv_comp:
-                iv_mgf_delta = ((p1 - el) * iv_m1 + (1.0 - p1) * iv_m2).clamp_min(-0.9999)
+                iv_mgf_delta = (
+                    (p1 - el) * iv_m1
+                    + (p2 - p1) * iv_m2
+                    + (p3 - p2) * iv_m3
+                    + (1.0 - p3) * iv_m4
+                ).clamp_min(-0.9999)
                 iv_comps.append(torch.log1p(iv_mgf_delta))
 
             # (b) 3-state HMM gather + transition

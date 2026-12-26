@@ -433,4 +433,168 @@ def test_guardian_record_tape_records_fresh_dhan_depth_stream(tmp_path: Path) ->
     assert extra_stale == {"opt": "NIFTY26DEC25500CE"}
 
 
+def test_mcuda_four_jump_martingale_and_tail_occurrence() -> None:
+    import math
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = APEXConfig(
+        n_paths=20_000,
+        use_cuda_graph=False,
+        jump_intensity_per_day=18.0,
+        jump_scale_up=0.11,
+        jump_scale_dn=0.13,
+        hawkes_branching=0.55,
+        jump_vol_beta=0.80,
+        ou_half_life_bars=1e9,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        realized_volvol=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+    )
+    mc = EnhancedAPEXOptionMonteCarlo(cfg, device=dev)
+    res = mc.simulate(
+        spot=25500.0,
+        strike=25500.0,
+        option_type="CE",
+        days_to_expiry=2.0,
+        iv=0.14,
+        daily_vol=0.14 / math.sqrt(252.0),
+        entry_bar=0,
+        alpha_drift=0.0,
+        seed=17,
+        return_paths=True,
+    )
+    nj = res["paths"]["n_jumps"]
+    assert int((nj >= 3).sum().item()) > 100
+    assert int((nj == 4).sum().item()) > 0
+    s_paths = res["paths"]["spot"].float()
+    iv_paths = res["paths"]["ivfac"].float()
+    n = s_paths.shape[1]
+    s_ratio = s_paths / s_paths[0:1]
+    s_z = float((((s_ratio.mean(dim=1) - 1.0) / (s_ratio.std(dim=1).clamp_min(1e-9) / math.sqrt(n))).abs()).max())
+    iv_z = float((((iv_paths.mean(dim=1) - 1.0) / (iv_paths.std(dim=1).clamp_min(1e-9) / math.sqrt(n))).abs()[1:]).max())
+    assert s_z <= 3.5, f"4-jump spot martingale broken: max |z|={s_z:.2f}"
+    assert iv_z <= 3.5, f"4-jump IV martingale broken: max |z|={iv_z:.2f}"
+
+
+def test_mcuda_ell_shift_normalizes_clamped_sv_RV_variance() -> None:
+    import math
+    import numpy as np
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = APEXConfig(
+        n_paths=1024,
+        use_cuda_graph=False,
+        realized_volvol=0.45,
+        realized_vol_persistence=0.90,
+        ou_half_life_bars=1e9,
+        jump_intensity_per_day=0.0,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        wall_drift_gamma=0.0,
+        risk_free=0.0,
+    )
+    mc = EnhancedAPEXOptionMonteCarlo(cfg, device=dev)
+    assert mc._rv_sigma_stat > 1.0
+    assert mc._rv_ell_shift < (mc._rv_sigma_stat ** 2)  # adjusted down for [-2, 2] upper clamp
+
+    rng = np.random.default_rng(11)
+    ell = mc._rv_sigma_stat * rng.standard_normal(500_000)
+    var_mult_old = float(np.mean(np.exp(2.0 * np.clip(ell - (mc._rv_sigma_stat ** 2), -2.0, 2.0))))
+    var_mult_new = float(np.mean(np.exp(2.0 * np.clip(ell - mc._rv_ell_shift, -2.0, 2.0))))
+    assert var_mult_old < 0.96  # old variance leak verified
+    assert abs(var_mult_new - 1.0) < 0.01  # GH normalization removes clamp variance leak
+
+
+def test_mcuda_oi_wall_sign_pin_and_breakout_squeeze() -> None:
+    import math
+    import torch
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = APEXConfig(
+        n_paths=10_000,
+        use_cuda_graph=False,
+        ou_half_life_bars=1e9,
+        jump_intensity_per_day=0.0,
+        hmm_trend_drift_sigma=0.0,
+        hmm_range_vol_mult=1.0,
+        hmm_trend_vol_mult=1.0,
+        vol_uncertainty=0.0,
+        realized_volvol=0.0,
+        risk_free=0.0,
+        wall_drift_gamma=0.60,
+        wall_squeeze_gain=2.0,
+        wall_width_pct=0.0025,
+    )
+    mc = EnhancedAPEXOptionMonteCarlo(cfg, device=dev)
+
+    def _mean_term(spot: float, cw: float, pw: float, coi: float, poi: float) -> float:
+        res = mc.simulate(
+            spot=spot,
+            strike=25500.0,
+            option_type="CE",
+            days_to_expiry=2.0,
+            iv=0.14,
+            daily_vol=0.10 / math.sqrt(252.0),
+            call_wall=cw,
+            put_wall=pw,
+            call_oi_density=coi,
+            put_oi_density=poi,
+            entry_bar=0,
+            seed=23,
+            return_paths=True,
+        )
+        return float(res["paths"]["spot"][-1].mean().item())
+
+    # Approaching Call Wall from below -> pinning pushes terminal spot DOWN vs free diffusion
+    free_below_cw = _mean_term(25480.0, 25500.0, 25000.0, 0.0, 0.0)
+    pin_below_cw = _mean_term(25480.0, 25500.0, 25000.0, 1.0, 0.0)
+    assert pin_below_cw < free_below_cw - 8.0
+
+    # Approaching Put Wall from above -> pinning support pushes terminal spot UP vs free diffusion
+    free_above_pw = _mean_term(25520.0, 26000.0, 25500.0, 0.0, 0.0)
+    pin_above_pw = _mean_term(25520.0, 26000.0, 25500.0, 0.0, 1.0)
+    assert pin_above_pw > free_above_pw + 8.0
+
+    # Breakout past Call Wall during path (call_wall > spot0 at entry, spot crosses > 25565):
+    # short-gamma squeeze flips drift from pinning (<0) to positive (>free)!
+    def _post_breakout_dx(coi: float) -> float:
+        res = mc.simulate(
+            spot=25495.0,
+            strike=25500.0,
+            option_type="CE",
+            days_to_expiry=2.0,
+            iv=0.22,
+            daily_vol=0.22 / math.sqrt(252.0),
+            call_wall=25500.0,
+            put_wall=24500.0,
+            call_oi_density=coi,
+            put_oi_density=0.0,
+            entry_bar=0,
+            seed=23,
+            return_paths=True,
+        )
+        s = res["paths"]["spot"]
+        mask = s[:-1] > 25570.0  # z > +1.1w -> brk_ex > 0.6 -> 1 - 2*brk_ex < 0
+        assert int(mask.sum().item()) > 500
+        dx = torch.log(s[1:] / s[:-1])[mask]
+        return float(dx.mean().item())
+
+    dx_sq = _post_breakout_dx(1.0)
+    dx_fr = _post_breakout_dx(0.0)
+    assert dx_sq > 0.0 and dx_sq > dx_fr + 4e-5
+
+
+
+
 

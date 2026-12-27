@@ -50,6 +50,6 @@ any more.
 
 | # | Question | Safe default currently active | Owner decision needed |
 |---:|---|---|---|
-| 10 | Remove `1.05×` tolerance (`₹2,625`) on `max_single_trade_risk_inr` (`₹2,500`)? | Owner (`2026-12-26`): *"diff trade want diff risk"* — existing `1.05×` ceiling stays untouched as safe default until explicit setup/conviction risk tiers are approved. | Provide exact conviction-tier `max_single_trade_risk_inr` values before changing risk code. |
+| 10 | Remove `1.05×` tolerance on `max_single_trade_risk_inr`? | Active in `strategy.yaml`: `max_single_trade_risk_inr: 1650.0` (`66%` of `₹2,500` daily limit), `max_concurrent_positions: 1` (post-Dec 27 hardening; `1.05×` ceiling still applies if explicitly overridden). | Provide conviction-tier `max_single_trade_risk_inr` values if per-setup sizing tiers are introduced later. |
 | 11 | Low-premium floor (`₹25` index / `₹30` stock): shadow warning or hard block? | **DECIDED (`2026-12-26`)**: Keep `low_premium_hard_block: false` in `strategy.yaml` (shadow `LOW_PREMIUM_DRAG_WARN` only). | Closed. |
 | 12 | `14:55` 0-DTE mandatory flat & trading-host AC uptime? | **`14:55` 0-DTE flat IMPLEMENTED** (`27174d0` in `guardian.py` + `d1abbb8` MC `eod_bar=68`). `23 Dec 14:23:05` `journalctl` proved lid-close suspend killed all daemons. | Confirm laptop stays awake on AC (`systemd-inhibit`/lid sleep off) for `09:00–15:45 IST` before `LIVE`. |

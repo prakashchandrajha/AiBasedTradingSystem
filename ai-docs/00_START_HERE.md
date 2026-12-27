@@ -112,7 +112,8 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | **Local telemetry** | Macro regime, VIX and open symbols from our own Kite feed and ledger. |
 | **E-4 / E-5** | Physical-delivery protection for stock options: no entries inside 4 days, exit by 15:10 at 5. |
 | **friction** | STT + NSE + stamp + brokerage + GST for the round trip, in ₹. |
-| **generals (8)** | HDFCBANK, RELIANCE, ICICIBANK, INFY, TCS, BHARTIARTL, ITC, LT. |
+| **generals (8)** | HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, SBIN, INFY, AXISBANK (48.95% NIFTY weight). |
+| **owner UI (`:8778`)** | `./run_trader.sh ui` (`frontend/my-trading-ui`, `execution/cockpit/pnl_ui_server.py`): shows live Net P&L after charges with one-click `BOOK_PROFIT` / `EXIT`. |
 | **IVR** | Implied-volatility percentile (`regime_router`). Returns `IVR_UNKNOWN` until ≥60 sessions are cached via `./run_trader.sh dhan-iv-backfill` (`dhan_feed.py`). |
 | **legging** | Placing the two legs of a spread; long leg first, hedge leg chased ≤2 times in ≤10 s. |
 | **LPP** | NSE's limit price protection band; marketable limits stay inside it. |

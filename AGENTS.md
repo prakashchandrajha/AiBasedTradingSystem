@@ -100,6 +100,7 @@ A doc missing a section is a doc bug: fix the doc, do not silently work around i
 | `./run_trader.sh status` | Guardian + watchdog + bridge + heartbeat + authority. |
 | `./run_trader.sh clear-safe-mode "<why>"` | The only SAFE MODE clear, logged, reconciled. |
 | `./run_trader.sh radar` / `pulse` / `sl-audit` / `eod-review` | The in-session shortcuts. |
+| `./run_trader.sh ui` (`:8778`) | Minimal localhost Net P&L (after brokerage & taxes) + `Book Profit` / `Exit` UI (`frontend/my-trading-ui`, calls `TraderCockpit.manage_position`). Reconcile via `get_state_card()` in case the owner exited manually between polls. |
 | `python3 -m pytest tests -q` | The whole suite. |
 
 ## 8. When something is unclear

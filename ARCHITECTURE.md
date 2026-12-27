@@ -43,7 +43,7 @@ Rules:
 | **L3 State and control** | Ledger, triggers, safe mode, reconciler, alerts | `execution/trade/paper_ledger.py`, `execution/trade/armed_triggers.py`, `execution/trade/ignition_dsl.py` (default `shadow_only=True` `COIL→ABSORB→IGNITE→FIRE` DSL), `execution/core/reconciler.py`, `execution/core/safe_mode_control.py`, `execution/core/reset_budget.py` |
 | **L4 Execution** | Gate checks, venue routing, Guardian loop | `execution/trade/broker_execution.py`, `execution/trade/dhan_execution.py`, `execution/trade/guardian.py` |
 | **L5 Orchestration** | One facade for agents | `execution/cockpit/trader_cockpit.py` (`TraderCockpit`), `execution/cockpit/session_context.py`, `execution/cockpit/cio_helper.py` (CLI shortcuts) |
-| **L6 Interfaces** | MCP tools and shell commands | `mcp_server.py`, `run_trader.sh`, `scripts/run_mcp.sh` |
+| **L6 Interfaces** | MCP tools, local Net PnL UI (:8778), and shell commands | `mcp_server.py`, `execution/cockpit/pnl_ui_server.py`, `run_trader.sh`, `scripts/run_mcp.sh` |
 | **Support** | Docs and contract checks | `execution/tools/doc_contract.py`, `execution/tools/doc_drift.py`, `ai-docs/` |
 | **Simulator** | Monte Carlo and calibration | `simulator/mcuda.py`, `simulator/gpu_desk_mc.py`, `simulator/desk_calibrate.py` |
 

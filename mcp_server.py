@@ -417,7 +417,7 @@ def audit_sl_sizing(
     lots: int = 1,
     as_json: bool = False,
 ) -> str:
-    """Pre-entry ATR-synced Option SL, ₹2,500 risk cap, and vertical debit spread hurdle calculator."""
+    """Pre-entry ATR-synced Option SL, single-trade risk cap (strategy.yaml), and vertical debit spread hurdle calculator."""
     return _run_shortcut(
         cio_helper.run_sl_audit,
         as_json=as_json,

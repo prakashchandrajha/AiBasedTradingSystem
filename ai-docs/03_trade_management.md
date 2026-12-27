@@ -1,7 +1,7 @@
 # 03 — ACTIVE TRADE MANAGEMENT ("DEAL WITH TRADE")
 
 **Scope:** Read whenever **>= 1 position is OPEN** or **>= 1 trigger is ARMED**.  
-**Control Split:** AI Agent controls all discretionary `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`. Guardian polls ~4s for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`), and when `guardian_auto_trail.enabled: true` in `strategy.yaml` it deterministically ratchets protective SL **strictly upward** on breakeven unlock and `profit_lock_tiers` (`GUARDIAN_AUTO_TRAIL`). System **never** lowers an SL or books profit autonomously.
+**Control Split:** AI Agent controls all discretionary `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`, and the owner can also trigger `BOOK_PROFIT` / `EXIT` directly from the local Net P&L UI (`./run_trader.sh ui`, `127.0.0.1:8778`). Guardian polls ~4s for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`), and when `guardian_auto_trail.enabled: true` in `strategy.yaml` it deterministically ratchets protective SL **strictly upward** on breakeven unlock and `profit_lock_tiers` (`GUARDIAN_AUTO_TRAIL`). System **never** lowers an SL or books profit autonomously.
 
 ---
 

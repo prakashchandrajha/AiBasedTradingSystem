@@ -816,4 +816,203 @@ def test_dhan_part_traded_lifecycle_poll_cancel_and_partial_book_already_traded(
     assert ledger.get_open_trades() == []
 
 
+def test_dhan_sll_30s_lpp_clamp_and_25mod_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+    from execution.trade.broker_execution import ComplianceGuard
+
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+
+    # 1. Exchange-exact NSE option LPP bounds: ±₹20 for <=₹50, ±40% for >₹50
+    assert ComplianceGuard.nse_option_lpp_band(40.0) == (20.0, 60.0)
+    assert ComplianceGuard.nse_option_lpp_band(100.0) == (60.0, 140.0)
+
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-LPP"}},
+        {"status": "success", "data": {"orderId": "SL-LPP-1"}},
+        {"status": "success", "data": {"orderId": "SL-ROT-2"}},
+        {"status": "success", "data": {"orderId": "SL-ROT-3"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65}},
+        # Rotation at mod_count=20: _modify queries, _cancel_sl_before_exit queries pre-cancel + post-cancel
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED", "filledQty": 0}},
+        # Subsequent mod-limit error rotation on SL-ROT-2
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED", "filledQty": 0}},
+    ]
+    dhan.modify_order.return_value = {
+        "status": "failure",
+        "data": {"errorCode": "DH-906", "errorMessage": "Max modification count limit 25 exceeded"},
+    }
+
+    ledger = AIPaperLedger(tmp_path / "lpp_rot.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+
+    # Without Ref_30s clamping, sl=65.0 * 0.90 = 58.50 would breach Ref_30s=100 LPP_low (60.00) post-trigger!
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=65.0,
+        target=150.0,
+        thesis="30s LPP clamp & 25-mod rotation test",
+        clock=_test_clock(),
+        max_risk=2275.0,
+        ticket=6500.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    sl_place_kw = dhan.place_order.call_args_list[1].kwargs
+    assert sl_place_kw["trigger_price"] == 65.0
+    assert sl_place_kw["price"] == 60.25  # Safely clamped >= LPP_low (60.00) + 0.25
+
+    # 2. Simulate 20 prior modifications on SL-LPP-1 -> next TRAIL_SL cleanly rotates orderId without calling modify_order
+    broker._sl_mod_counts["SL-LPP-1"] = 20
+    t = ledger.get_open_trades()[0]
+    tr1 = broker.execute_exit(
+        trade=t, mark=125.0, action="TRAIL_SL", reason="FORCE: lock +25%", regime="NORMAL_DAY", new_sl=105.0
+    )
+    assert tr1["status"] == "SL_UPDATED"
+    assert tr1["exchange_sl_status"] == "ROTATED"
+    assert tr1["exchange_sl_order_id"] == "SL-ROT-2"
+    assert dhan.modify_order.call_count == 0
+    dhan.cancel_order.assert_called_once_with("SL-LPP-1")
+    assert ledger.get_open_trades()[0]["exchange_sl_order_id"] == "SL-ROT-2"
+
+    # 3. If exchange still rejects modify_order with 25-mod limit error, rotate gracefully to SL-ROT-3
+    t2 = ledger.get_open_trades()[0]
+    tr2 = broker.execute_exit(
+        trade=t2, mark=140.0, action="TRAIL_SL", reason="FORCE: lock +40%", regime="NORMAL_DAY", new_sl=118.0
+    )
+    assert tr2["status"] == "SL_UPDATED"
+    assert tr2["exchange_sl_status"] == "ROTATED"
+    assert tr2["exchange_sl_order_id"] == "SL-ROT-3"
+    assert dhan.modify_order.call_count == 1
+    assert ledger.get_open_trades()[0]["exchange_sl_order_id"] == "SL-ROT-3"
+
+
+def test_dhan_rotate_aborts_when_cancel_remains_pending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-ACT"}},
+        {"status": "success", "data": {"orderId": "SL-ACT-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+        {"status": "success", "data": {"orderStatus": "PENDING"}},
+    ]
+
+    ledger = AIPaperLedger(tmp_path / "abort_rot.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=85.0,
+        target=140.0,
+        thesis="Abort rotation if cancel still active",
+        clock=_test_clock(),
+        max_risk=975.0,
+        ticket=6500.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+
+    broker._sl_mod_counts["SL-ACT-1"] = 20
+    t = ledger.get_open_trades()[0]
+    tr = broker.execute_exit(
+        trade=t, mark=115.0, action="TRAIL_SL", reason="FORCE: trail", regime="NORMAL_DAY", new_sl=95.0
+    )
+    assert tr["exchange_sl_status"] == "FAILED"
+    assert dhan.place_order.call_count == 2  # Never place a 2nd active SELL SL-L
+    assert ledger.get_open_trades()[0]["exchange_sl_order_id"] == "SL-ACT-1"
+    assert "SL-ACT-1" in broker._sl_mod_counts
+    assert "SL_L_ROTATE_CANCEL_PENDING" in alerts_p.read_text(encoding="utf-8")
+
+
+def test_dhan_monitor_resting_sl_l_post_restart_lpp_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+
+    dhan1 = _make_mock_dhan()
+    dhan1.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-RST"}},
+        {"status": "success", "data": {"orderId": "SL-RST-1"}},
+    ]
+    dhan1.get_order_by_id.return_value = {
+        "status": "success",
+        "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65},
+    }
+
+    ledger = AIPaperLedger(tmp_path / "restart_lpp.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker1 = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan1, poll_attempts=3, poll_interval_seconds=0.0
+    )
+    ent = broker1.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=65.0,
+        target=150.0,
+        thesis="Post-restart LPP sync seed test",
+        clock=_test_clock(),
+        max_risk=2275.0,
+        ticket=6500.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+
+    # Fresh broker instance simulates Guardian restart with empty in-RAM _sl_order_meta/_sl_mod_counts
+    dhan2 = _make_mock_dhan()
+    dhan2.get_order_by_id.return_value = {
+        "status": "success",
+        "data": {"orderStatus": "PENDING", "triggerPrice": 65.0, "price": 55.0},
+    }
+    dhan2.modify_order.return_value = {"status": "success", "data": {"orderId": "SL-RST-1"}}
+    broker2 = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan2, poll_attempts=3, poll_interval_seconds=0.0
+    )
+    t = ledger.get_open_trades()[0]
+    res = broker2.monitor_resting_sl_l(t, current_mark=100.0, regime="NORMAL_DAY")
+    assert isinstance(res, dict) and res["status"] == "SL_L_LPP_SYNCED"
+    dhan2.modify_order.assert_called_once()
+    assert dhan2.modify_order.call_args.kwargs["price"] == 60.25
+    assert "LPP_SYNC" in alerts_p.read_text(encoding="utf-8")
+
+
+
+
 

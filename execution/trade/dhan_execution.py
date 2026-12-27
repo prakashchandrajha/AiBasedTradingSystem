@@ -2,10 +2,13 @@
 """Live DhanHQ v2 Real-Money Execution Broker (Trading API + SEBI SL-L + Reconciler)."""
 from __future__ import annotations
 
+from collections import deque
 import os
+import re
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from execution.core.trading_policy import TradingPolicy, get_trading_policy
 from execution.data.dhan_feed import DhanFeed
@@ -25,6 +28,11 @@ from execution.trade.paper_ledger import AIPaperLedger
 _DHAN_SUCCESS_STATUSES = {"TRADED", "FILLED", "COMPLETE"}
 _DHAN_TERMINAL_FAIL_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED"}
 _DHAN_ACTIVE_STATUSES = {"PENDING", "TRANSIT", "PART_TRADED"}
+_DHAN_MAX_ORDER_MODS = 25
+_DHAN_ROTATE_MOD_AT = 20  # Keep 5 modifications in reserve before Dhan's 25-mod cap
+_REF_30S_WINDOW_S = 30.0
+_SL_L_LPP_SYNC_COOLDOWN_S = 25.0
+_MOD_LIMIT_ERR_PAT = re.compile(r"(modif.*limit|max.*modif|25\s*modif|exceeded.*modif|modification.*count)", re.I)
 _MONTH_ABBR = ("", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 
 
@@ -83,8 +91,8 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
     - Fail-closed pre-flight check that `activeSegment` includes Derivatives (`D`).
     - Places LPP-clamped Marketable Limit orders (never naked entry MARKET orders).
     - Immediately places a resting SEBI-compliant `SL-L` catastrophe stop on single-leg entries,
-      modifies it monotonically on `TRAIL_SL` and `PARTIAL_BOOK`, and checks/cancels it before exit
-      to prevent double-sell shorting.
+      tracks 30s rolling LPP bounds & Dhan's 25-modification cap (rotating cleanly at 20 mods),
+      and checks/cancels it before exit to prevent double-sell shorting.
     - Uses `correlationId` lookup + cancel-race inspection on ambiguous timeouts.
     - Implements `get_open_positions()` so `reconciler.py` compares SQLite against live Dhan `/v2/positions`.
     """
@@ -115,6 +123,40 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         self._cached_client: Optional[Any] = None
         self.poll_attempts = max(1, int(poll_attempts))
         self.poll_interval_seconds = max(0.0, float(poll_interval_seconds))
+        self._state_lock = threading.RLock()
+        self._ref_30s_samples: Dict[str, Deque[Tuple[float, float]]] = {}
+        self._sl_mod_counts: Dict[str, int] = {}
+        self._sl_order_meta: Dict[str, Dict[str, float]] = {}
+        self._last_cancel_sl_status: str = ""
+
+    def record_ref_price(self, contract: str, price: float, now_ts: Optional[float] = None) -> None:
+        """Records an observed option trade/mark into the 30-second rolling LPP reference window."""
+        sym = str(contract or "").upper().strip()
+        px = float(price or 0.0)
+        if not sym or px <= 0.0:
+            return
+        ts = float(time.monotonic() if now_ts is None else now_ts)
+        with self._state_lock:
+            buf = self._ref_30s_samples.setdefault(sym, deque(maxlen=64))
+            buf.append((ts, px))
+            cutoff = ts - _REF_30S_WINDOW_S
+            while len(buf) > 1 and buf[0][0] < cutoff:
+                buf.popleft()
+
+    def estimate_ref_30s(self, contract: str, fallback: float = 0.0, now_ts: Optional[float] = None) -> float:
+        """Estimates NSE 30-second simple-average LPP reference price for `contract`."""
+        sym = str(contract or "").upper().strip()
+        ts = float(time.monotonic() if now_ts is None else now_ts)
+        cutoff = ts - _REF_30S_WINDOW_S
+        with self._state_lock:
+            buf = self._ref_30s_samples.get(sym)
+            if buf:
+                recent = [p for t, p in buf if t >= cutoff]
+                if recent:
+                    return round(sum(recent) / len(recent), 2)
+                return round(float(buf[-1][1]), 2)
+        fb = float(fallback or 0.0)
+        return round(fb, 2) if fb > 0.0 else 0.0
 
     def get_mode(self) -> str:
         return "LIVE"
@@ -443,14 +485,35 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             return resolved_oid, self._extract_fill_price(final_info, ref_price), final_filled or int(quantity)
         raise RuntimeError(f"Dhan order {resolved_oid} timed out unfilled (status={final_st})")
 
-    def _sll_limit_price(self, trigger_price: float, cushion_mult: float = 0.90) -> Tuple[float, float]:
-        """Computes LPP-clamped SL-L (trigger, limit) pair with strict limit < trigger when trigger > 0.05."""
+    def _sll_limit_price(
+        self,
+        trigger_price: float,
+        cushion_mult: float = 0.90,
+        ref_30s: float = 0.0,
+    ) -> Tuple[float, float]:
+        """Computes LPP-clamped SL-L (trigger, limit) pair kept inside 30s NSE LPP band when known."""
         trig = round_nse_tick(float(trigger_price))
         raw_lim = round_nse_tick(max(0.05, trig * cushion_mult))
         lim = self.compliance.clamp_limit_price(raw_lim, trig, "SELL")
+        ref_px = float(ref_30s or 0.0)
+        if ref_px > 0.0:
+            lpp_low, _ = self.compliance.nse_option_lpp_band(ref_px)
+            safe_floor = round_nse_tick(lpp_low + 0.25)
+            if trig > safe_floor:
+                lim = max(lim, safe_floor)
+            elif trig > lpp_low:
+                lim = max(lim, round_nse_tick(lpp_low))
         if trig > 0.05 and lim >= trig:
             lim = round_nse_tick(trig - 0.05)
         return trig, max(0.05, lim)
+
+    def _clear_sl_tracking(self, sl_order_id: Optional[str]) -> None:
+        if not sl_order_id:
+            return
+        oid = str(sl_order_id)
+        with self._state_lock:
+            self._sl_mod_counts.pop(oid, None)
+            self._sl_order_meta.pop(oid, None)
 
     def _place_catastrophe_sl_l(
         self,
@@ -458,15 +521,18 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         tradingsymbol: str,
         quantity: int,
         trigger_price: float,
+        *,
+        ref_30s: float = 0.0,
     ) -> Optional[str]:
         """Places a SEBI-compliant LPP-clamped resting SELL SL-L order with one LPP-band retry."""
         if quantity <= 0 or trigger_price <= 0:
             return None
         last_err: Any = None
+        ref_px = float(ref_30s or 0.0) or self.estimate_ref_30s(tradingsymbol)
         try:
             sec_id, exch_seg = self.dhan_feed.resolve_contract(tradingsymbol)
             for idx, cushion in enumerate((0.90, 0.95)):
-                trig, lim = self._sll_limit_price(trigger_price, cushion_mult=cushion)
+                trig, lim = self._sll_limit_price(trigger_price, cushion_mult=cushion, ref_30s=ref_px)
                 sl_tag = f"SL{uuid.uuid4().hex[:14].upper()}"
                 self.compliance.acquire()
                 resp = dhan.place_order(
@@ -482,7 +548,31 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                     tag=sl_tag,
                 )
                 if _is_dhan_ok(resp):
-                    return self._extract_order_id(resp) or None
+                    oid = self._extract_order_id(resp) or None
+                    if oid:
+                        now_m = float(time.monotonic())
+                        with self._state_lock:
+                            self._sl_mod_counts[str(oid)] = 0
+                            self._sl_order_meta[str(oid)] = {
+                                "trigger": float(trig),
+                                "limit": float(lim),
+                                "last_lpp_sync_ts": now_m,
+                            }
+                        if ref_px > 0.0:
+                            lpp_low, _ = self.compliance.nse_option_lpp_band(ref_px)
+                            if trig <= lpp_low:
+                                try:
+                                    from execution.cockpit.trader_cockpit import append_alert
+
+                                    append_alert(
+                                        "WARN",
+                                        "LIVE_SL_L_LPP_BOUND",
+                                        f"SL-L trigger ₹{trig:.2f} for {tradingsymbol} sits at/below 30s LPP_low ₹{lpp_low:.2f} (Ref_30s=₹{ref_px:.2f})",
+                                        {"contract": tradingsymbol, "order_id": oid, "trigger": trig, "lpp_low": lpp_low, "ref_30s": ref_px},
+                                    )
+                                except Exception:
+                                    pass
+                    return oid
                 last_err = _extract_data_dict(resp).get("errorMessage") or resp
                 if idx == 0 and not self.compliance.is_lpp_rejection(last_err):
                     break
@@ -501,24 +591,90 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             pass
         return None
 
+    def _rotate_catastrophe_sl_l(
+        self,
+        dhan: Any,
+        sl_order_id: str,
+        contract: str,
+        quantity: int,
+        new_trigger_price: float,
+        *,
+        ref_30s: float = 0.0,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Safely cancels an old resting SL-L near Dhan's 25-mod cap and places a fresh one."""
+        already_traded, filled_oid, fill_px = self._cancel_sl_before_exit(dhan, sl_order_id, new_trigger_price)
+        if already_traded:
+            self._clear_sl_tracking(sl_order_id)
+            return "ALREADY_TRADED", {"orderId": filled_oid or str(sl_order_id), "filledPrice": fill_px}
+        if self._last_cancel_sl_status in _DHAN_ACTIVE_STATUSES:
+            try:
+                from execution.cockpit.trader_cockpit import append_alert
+
+                append_alert(
+                    "WARN",
+                    "SL_L_ROTATE_CANCEL_PENDING",
+                    f"Aborted SL-L rotation for {contract}: prior order {sl_order_id} still {self._last_cancel_sl_status}",
+                    {"contract": contract, "order_id": sl_order_id, "order_status": self._last_cancel_sl_status},
+                )
+            except Exception:
+                pass
+            return "FAILED", {
+                "error": "SL_L_CANCEL_NOT_CONFIRMED",
+                "replaced_order_id": str(sl_order_id),
+                "order_status": self._last_cancel_sl_status,
+            }
+        self._clear_sl_tracking(sl_order_id)
+        new_oid = self._place_catastrophe_sl_l(
+            dhan, contract, quantity, new_trigger_price, ref_30s=ref_30s
+        )
+        if new_oid:
+            try:
+                from execution.cockpit.trader_cockpit import append_alert
+
+                append_alert(
+                    "INFO",
+                    "SL_L_MOD_ROTATED",
+                    f"Rotated Dhan SL-L {sl_order_id} -> {new_oid} for {contract} @ trig ₹{new_trigger_price:.2f}",
+                    {"contract": contract, "old_order_id": sl_order_id, "new_order_id": new_oid, "trigger_price": new_trigger_price},
+                )
+            except Exception:
+                pass
+            return "ROTATED", {"orderId": new_oid, "replaced_order_id": str(sl_order_id), "triggerPrice": round_nse_tick(new_trigger_price)}
+        return "FAILED", {"error": "SL_L_ROTATE_FAILED", "replaced_order_id": str(sl_order_id)}
+
     def _modify_catastrophe_sl_l(
         self,
         dhan: Any,
         sl_order_id: str,
         quantity: int,
         new_trigger_price: float,
+        *,
+        contract: str = "",
+        ref_30s: float = 0.0,
+        allow_rotate: bool = True,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Modifies resting SL-L order; returns ('ALREADY_TRADED', info) if it already filled."""
+        """Modifies resting SL-L order; rotates near Dhan 25-mod limit or returns ('ALREADY_TRADED', info)."""
         if not sl_order_id:
             return "NO_ORDER", None
-        info = self._query_order(dhan, sl_order_id, "")
+        sl_oid = str(sl_order_id)
+        info = self._query_order(dhan, sl_oid, "")
         if self._extract_order_status(info) in _DHAN_SUCCESS_STATUSES:
+            self._clear_sl_tracking(sl_oid)
             return "ALREADY_TRADED", info
-        trig, lim = self._sll_limit_price(new_trigger_price, cushion_mult=0.90)
+
+        ref_px = float(ref_30s or 0.0) or (self.estimate_ref_30s(contract, fallback=new_trigger_price) if contract else 0.0)
+        with self._state_lock:
+            mod_count = int(self._sl_mod_counts.get(sl_oid, 0))
+        if allow_rotate and contract and mod_count >= _DHAN_ROTATE_MOD_AT:
+            return self._rotate_catastrophe_sl_l(
+                dhan, sl_oid, contract, quantity, new_trigger_price, ref_30s=ref_px
+            )
+
+        trig, lim = self._sll_limit_price(new_trigger_price, cushion_mult=0.90, ref_30s=ref_px)
         try:
             self.compliance.acquire()
             resp = dhan.modify_order(
-                order_id=str(sl_order_id),
+                order_id=sl_oid,
                 order_type=_dhan_const(dhan, "SL", "SL"),
                 leg_name="ENTRY_LEG",
                 quantity=int(quantity),
@@ -527,18 +683,42 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                 disclosed_quantity=0,
                 validity=_dhan_const(dhan, "DAY", "DAY"),
             )
-            return ("MODIFIED", _extract_data_dict(resp)) if _is_dhan_ok(resp) else ("FAILED", _extract_data_dict(resp))
+            data = _extract_data_dict(resp)
+            if _is_dhan_ok(resp):
+                now_m = float(time.monotonic())
+                with self._state_lock:
+                    self._sl_mod_counts[sl_oid] = mod_count + 1
+                    self._sl_order_meta[sl_oid] = {
+                        "trigger": float(trig),
+                        "limit": float(lim),
+                        "last_lpp_sync_ts": now_m,
+                    }
+                return "MODIFIED", data
+            err_msg = str(data.get("errorMessage") or data.get("message") or resp or "")
+            if allow_rotate and contract and (_MOD_LIMIT_ERR_PAT.search(err_msg) or self.compliance.is_lpp_rejection(err_msg)):
+                return self._rotate_catastrophe_sl_l(
+                    dhan, sl_oid, contract, quantity, new_trigger_price, ref_30s=ref_px
+                )
+            return "FAILED", data
         except Exception as exc:
+            if allow_rotate and contract and _MOD_LIMIT_ERR_PAT.search(str(exc)):
+                return self._rotate_catastrophe_sl_l(
+                    dhan, sl_oid, contract, quantity, new_trigger_price, ref_30s=ref_px
+                )
             return "FAILED", {"error": str(exc)}
 
     def _cancel_sl_before_exit(
         self, dhan: Any, sl_order_id: Optional[str], fallback_px: float
     ) -> Tuple[bool, Optional[str], float]:
         """Checks/cancels resting SL-L before market exit. Returns (already_traded, oid, fill_px)."""
+        self._last_cancel_sl_status = ""
         if not sl_order_id:
             return False, None, fallback_px
         info = self._query_order(dhan, sl_order_id, "")
-        if self._extract_order_status(info) in _DHAN_SUCCESS_STATUSES:
+        pre_st = self._extract_order_status(info)
+        if pre_st in _DHAN_SUCCESS_STATUSES:
+            self._last_cancel_sl_status = pre_st
+            self._clear_sl_tracking(sl_order_id)
             return True, str(sl_order_id), self._extract_fill_price(info, fallback_px)
         if hasattr(dhan, "cancel_order"):
             try:
@@ -549,14 +729,29 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         # Re-verify after cancel in case execution raced with cancel (re-poll once if still pending)
         post = self._query_order(dhan, sl_order_id, "")
         st = self._extract_order_status(post)
+        if st:
+            self._last_cancel_sl_status = st
+        elif pre_st in _DHAN_ACTIVE_STATUSES:
+            self._last_cancel_sl_status = pre_st
         if st in _DHAN_SUCCESS_STATUSES:
+            self._clear_sl_tracking(sl_order_id)
             return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
         if st in _DHAN_ACTIVE_STATUSES:
             if self.poll_interval_seconds > 0:
                 time.sleep(min(0.1, self.poll_interval_seconds))
-            post = self._query_order(dhan, sl_order_id, "")
-            if self._extract_order_status(post) in _DHAN_SUCCESS_STATUSES:
-                return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
+            post2 = self._query_order(dhan, sl_order_id, "")
+            st2 = self._extract_order_status(post2)
+            if st2:
+                self._last_cancel_sl_status = st2
+                st = st2
+            if st in _DHAN_SUCCESS_STATUSES:
+                self._clear_sl_tracking(sl_order_id)
+                return True, str(sl_order_id), self._extract_fill_price(post2, fallback_px)
+            if st in _DHAN_ACTIVE_STATUSES:
+                return False, None, fallback_px
+        elif not st and pre_st in _DHAN_ACTIVE_STATUSES:
+            return False, None, fallback_px
+        self._clear_sl_tracking(sl_order_id)
         return False, None, fallback_px
 
     def monitor_resting_sl_l(
@@ -566,7 +761,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         current_mark: float = 0.0,
         regime: str = "NORMAL_DAY",
     ) -> Optional[Dict[str, Any]]:
-        """Polls a live single-leg trade's resting exchange SL-L order; re-arms on post-gap LPP rejection or reconciles if filled."""
+        """Polls a live single-leg trade's resting exchange SL-L order; re-arms on post-gap LPP rejection, clamps LPP drift, or reconciles if filled."""
         if not trade or trade.get("short_contract"):
             return None
         sl_oid = str(trade.get("exchange_sl_order_id") or "").strip()
@@ -579,10 +774,14 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         if tid <= 0 or not contract or qty <= 0 or sl_px <= 0.0:
             return None
 
+        if current_mark > 0.0:
+            self.record_ref_price(contract, float(current_mark))
+
         dhan = self._get_dhan()
         info = self._query_order(dhan, sl_oid, "")
         st = self._extract_order_status(info)
         if st in _DHAN_SUCCESS_STATUSES:
+            self._clear_sl_tracking(sl_oid)
             fill_px = self._extract_fill_price(info, current_mark or sl_px)
             res = self.execute_exit(
                 trade=trade,
@@ -593,11 +792,64 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             )
             return {"status": "ALREADY_TRADED", "trade_id": tid, "order_id": sl_oid, "exit_result": res}
 
+        ref_px = self.estimate_ref_30s(contract, fallback=current_mark)
         if st not in _DHAN_TERMINAL_FAIL_STATUSES:
+            with self._state_lock:
+                meta = dict(self._sl_order_meta.get(sl_oid) or {})
+                if not meta and isinstance(info, dict):
+                    info_lim = float(info.get("price") or 0.0)
+                    info_trig = float(info.get("triggerPrice") or sl_px)
+                    if info_lim > 0.0:
+                        meta = {
+                            "trigger": info_trig,
+                            "limit": info_lim,
+                            "last_lpp_sync_ts": 0.0,
+                        }
+                        self._sl_order_meta[sl_oid] = dict(meta)
+                mod_count = int(self._sl_mod_counts.get(sl_oid, 0))
+            if meta and ref_px > 0.0 and mod_count < 15:
+                now_m = float(time.monotonic())
+                lpp_low, _ = self.compliance.nse_option_lpp_band(ref_px)
+                cur_lim = float(meta.get("limit") or 0.0)
+                if cur_lim > 0.0 and cur_lim < lpp_low and sl_px > round_nse_tick(lpp_low + 0.25) and (now_m - float(meta.get("last_lpp_sync_ts") or 0.0)) >= _SL_L_LPP_SYNC_COOLDOWN_S:
+                    st_mod, mod_info = self._modify_catastrophe_sl_l(
+                        dhan, sl_oid, qty, sl_px, contract=contract, ref_30s=ref_px
+                    )
+                    if st_mod == "MODIFIED":
+                        try:
+                            from execution.cockpit.trader_cockpit import append_alert
+
+                            append_alert(
+                                "INFO",
+                                "LPP_SYNC",
+                                f"Synced resting SL-L {sl_oid} limit for {contract} to NSE LPP band >= ₹{lpp_low:.2f} (ref_30s ₹{ref_px:.2f})",
+                                {"contract": contract, "order_id": sl_oid, "prev_limit": cur_lim, "lpp_low": round(lpp_low, 2), "ref_30s": round(ref_px, 2)},
+                            )
+                        except Exception:
+                            pass
+                        return {
+                            "status": "SL_L_LPP_SYNCED",
+                            "trade_id": tid,
+                            "order_id": sl_oid,
+                            "prev_limit": cur_lim,
+                            "lpp_low": round(lpp_low, 2),
+                            "prior_status": "LPP_SYNC",
+                        }
+                    if st_mod == "ROTATED" and isinstance(mod_info, dict) and mod_info.get("orderId"):
+                        new_oid = str(mod_info["orderId"])
+                        self.ledger.update_exchange_sl_order_id(tid, new_oid)
+                        return {"status": "SL_L_REARMED", "trade_id": tid, "old_order_id": sl_oid, "new_order_id": new_oid, "prior_status": "LPP_SYNC"}
+                    if st_mod == "ALREADY_TRADED" and isinstance(mod_info, dict):
+                        fill_px = self._extract_fill_price(mod_info, current_mark or sl_px)
+                        ex_res = self.execute_exit(
+                            trade=trade, mark=round(fill_px, 2), action="EXIT", reason="EXCHANGE_SL_ALREADY_TRADED", regime=regime
+                        )
+                        return {"status": "ALREADY_TRADED", "trade_id": tid, "order_id": sl_oid, "exit_result": ex_res}
             return None
 
         # Resting SL-L died on exchange (e.g. post-gap LPP band rejection or expiry). Re-arm if still open above SL.
-        new_oid = self._place_catastrophe_sl_l(dhan, contract, qty, sl_px)
+        self._clear_sl_tracking(sl_oid)
+        new_oid = self._place_catastrophe_sl_l(dhan, contract, qty, sl_px, ref_30s=ref_px)
         self.ledger.update_exchange_sl_order_id(tid, new_oid)
         if new_oid:
             try:
@@ -806,7 +1058,10 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             short_px = None
             actual_lots = max(1, actual_qty // max(1, int(lot_size)))
             if trans_type == "BUY":
-                sl_order_id = self._place_catastrophe_sl_l(dhan, contract, actual_qty, sl)
+                self.record_ref_price(contract, float(net_entry))
+                sl_order_id = self._place_catastrophe_sl_l(
+                    dhan, contract, actual_qty, sl, ref_30s=float(net_entry)
+                )
 
         tid = self.ledger.open_trade(
             underlying=symbol,
@@ -941,12 +1196,25 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         if is_partial and sl_oid:
             rem_qty = max(0, int(trade["quantity"]) - int(clamped_qty))
             if rem_qty > 0:
-                st_mod, mod_info = self._modify_catastrophe_sl_l(dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]))
+                ref_px = self.estimate_ref_30s(contract, fallback=net_mark)
+                st_mod, mod_info = self._modify_catastrophe_sl_l(
+                    dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]), contract=contract, ref_30s=ref_px
+                )
                 if st_mod == "ALREADY_TRADED":
                     fill_px = self._extract_fill_price(mod_info or {}, float(trade.get("stop_loss") or net_mark))
                     self.ledger.update_exchange_sl_order_id(trade_id, None)
                     return str(sl_oid), round(fill_px, 2), None, "EXCHANGE_SL_ALREADY_TRADED"
-                if st_mod == "MODIFIED":
+                if st_mod == "ROTATED" and isinstance(mod_info, dict) and mod_info.get("orderId"):
+                    new_oid = str(mod_info["orderId"])
+                    self.ledger.update_exchange_sl_order_id(trade_id, new_oid)
+                    trade["exchange_sl_order_id"] = new_oid
+                    sl_oid = new_oid
+                    sl_shrunk_to = rem_qty
+                elif st_mod == "FAILED" and isinstance(mod_info, dict) and mod_info.get("error") == "SL_L_ROTATE_FAILED":
+                    self.ledger.update_exchange_sl_order_id(trade_id, None)
+                    trade["exchange_sl_order_id"] = None
+                    sl_oid = None
+                elif st_mod == "MODIFIED":
                     sl_shrunk_to = rem_qty
 
         try:
@@ -954,13 +1222,43 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         except Exception as exc:
             if sl_shrunk_to is not None and sl_oid:
                 try:
-                    self._modify_catastrophe_sl_l(dhan, str(sl_oid), int(trade["quantity"]), float(trade["stop_loss"]))
+                    ref_px = self.estimate_ref_30s(contract, fallback=net_mark)
+                    st_restore, mod_restore = self._modify_catastrophe_sl_l(
+                        dhan, str(sl_oid), int(trade["quantity"]), float(trade["stop_loss"]), contract=contract, ref_30s=ref_px
+                    )
+                    if st_restore == "ROTATED" and isinstance(mod_restore, dict) and mod_restore.get("orderId"):
+                        self.ledger.update_exchange_sl_order_id(trade_id, str(mod_restore["orderId"]))
                 except Exception:
                     pass
             return None, net_mark, None, str(exc)
         if not is_partial:
             self.ledger.update_exchange_sl_order_id(trade_id, None)
         return oid, round(filled_px or net_mark, 2), None, None
+
+    def _sync_sl_modification(
+        self,
+        dhan: Any,
+        trade: Dict[str, Any],
+        sl_oid: str,
+        quantity: int,
+        new_sl: float,
+        ref_mark: float,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Modifies resting SL-L with Ref_30s clamp and persists any rotated/cleared orderId."""
+        trade_id = int(trade["trade_id"])
+        contract = str(trade["symbol"])
+        ref_px = self.estimate_ref_30s(contract, fallback=ref_mark)
+        st_mod, mod_info = self._modify_catastrophe_sl_l(
+            dhan, str(sl_oid), int(quantity), float(new_sl), contract=contract, ref_30s=ref_px
+        )
+        if st_mod == "ROTATED" and isinstance(mod_info, dict) and mod_info.get("orderId"):
+            new_oid = str(mod_info["orderId"])
+            self.ledger.update_exchange_sl_order_id(trade_id, new_oid)
+            trade["exchange_sl_order_id"] = new_oid
+        elif st_mod == "FAILED" and isinstance(mod_info, dict) and mod_info.get("error") == "SL_L_ROTATE_FAILED":
+            self.ledger.update_exchange_sl_order_id(trade_id, None)
+            trade["exchange_sl_order_id"] = None
+        return st_mod, mod_info
 
     def execute_exit(
         self,
@@ -977,6 +1275,8 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         trade_id = int(trade["trade_id"])
         contract = str(trade["symbol"])
         act = str(action or "").upper()
+        if not trade.get("short_contract") and float(mark or 0.0) > 0.0:
+            self.record_ref_price(contract, float(mark))
 
         if act == "TRAIL_SL":
             res = self._validate_and_execute_trail(
@@ -993,8 +1293,8 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                 if sl_oid:
                     try:
                         dhan = self._get_dhan()
-                        st_mod, mod_info = self._modify_catastrophe_sl_l(
-                            dhan, str(sl_oid), int(trade["quantity"]), float(res["new_sl"])
+                        st_mod, mod_info = self._sync_sl_modification(
+                            dhan, trade, str(sl_oid), int(trade["quantity"]), float(res["new_sl"]), float(mark)
                         )
                         if st_mod == "ALREADY_TRADED" and mod_info is not None:
                             fill_px = self._extract_fill_price(mod_info, float(trade.get("stop_loss") or res["new_sl"]))
@@ -1002,6 +1302,8 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                             self.ledger.close_trade(trade_id, fill_px, f"LIVE_EXCHANGE_EXIT:{sl_oid}")
                             return {"status": "CLOSED", "venue": "LIVE", "exchange_order_id": sl_oid, "exit_price": fill_px}
                         res["exchange_sl_status"] = st_mod
+                        if st_mod == "ROTATED" and isinstance(mod_info, dict) and mod_info.get("orderId"):
+                            res["exchange_sl_order_id"] = str(mod_info["orderId"])
                     except Exception as exc:
                         res["exchange_sl_status"] = f"MODIFY_ERR:{exc}"
             return res
@@ -1072,9 +1374,20 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                 if new_sl is not None and trade.get("exchange_sl_order_id"):
                     rem_qty = int(trade["quantity"]) - book_lots * lot_size
                     if rem_qty > 0:
-                        self._modify_catastrophe_sl_l(
-                            dhan, str(trade["exchange_sl_order_id"]), rem_qty, float(res.get("runner_new_sl") or trade["stop_loss"])
-                        )
+                        try:
+                            st_sl, sl_info = self._sync_sl_modification(
+                                dhan,
+                                trade,
+                                str(trade["exchange_sl_order_id"]),
+                                rem_qty,
+                                float(res.get("runner_new_sl") or trade["stop_loss"]),
+                                float(mark),
+                            )
+                            res["exchange_sl_status"] = st_sl
+                            if isinstance(sl_info, dict) and sl_info.get("orderId"):
+                                res["exchange_sl_order_id"] = str(sl_info["orderId"])
+                        except Exception as exc:
+                            res["exchange_sl_status"] = f"FAILED:{exc}"
                 self.ledger.log_cio_decision(
                     action=act,
                     trade_id=trade_id,

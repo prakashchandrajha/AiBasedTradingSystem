@@ -962,6 +962,17 @@ class ComplianceGuard:
         high = round_nse_tick(ref + width)
         return (low, high)
 
+    @staticmethod
+    def nse_option_lpp_band(ref_30s: float) -> Tuple[float, float]:
+        """Exchange-exact NSE F&O option LPP band (±₹20 if Ref <= ₹50, else ±40% of Ref_30s)."""
+        ref = float(ref_30s or 0.0)
+        if ref <= 0.0:
+            return (0.05, 0.05)
+        width = 20.0 if ref <= 50.0 else (ref * 0.40)
+        low = round_nse_tick(max(0.05, ref - width))
+        high = round_nse_tick(ref + width)
+        return (low, high)
+
     def clamp_limit_price(self, limit_px: float, ref_price: float, trans_type: str) -> float:
         """Clamp limit order price inside the NSE LPP band."""
         px = round_nse_tick(limit_px)

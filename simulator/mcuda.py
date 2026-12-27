@@ -305,6 +305,12 @@ class APEXConfig:
             raise ValueError("hmm_p_range_stay must be in [0.50, 1.0)")
         if self.hmm_p_trend_stay + self.hmm_p_trend_flip >= 1.0:
             raise ValueError("hmm_p_trend_stay + hmm_p_trend_flip must be < 1.0")
+        if not (0.0 < self.jump_p_up < 1.0):
+            raise ValueError("jump_p_up must be in (0,1)")
+        if not (self.iv_min > 0.0 and self.iv_max > self.iv_min):
+            raise ValueError("need 0 < iv_min < iv_max")
+        if min(self.base_slippage_pct, self.depth_impact_per_sqrt_lot, self.lpp_chase_penalty_pct) < 0.0:
+            raise ValueError("slippage parameters must be non-negative")
         if self.svi_width <= 0.0:
             raise ValueError("svi_width must be positive")
         if not (0.5 <= self.executor_poll_seconds <= BAR_MINUTES * 60.0):
@@ -1614,6 +1620,8 @@ class EnhancedAPEXOptionMonteCarlo:
         ent = {"prm": prm, "graph": None, "out": None}
 
         if self._use_graph:
+            saved_cpu_rng = torch.get_rng_state()
+            saved_cuda_rng = torch.cuda.get_rng_state(self.device)
             try:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
@@ -1622,6 +1630,10 @@ class EnhancedAPEXOptionMonteCarlo:
                         self._core(prm, entry_bar, K, use_sub5=use_sub5)
                 torch.cuda.current_stream().wait_stream(side)
                 torch.cuda.synchronize()
+                # Warm-up and capture draw from the global RNG. Restore it so a seeded
+                # call is reproducible whether the graph is new or already cached.
+                torch.set_rng_state(saved_cpu_rng)
+                torch.cuda.set_rng_state(saved_cuda_rng, self.device)
 
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
@@ -1637,6 +1649,9 @@ class EnhancedAPEXOptionMonteCarlo:
                     torch.cuda.synchronize()
                 except Exception:
                     pass
+            finally:
+                torch.set_rng_state(saved_cpu_rng)
+                torch.cuda.set_rng_state(saved_cuda_rng, self.device)
 
         if len(self._graphs) >= self._max_graphs:
             if self.is_cuda:

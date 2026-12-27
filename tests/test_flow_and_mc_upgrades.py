@@ -865,6 +865,134 @@ def test_mcuda_lifecycle_gap_below_parity() -> None:
     assert abs(float(r_4s["p_loss_hard_stop"]) - float(desk_ib["p_hard_stop"])) < 0.03
 
 
+def test_simulator_shared_primitives_and_config_guards() -> None:
+    import math
+    from simulator import gpu_desk_mc, mcuda
+
+    # Both engines use one copy of the shared scalar maths (no silent divergence).
+    assert gpu_desk_mc.black76_price_py is mcuda.black76_price_py
+    assert gpu_desk_mc.implied_vol_black76 is mcuda.implied_vol_black76
+    assert gpu_desk_mc._t_mixer is mcuda._t_mixer
+    F, K, tau, iv, r = 25_015.0, 25_000.0, 2 / 365.0, 0.16, 0.06
+    px = gpu_desk_mc.black76_price_py(F, K, tau, iv, 1, r)
+    assert abs(gpu_desk_mc.implied_vol_black76(px, F, K, tau, 1, r) - iv) < 1e-5
+
+    # Silent misuse of config fields must fail fast.
+    bad_desk = [
+        dict(ou_half_life_bars=-5.0), dict(partial_fraction=1.0), dict(partial_fraction=0.0),
+        dict(jump_p_up=1.2), dict(iv_min=0.2, iv_max=0.1), dict(chase_slippage_pct=-0.01),
+        dict(exec_slippage_pct=-0.01), dict(half_spread_floor_pct=-0.01),
+    ]
+    for kw in bad_desk:
+        with pytest.raises(ValueError):
+            gpu_desk_mc.DeskConfig(**kw)
+    for kw in (dict(jump_p_up=0.0), dict(jump_p_up=1.0), dict(iv_min=0.2, iv_max=0.1),
+               dict(base_slippage_pct=-0.01), dict(lpp_chase_penalty_pct=-0.01)):
+        with pytest.raises(ValueError):
+            mcuda.APEXConfig(**kw)
+
+
+def test_account_risk_trade_dependence_stress() -> None:
+    import torch
+    from simulator.gpu_desk_mc import DeskConfig, DeskEngine
+
+    eng = DeskEngine(DeskConfig(n_paths=8, use_cuda_graph=False), device="cpu")
+    nets = [torch.tensor([1500.0, -40_000.0], dtype=torch.float64)]  # one winning path, one ruinous path
+    iid = eng.account_risk(nets, capital=50_000.0, n_trades=5, n_seq=20_000, ruin_equity=25_000.0, seed=7)
+    persistent = eng.account_risk(nets, capital=50_000.0, n_trades=5, n_seq=20_000, ruin_equity=25_000.0,
+                                  seed=7, iid_trades=False)
+    assert 0.90 < iid["p_ruin"] < 0.99        # 1 - 0.5^5 = 0.969 independent draws
+    assert 0.45 < persistent["p_ruin"] < 0.55  # one path per sequence -> 50% ruin
+    assert eng.account_risk(nets, capital=50_000.0, n_trades=5, n_seq=20_000, ruin_equity=25_000.0,
+                            seed=7) == iid   # default stays i.i.d.
+
+
+def test_simulate_invariants_both_engines() -> None:
+    import math
+    from simulator.gpu_desk_mc import DeskConfig, DeskEngine, REASON_NAMES
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo, REASON_NAMES as APEX_REASONS
+
+    assert REASON_NAMES == APEX_REASONS
+    trade = dict(spot=25_000.0, strike=25_000.0, option_type="CE", days_to_expiry=2.0,
+                 iv=0.14, daily_vol=0.0075, entry_bar=3, lots=1)
+    desk = DeskEngine(DeskConfig(n_paths=1000, use_cuda_graph=False), device="cpu").simulate(**trade, seed=5)
+    apex = EnhancedAPEXOptionMonteCarlo(APEXConfig(n_paths=1000, use_cuda_graph=False), device="cpu").simulate(
+        **trade, seed=5)
+    for name, res in (("desk", desk), ("apex", apex)):
+        probs = [float(res[f"p_{n}"]) for n in REASON_NAMES]
+        assert all(0.0 <= p <= 1.0 for p in probs), name
+        assert abs(sum(probs) - 1.0) < 1e-5, (name, sum(probs))
+        assert math.isfinite(float(res["expected_value_inr"]))
+        assert float(res["p_partial_booked"]) == 0.0       # lots=1 skips partial booking
+        assert math.isfinite(float(res["entry_delta"])) and math.isfinite(float(res["entry_theta_per_5min"]))
+        assert float(res["entry_premium"]) > 0.0
+
+
+def test_fit_execution_calibrates_engine_slippage_fields() -> None:
+    import numpy as np
+    from simulator.desk_calibrate import fit_execution, fit_stop_slippage, load_fills_csv
+
+    rng = np.random.default_rng(11)
+    n = 3000
+    trigger = np.full(n, 80.0)
+    gap = rng.random(n) < 0.08
+    total = 0.002 + 0.003 + rng.normal(0.0, 0.001, n)            # half-spread 0.2% + exec 0.3%
+    total[gap] = 0.03 + 0.005 + 0.025 + rng.normal(0.0, 0.002, int(gap.sum()))
+    fill = trigger * (1.0 - total)
+    out = fit_execution(trigger, fill, buffer_pct=0.03, half_spread_pct=0.002)
+    assert abs(out["exec_slippage_pct"] - 0.003) < 0.0002
+    assert abs(out["chase_slippage_pct"] - 0.025) < 0.002
+    assert abs(out["p_gap_through"] - 0.08) < 0.02
+    assert out["n_fills"] == n and out["n_gap"] > 0
+    assert fit_stop_slippage(trigger, fill, 0.03, 0.002)["exec_slippage_pct"] == out["exec_slippage_pct"]
+
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "fills.csv"
+        p.write_text("Trigger,Fill,Half_Spread_Pct\n100,99.5,0.002\n100,97.0,0.002\n")
+        loaded = load_fills_csv(str(p))
+        assert len(loaded["trigger"]) == 2 and loaded["half_spread_pct"] == 0.002
+
+
+def test_cuda_graph_seeded_calls_are_reproducible_across_first_and_cached_run() -> None:
+    import torch
+    from simulator.gpu_desk_mc import DeskConfig, DeskEngine
+    from simulator.mcuda import APEXConfig, EnhancedAPEXOptionMonteCarlo
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graph determinism test needs CUDA")
+
+    desk_trade = dict(spot=25_000.0, strike=25_000.0, option_type="CE", days_to_expiry=2.0,
+                      iv=0.16, daily_vol=0.0075, entry_bar=3)
+    de = DeskEngine(DeskConfig(n_paths=2000, use_cuda_graph=True), device="cuda")
+    try:
+        a = de.simulate(**desk_trade, seed=42)
+        b = de.simulate(**desk_trade, seed=42)
+        assert a["graph_mode"] and b["graph_mode"]
+        assert a["expected_value_inr"] == b["expected_value_inr"]
+        assert a["cvar5_inr"] == b["cvar5_inr"]
+        c = de.simulate(**desk_trade, seed=43)
+        assert c["expected_value_inr"] != a["expected_value_inr"]
+        u1 = de.simulate(**desk_trade)
+        u2 = de.simulate(**desk_trade)
+        assert u1["expected_value_inr"] != u2["expected_value_inr"]
+    finally:
+        de.release()
+
+    apex_trade = dict(spot=25_000.0, strike=25_000.0, option_type="CE", days_to_expiry=2.0,
+                      iv=0.14, daily_vol=0.0075, entry_bar=3)
+    mc = EnhancedAPEXOptionMonteCarlo(APEXConfig(n_paths=2000, use_cuda_graph=True), device="cuda")
+    try:
+        x = mc.simulate(**apex_trade, seed=42)
+        y = mc.simulate(**apex_trade, seed=42)
+        assert x["graph_mode"] and y["graph_mode"]
+        assert x["expected_value_inr"] == y["expected_value_inr"]
+        assert mc.simulate(**apex_trade, seed=43)["expected_value_inr"] != x["expected_value_inr"]
+    finally:
+        mc.release()
+
+
 
 
 

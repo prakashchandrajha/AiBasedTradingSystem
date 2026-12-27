@@ -83,9 +83,25 @@ import numpy as np
 import torch
 
 try:
-    from simulator.mcuda import build_session_tau_grid, settle_tau_years_scalar
+    from simulator.mcuda import (
+        _SQRT_2PI,
+        _ncdf,
+        _t_mixer,
+        black76_price_py,
+        build_session_tau_grid,
+        implied_vol_black76,
+        settle_tau_years_scalar,
+    )
 except ImportError:  # pragma: no cover - direct `python gpu_desk_mc.py` inside simulator/
-    from mcuda import build_session_tau_grid, settle_tau_years_scalar
+    from mcuda import (
+        _SQRT_2PI,
+        _ncdf,
+        _t_mixer,
+        black76_price_py,
+        build_session_tau_grid,
+        implied_vol_black76,
+        settle_tau_years_scalar,
+    )
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -94,7 +110,6 @@ BARS_PER_DAY = 75
 BAR_MINUTES = 5
 TRADING_DAYS = 252.0
 CAL_YEAR_MINUTES = 365.0 * 24.0 * 60.0
-_SQRT_2PI = math.sqrt(2.0 * math.pi)
 _NEG = -1.0e9
 _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")   # NumPy 1.x / 2.x
 
@@ -280,6 +295,16 @@ class DeskConfig:
             raise ValueError("vol_persistence in [0,1)")
         if self.wall_vol_damp > 0.45:
             raise ValueError("wall_vol_damp <= 0.45")
+        if not (self.ou_half_life_bars > 0.0):
+            raise ValueError("ou_half_life_bars must be > 0 (use float('inf') to disable)")
+        if not (0.0 < self.partial_fraction < 1.0):
+            raise ValueError("partial_fraction must be in (0,1)")
+        if not (0.0 <= self.jump_p_up <= 1.0):
+            raise ValueError("jump_p_up must be in [0,1]")
+        if not (self.iv_min > 0.0 and self.iv_max > self.iv_min):
+            raise ValueError("need 0 < iv_min < iv_max")
+        if min(self.half_spread_floor_pct, self.exec_slippage_pct, self.chase_slippage_pct) < 0.0:
+            raise ValueError("execution friction parameters must be non-negative")
 
 
 # --------------------------------------------------------------------------- #
@@ -298,34 +323,9 @@ def default_variance_profile() -> np.ndarray:
 
 # --------------------------------------------------------------------------- #
 # Host-side maths (scalars; float64)
+# `_ncdf`, `black76_price_py`, `implied_vol_black76` and `_t_mixer` are imported
+# from simulator.mcuda so both engines share one implementation.
 # --------------------------------------------------------------------------- #
-def _ncdf(x: float) -> float:
-    return 0.5 * math.erfc(-x / math.sqrt(2.0))
-
-
-def black76_price_py(F: float, K: float, tau: float, sigma: float, phi: int, r: float) -> float:
-    vs = sigma * math.sqrt(tau)
-    d1 = (math.log(F / K) + 0.5 * vs * vs) / vs
-    d2 = d1 - vs
-    return math.exp(-r * tau) * phi * (F * _ncdf(phi * d1) - K * _ncdf(phi * d2))
-
-
-def implied_vol_black76(premium: float, F: float, K: float, tau: float, phi: int, r: float,
-                        lo: float = 1e-3, hi: float = 6.0) -> float:
-    intrinsic = math.exp(-r * tau) * max(phi * (F - K), 0.0)
-    if premium < intrinsic - 1e-9:
-        raise ValueError(f"premium {premium} below intrinsic {intrinsic:.2f}")
-    if premium <= black76_price_py(F, K, tau, lo, phi, r):
-        return lo
-    if premium >= black76_price_py(F, K, tau, hi, phi, r):
-        return hi
-    for _ in range(80):
-        mid = 0.5 * (lo + hi)
-        if black76_price_py(F, K, tau, mid, phi, r) < premium:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
 
 
 def truncated_jump_moments(df: float, su: float, sd: float, pu: float, cap: float,
@@ -371,12 +371,6 @@ def prob_from_alpha(alpha: float, horizon_bars: int, entry_bar: int = 0,
     w = default_variance_profile() if variance_profile is None else np.asarray(variance_profile)
     s = np.sqrt(w[entry_bar: entry_bar + max(1, horizon_bars)])
     return NormalDist().cdf(alpha * float(np.sum(s)) / math.sqrt(float(np.sum(s * s))))
-
-
-def _t_mixer(shape: Tuple[int, ...], df: float, device: torch.device) -> torch.Tensor:
-    """sqrt(df/chi2_df): multiply a N(0,1) draw by this to get Student-t(df)."""
-    g = torch._standard_gamma(torch.full(shape, 0.5 * df, device=device, dtype=torch.float32))
-    return torch.rsqrt((2.0 * g / df).clamp_min(1e-12))
 
 
 # --------------------------------------------------------------------------- #
@@ -971,6 +965,8 @@ class DeskEngine:
         cps.copy_(host_cps)
         ent = {"sp": sp, "cps": cps, "graph": None, "out": None}
         if self._use_graph:
+            saved_cpu_rng = torch.get_rng_state()
+            saved_cuda_rng = torch.cuda.get_rng_state(self.device)
             try:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
@@ -979,6 +975,10 @@ class DeskEngine:
                         self._pipeline(sp, cps, entry_bar, K, Nc, walls)
                 torch.cuda.current_stream().wait_stream(side)
                 torch.cuda.synchronize()
+                # Warm-up and capture draw from the global RNG. Restore it so a seeded
+                # call is reproducible whether the graph is new or already cached.
+                torch.set_rng_state(saved_cpu_rng)
+                torch.cuda.set_rng_state(saved_cuda_rng, self.device)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     out = self._pipeline(sp, cps, entry_bar, K, Nc, walls)
@@ -991,6 +991,9 @@ class DeskEngine:
                     torch.cuda.synchronize()
                 except Exception:
                     pass
+            finally:
+                torch.set_rng_state(saved_cpu_rng)
+                torch.cuda.set_rng_state(saved_cuda_rng, self.device)
         if len(self._graphs) >= self._max_graphs:
             if self.is_cuda:
                 torch.cuda.synchronize()                                       # never free an in-flight graph
@@ -1324,11 +1327,15 @@ class DeskEngine:
     # ------------------------------------------------------------ account risk
     def account_risk(self, nets: Sequence[torch.Tensor], *, weights: Optional[Sequence[float]] = None,
                      capital: float = 50_000.0, n_trades: int = 100, n_seq: int = 20_000,
-                     ruin_equity: Optional[float] = None, seed: int = 0) -> Dict[str, float]:
+                     ruin_equity: Optional[float] = None, seed: int = 0,
+                     iid_trades: bool = True) -> Dict[str, float]:
         """Equity-curve Monte Carlo for a fixed-size plan of `n_trades` repeated trades.
         `nets` = one per-path P&L vector per EDGE SCENARIO (e.g. true edge / half edge / no edge);
         the scenario is drawn once per sequence (edge uncertainty is persistent, not per-trade).
-        Ruin = equity touches `ruin_equity` (default 50% of capital)."""
+        Ruin = equity touches `ruin_equity` (default 50% of capital).
+        iid_trades=True draws an independent path for each trade.  iid_trades=False uses ONE
+        path per sequence for every trade (a persistent-regime stress case: the same market path
+        repeats), so serial dependence cannot be hidden by averaging."""
         dev = self.device
         S = torch.stack([n.to(dev, torch.float64) for n in nets])                # [Sc, P]
         w = torch.ones(S.shape[0], dtype=torch.float64, device=dev) if weights is None else \
@@ -1336,7 +1343,10 @@ class DeskEngine:
         gen = torch.Generator(device=dev)
         gen.manual_seed(seed)
         sc = torch.multinomial(w / w.sum(), n_seq, replacement=True, generator=gen)
-        idx = torch.randint(0, S.shape[1], (n_seq, n_trades), device=dev, generator=gen)
+        if iid_trades:
+            idx = torch.randint(0, S.shape[1], (n_seq, n_trades), device=dev, generator=gen)
+        else:
+            idx = torch.randint(0, S.shape[1], (n_seq, 1), device=dev, generator=gen).expand(n_seq, n_trades)
         pnl = S[sc.unsqueeze(1), idx]                                            # [n_seq, n_trades]
         eq = capital + torch.cumsum(pnl, 1)
         eq0 = torch.cat([torch.full((n_seq, 1), capital, dtype=torch.float64, device=dev), eq], 1)

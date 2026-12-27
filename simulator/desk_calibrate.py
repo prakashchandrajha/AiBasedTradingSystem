@@ -468,14 +468,64 @@ def fit_spread(bid: np.ndarray, ask: np.ndarray, tick: float = 0.05) -> Dict[str
             "tick_bound_prediction": tick / (2.0 * 10.0)}
 
 
-def fit_stop_slippage(trigger: np.ndarray, fill: np.ndarray, buffer_pct: float = 0.03) -> Dict[str, float]:
-    """From live SL-L executions: median slippage (bps of trigger) -> exec_slippage_pct; share and mean size of
-    fills beyond the limit buffer -> gap/chase frequency and chase_slippage_pct."""
-    s = (trigger - fill) / trigger
+def fit_execution(trigger: Sequence[float], fill: Sequence[float], buffer_pct: float = 0.03,
+                  half_spread_pct: float = 0.0) -> Dict[str, float]:
+    """Calibrate the engine's execution friction from live SL-L fills.
+
+    Engine convention (DeskEngine._lifecycle): a normal stop fill loses half-spread +
+    exec_slippage_pct relative to the trigger; a jump that trades through the SL-L limit
+    loses an extra chase_slippage_pct.  `buffer_pct` is the limit distance below the trigger
+    (DeskConfig.sll_buffer_pct).  Pass `half_spread_pct` from fit_spread() so spread is not
+    counted twice.  Returns standard errors and the gap-through frequency.
+    """
+    trig = np.asarray(trigger, dtype=float)
+    fil = np.asarray(fill, dtype=float)
+    ok = np.isfinite(trig) & np.isfinite(fil) & (trig > 0.0)
+    trig, fil = trig[ok], fil[ok]
+    if trig.size < 20:
+        raise ValueError("need >= 20 valid (trigger, fill) pairs")
+    s = (trig - fil) / trig
     gap = s > buffer_pct
-    return {"exec_slippage_pct": float(np.median(np.clip(s, 0, None))),
-            "p_gap_through": float(gap.mean()),
-            "chase_slippage_pct": float(np.mean(s[gap] - buffer_pct)) if gap.any() else float("nan")}
+    normal = s[~gap]
+    base_src = normal if normal.size >= 10 else s
+    base_total = float(np.median(base_src))                    # half-spread + exec slippage
+    exec_pct = max(base_total - max(float(half_spread_pct), 0.0), 0.0)
+    exec_se = float(np.std(base_src, ddof=1) / math.sqrt(base_src.size)) if base_src.size > 1 else float("nan")
+    if gap.any():
+        chase = float(np.mean(s[gap]) - buffer_pct - base_total)
+        chase_se = float(np.std(s[gap], ddof=1) / math.sqrt(gap.sum())) if gap.sum() > 1 else float("nan")
+    else:
+        chase = float("nan")
+        chase_se = float("nan")
+    return {"exec_slippage_pct": exec_pct, "exec_slippage_se": exec_se,
+            "chase_slippage_pct": chase, "chase_slippage_se": chase_se,
+            "p_gap_through": float(gap.mean()), "n_fills": int(trig.size), "n_gap": int(gap.sum()),
+            "half_spread_pct": float(half_spread_pct), "mean_total_slippage_pct": float(np.mean(s))}
+
+
+def fit_stop_slippage(trigger: np.ndarray, fill: np.ndarray, buffer_pct: float = 0.03,
+                      half_spread_pct: float = 0.0) -> Dict[str, float]:
+    """Deprecated alias for fit_execution()."""
+    return fit_execution(trigger, fill, buffer_pct=buffer_pct, half_spread_pct=half_spread_pct)
+
+
+def load_fills_csv(path: str) -> Dict[str, object]:
+    """CSV with columns trigger,fill[,half_spread_pct] (case-insensitive)."""
+    with open(path, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows:
+        raise ValueError("empty fills CSV")
+    keys = {k.lower().strip(): k for k in rows[0].keys()}
+    if "trigger" not in keys or "fill" not in keys:
+        raise ValueError("fills CSV needs columns: trigger,fill[,half_spread_pct]")
+    trig = np.array([float(r[keys["trigger"]]) for r in rows], dtype=float)
+    fil = np.array([float(r[keys["fill"]]) for r in rows], dtype=float)
+    hs_vals = []
+    if "half_spread_pct" in keys:
+        hs_vals = [float(r[keys["half_spread_pct"]]) for r in rows
+                   if r[keys["half_spread_pct"]] not in ("", None)]
+    return {"trigger": trig, "fill": fil,
+            "half_spread_pct": float(np.median(hs_vals)) if hs_vals else None}
 
 
 # --------------------------------------------------------------------------- #
@@ -541,12 +591,19 @@ class Calibration:
             L.append("  fitted   " + " ".join(f"{x:7.2f}" for x in t["moments_fit"]))
         if "iv" in r:
             L.append(f"IV                         : skew_beta {r['iv']['skew_beta']:+.2f} (se {r['iv']['se']:.2f}), noise/bar {r['iv']['iv_noise_per_bar']:.4f}")
+        if "execution" in r:
+            ex = r["execution"]
+            L.append(f"execution (SL-L fills)     : exec_slip {ex['exec_slippage_pct']:.4f} +/- {ex['exec_slippage_se']:.4f}, "
+                     f"chase {ex['chase_slippage_pct']:.4f} +/- {ex['chase_slippage_se']:.4f}, "
+                     f"gap share {ex['p_gap_through']:.1%} (n={ex['n_fills']}, gaps={ex['n_gap']})")
         L.append(f"next-day daily_vol (HAR)   : {r['next_dvol']:.4%}   <- pass as daily_vol (not IV-derived)")
         return "\n".join(L)
 
 
 def calibrate_all(data: Intraday, base: Optional[DeskConfig] = None, smm: bool = True, smm_iter: int = 60,
-                  device: str = "cpu", verbose: bool = False) -> Calibration:
+                  device: str = "cpu", verbose: bool = False,
+                  stop_fills: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
+                  half_spread_pct: float = 0.0) -> Calibration:
     base = base or DeskConfig()
     R = data.returns()
     w = fit_variance_profile(R)
@@ -561,6 +618,13 @@ def calibrate_all(data: Intraday, base: Optional[DeskConfig] = None, smm: bool =
                   vol_uncertainty=min(vs["vol_uncertainty"], 0.6),
                   ou_half_life_bars=(ou["half_life_bars"] if ou["t_stat"] < -2.0 else float("inf")),
                   ou_mode="dynamic")                       # fit_ou_vwap estimates reversion to the MOVING VWAP
+    ex: Optional[Dict[str, float]] = None
+    if stop_fills is not None:
+        ex = fit_execution(stop_fills[0], stop_fills[1], buffer_pct=cfg.sll_buffer_pct,
+                           half_spread_pct=half_spread_pct)
+        cfg = replace(cfg, exec_slippage_pct=ex["exec_slippage_pct"],
+                      **({"chase_slippage_pct": max(ex["chase_slippage_pct"], 0.0)}
+                         if math.isfinite(ex["chase_slippage_pct"]) else {}))
     report: Dict[str, object] = {
         "n_days": data.n_days,
         "har_r2": har["r2"],
@@ -573,6 +637,8 @@ def calibrate_all(data: Intraday, base: Optional[DeskConfig] = None, smm: bool =
         **{k: vs[k] for k in ("vol_persistence", "phi_raw", "phi_se", "phi_weight_on_data",
                                "volvol", "volvol_se", "vol_uncertainty", "vol_uncertainty_se")},
     }
+    if ex is not None:
+        report["execution"] = ex
     if smm:
         tl = fit_tails_smm(R, w, har["f_med"], cfg, max_iter=smm_iter, device=device, verbose=verbose)
         cfg = tl["config"]
@@ -797,6 +863,17 @@ def selftest(device: str = "cpu") -> None:
     _ok(ou2["kappa_per_bar"] > 0.004 and ou2["t_stat"] < -3.0,
         f"VWAP reversion detected in OU-on data (half-life 15): kappa {ou2['kappa_per_bar']:+.4f}, t={ou2['t_stat']:+.1f}")
 
+    rng_x = np.random.default_rng(7)
+    n_x = 2000
+    trig_x = np.full(n_x, 100.0)
+    gap_x = rng_x.random(n_x) < 0.10
+    tot_x = 0.002 + 0.003 + rng_x.normal(0.0, 0.001, n_x)
+    tot_x[gap_x] = 0.03 + 0.005 + 0.02 + rng_x.normal(0.0, 0.002, int(gap_x.sum()))
+    ex_x = fit_execution(trig_x, trig_x * (1.0 - tot_x), buffer_pct=0.03, half_spread_pct=0.002)
+    _ok(abs(ex_x["exec_slippage_pct"] - 0.003) < 0.0002 and abs(ex_x["chase_slippage_pct"] - 0.02) < 0.002
+        and abs(ex_x["p_gap_through"] - 0.10) < 0.02,
+        f"execution friction recovered from SL-L fills: exec {ex_x['exec_slippage_pct']:.4f} (truth 0.003), "
+        f"chase {ex_x['chase_slippage_pct']:.4f} (truth 0.020), gap share {ex_x['p_gap_through']:.1%}")
     sk = fit_skew_beta(data.close, data.atm_iv)
     _ok(abs(sk["skew_beta"] + 0.5) < 0.1, f"IV skew beta recovered: {sk['skew_beta']:+.2f} +/- {sk['se']:.2f} (truth -0.50)")
     tod = fit_iv_tod(data.atm_iv)
@@ -867,6 +944,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--csv", help="5-minute OHLCV CSV to calibrate on")
+    ap.add_argument("--fills-csv", help="SL-L fills CSV columns trigger,fill[,half_spread_pct]")
     ap.add_argument("--no-smm", action="store_true")
     ap.add_argument("--save", help="write the calibration to this JSON file")
     ap.add_argument("--device", default=None)
@@ -875,7 +953,14 @@ if __name__ == "__main__":
     if a.selftest or not a.csv:
         selftest(dev if a.device else "cpu")
     else:
-        cal = calibrate_all(load_csv(a.csv), smm=not a.no_smm, device=dev, verbose=True)
+        stop_fills, half_spread = None, 0.0
+        if a.fills_csv:
+            fl = load_fills_csv(a.fills_csv)
+            stop_fills = (fl["trigger"], fl["fill"])
+            if fl["half_spread_pct"] is not None:
+                half_spread = float(fl["half_spread_pct"])
+        cal = calibrate_all(load_csv(a.csv), smm=not a.no_smm, device=dev, verbose=True,
+                            stop_fills=stop_fills, half_spread_pct=half_spread)
         print(cal.summary())
         if a.save:
             cal.save(a.save)

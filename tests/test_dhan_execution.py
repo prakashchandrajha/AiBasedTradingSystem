@@ -482,6 +482,7 @@ def test_dhan_sll_lpp_clamp_retry_and_partial_entry_qty(tmp_path: Path, monkeypa
     assert ent["status"] == "OPENED_TRADE"
     assert ent["quantity"] == 65
     assert ent["exchange_sl_order_id"] == "SL-RETRY"
+    dhan.cancel_order.assert_called_once_with("ORD-P")
     # Both SL-L calls sized to actual filledQty=65 (not 130) and clamped inside LPP around trigger=120.0
     sl1 = dhan.place_order.call_args_list[1].kwargs
     sl2 = dhan.place_order.call_args_list[2].kwargs
@@ -737,6 +738,82 @@ def test_guardian_monitors_resting_dhan_sll_rearm_and_already_traded(
     codes = [a["code"] for a in alerts]
     assert "LIVE_SL_L_REARMED" in codes
     assert codes.count("LIVE_SL_L_UNPROTECTED") >= 2
+
+
+def test_dhan_part_traded_lifecycle_poll_cancel_and_partial_book_already_traded(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    ledger = AIPaperLedger(tmp_path / "pt_life.db")
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+
+    # 1. Poll 1 PART_TRADED (65) -> Poll 2 TRADED (130): completes full 130 without premature cancel
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-UP"}},
+        {"status": "success", "data": {"orderId": "SL-UP"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "PART_TRADED", "averageTradedPrice": 140.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 140.5, "filledQty": 130}},
+    ]
+    ent = broker.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=140.0, sl=120.0, target=190.0, thesis="part traded completes to full",
+        clock=_test_clock(), max_risk=2600.0, ticket=18200.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    assert ent["quantity"] == 130
+    dhan.cancel_order.assert_not_called()
+
+    # 2. Resting SL-L is PART_TRADED (65/130 open); full EXIT cancels remainder & sells only remaining netQty=65
+    t1 = ledger.get_open_trades()[0]
+    dhan.place_order.reset_mock()
+    dhan.cancel_order.reset_mock()
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "PART_TRADED", "averageTradedPrice": 120.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED", "averageTradedPrice": 120.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 119.0, "filledQty": 65}},
+    ]
+    dhan.place_order.side_effect = [{"status": "success", "data": {"orderId": "EX-REM"}}]
+    ex = broker.execute_exit(trade=t1, mark=119.0, action="EXIT", reason="STOP_LOSS_OPT", regime="NORMAL_DAY")
+    assert ex["status"] == "CLOSED"
+    dhan.cancel_order.assert_called_once_with("SL-UP")
+    assert dhan.place_order.call_args_list[0].kwargs["quantity"] == 65
+    assert ledger.get_open_trades() == []
+
+    # 3. PARTIAL_BOOK closes trade cleanly if resting SL-L already TRADED before modify
+    dhan.place_order.reset_mock()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-PB"}},
+        {"status": "success", "data": {"orderId": "SL-PB"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 150.0, "filledQty": 130}},
+    ]
+    ent2 = broker.execute_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=2, lot_size=65,
+        exec_px=150.0, sl=125.0, target=200.0, thesis="partial book sl race test",
+        clock=_test_clock(), max_risk=3250.0, ticket=19500.0,
+    )
+    t2 = ledger.get_open_trades()[0]
+    assert ent2["trade_id"] == t2["trade_id"]
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 130, "productType": "MARGIN"}],
+    }
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 124.5, "filledQty": 130}},
+    ]
+    pb = broker.execute_exit(trade=t2, mark=165.0, action="PARTIAL_BOOK", reason="BOOK_HALF", regime="NORMAL_DAY", exit_lots=1)
+    assert pb["status"] == "CLOSED"
+    assert pb["reason"] == "EXCHANGE_SL_ALREADY_TRADED"
+    assert float(pb["exit_price"]) == 124.5
+    assert ledger.get_open_trades() == []
 
 
 

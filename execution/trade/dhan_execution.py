@@ -22,7 +22,7 @@ from execution.trade.broker_execution import (
 from execution.trade.paper_ledger import AIPaperLedger
 
 
-_DHAN_SUCCESS_STATUSES = {"TRADED", "FILLED", "COMPLETE", "PART_TRADED"}
+_DHAN_SUCCESS_STATUSES = {"TRADED", "FILLED", "COMPLETE"}
 _DHAN_TERMINAL_FAIL_STATUSES = {"REJECTED", "CANCELLED", "EXPIRED"}
 _DHAN_ACTIVE_STATUSES = {"PENDING", "TRANSIT", "PART_TRADED"}
 _MONTH_ABBR = ("", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
@@ -237,7 +237,15 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             except Exception:
                 pass
         info = self._query_order(dhan, order_id, corr_tag)
-        return self._extract_order_status(info), info
+        st = self._extract_order_status(info)
+        if st in _DHAN_ACTIVE_STATUSES:
+            if self.poll_interval_seconds > 0:
+                time.sleep(min(0.1, self.poll_interval_seconds))
+            recheck = self._query_order(dhan, order_id, corr_tag)
+            if recheck:
+                info = recheck
+                st = self._extract_order_status(info)
+        return st, info
 
     def _clamp_dhan_exit_qty(
         self, dhan: Any, sec_id: str, desired_qty: int, expected_side: str = "LONG"
@@ -402,6 +410,16 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                         self._extract_fill_price(info, ref_price),
                         self._extract_filled_qty(info, int(quantity)) or int(quantity),
                     )
+                if st in _DHAN_ACTIVE_STATUSES:
+                    oid = self._extract_order_id(info)
+                    final_st, final_info = self._cancel_and_recheck(dhan, oid, corr_tag, int(quantity))
+                    final_filled = self._extract_filled_qty(final_info, int(quantity))
+                    if final_st in _DHAN_SUCCESS_STATUSES or final_filled > 0:
+                        return (
+                            oid or self._extract_order_id(final_info) or corr_tag,
+                            self._extract_fill_price(final_info, ref_price),
+                            final_filled or int(quantity),
+                        )
                 raise RuntimeError(f"Dhan order rejected for {tradingsymbol}: {resp}")
 
         order_id = self._extract_order_id(resp)
@@ -533,7 +551,7 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         st = self._extract_order_status(post)
         if st in _DHAN_SUCCESS_STATUSES:
             return True, str(sl_order_id), self._extract_fill_price(post, fallback_px)
-        if st in {"PENDING", "TRANSIT"}:
+        if st in _DHAN_ACTIVE_STATUSES:
             if self.poll_interval_seconds > 0:
                 time.sleep(min(0.1, self.poll_interval_seconds))
             post = self._query_order(dhan, sl_order_id, "")
@@ -923,9 +941,11 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
         if is_partial and sl_oid:
             rem_qty = max(0, int(trade["quantity"]) - int(clamped_qty))
             if rem_qty > 0:
-                st_mod, _ = self._modify_catastrophe_sl_l(dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]))
+                st_mod, mod_info = self._modify_catastrophe_sl_l(dhan, str(sl_oid), rem_qty, float(trade["stop_loss"]))
                 if st_mod == "ALREADY_TRADED":
-                    return str(sl_oid), net_mark, None, "EXCHANGE_SL_ALREADY_TRADED"
+                    fill_px = self._extract_fill_price(mod_info or {}, float(trade.get("stop_loss") or net_mark))
+                    self.ledger.update_exchange_sl_order_id(trade_id, None)
+                    return str(sl_oid), round(fill_px, 2), None, "EXCHANGE_SL_ALREADY_TRADED"
                 if st_mod == "MODIFIED":
                     sl_shrunk_to = rem_qty
 
@@ -977,7 +997,8 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                             dhan, str(sl_oid), int(trade["quantity"]), float(res["new_sl"])
                         )
                         if st_mod == "ALREADY_TRADED" and mod_info is not None:
-                            fill_px = self._extract_fill_price(mod_info, float(res["new_sl"]))
+                            fill_px = self._extract_fill_price(mod_info, float(trade.get("stop_loss") or res["new_sl"]))
+                            self.ledger.update_exchange_sl_order_id(trade_id, None)
                             self.ledger.close_trade(trade_id, fill_px, f"LIVE_EXCHANGE_EXIT:{sl_oid}")
                             return {"status": "CLOSED", "venue": "LIVE", "exchange_order_id": sl_oid, "exit_price": fill_px}
                         res["exchange_sl_status"] = st_mod
@@ -1028,6 +1049,19 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
             order_id, fill_net, fill_short, err = self._exit_live_position(
                 dhan, trade, book_lots * lot_size, mark, short_mark, is_partial=True
             )
+            if err == "EXCHANGE_SL_ALREADY_TRADED":
+                closed_res = self.ledger.close_trade(trade_id, fill_net, f"LIVE_EXCHANGE_EXIT:{order_id}")
+                if closed_res:
+                    self.ledger.log_cio_decision(
+                        action="EXIT",
+                        trade_id=trade_id,
+                        underlying=trade["underlying"],
+                        contract=contract,
+                        regime=regime,
+                        reasoning="EXCHANGE_SL_ALREADY_TRADED",
+                        context={**closed_res, "venue": "LIVE", "broker": "dhan", "exchange_order_id": order_id},
+                    )
+                    return {"status": "CLOSED", "venue": "LIVE", "reason": "EXCHANGE_SL_ALREADY_TRADED", "exchange_order_id": order_id, **closed_res}
             if err:
                 return {"status": "LIVE_PARTIAL_REJECTED", "venue": "LIVE", "error": err}
             res = self.ledger.partial_close_trade(

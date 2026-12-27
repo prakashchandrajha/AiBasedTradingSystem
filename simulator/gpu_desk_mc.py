@@ -467,6 +467,34 @@ class DeskEngine:
         self._tod = torch.tensor(t, dtype=torch.float32, device=self.device)
         self._graphs.clear()
 
+    def _clear_graphs(self) -> None:
+        if self._graphs and self.is_cuda:
+            torch.cuda.synchronize()
+        self._graphs.clear()
+
+    def release(self) -> None:
+        """Synchronizes CUDA and drops captured graph pools / staging buffers."""
+        try:
+            self._clear_graphs()
+        except Exception:
+            self._graphs.clear()
+        if hasattr(self, "_debug"):
+            self._debug.clear()
+        if hasattr(self, "_host_cps"):
+            self._host_cps.clear()
+        if self.is_cuda:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:  # pragma: no cover - defensive destructor
+        try:
+            if getattr(self, "_graphs", None):
+                self._graphs.clear()
+        except Exception:
+            pass
+
     # ------------------------------------------------------------ spot stage
     @torch.no_grad()
     def _spot_stage(self, sp: torch.Tensor, entry_bar: int, K: int,

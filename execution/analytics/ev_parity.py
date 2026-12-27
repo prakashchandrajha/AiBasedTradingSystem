@@ -92,6 +92,7 @@ def _mcuda_ev(
     except Exception as exc:  # pragma: no cover - environment dependent
         print(f"  [skip] mcuda unavailable: {exc}")
         return None
+    eng = None
     try:
         z_kw: Dict[str, Any] = {}
         if zero_ou_trend:
@@ -110,18 +111,21 @@ def _mcuda_ev(
         else:
             eng = EnhancedAPEXOptionMonteCarlo(APEXConfig(executor_poll_seconds=float(poll_seconds), **z_kw))
         res = eng.simulate(seed=7, **trade)
+        return {
+            "ev_inr": float(res.get("expected_value_inr", 0.0)),
+            "p_stop": float(res.get("p_loss_hard_stop", 0.0)),
+            "p_target": float(res.get("p_win_target", 0.0)),
+            "p_scratch": float(res.get("p_breakeven_scratch", 0.0)),
+            "p_wick_stop": float(res.get("p_intrabar_wick_stop", 0.0)),
+            "cvar5": float(res.get("cvar5_inr", 0.0)),
+            "ms": float(res.get("gpu_execution_ms", res.get("wall_ms", 0.0)) or 0.0),
+        }
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] mcuda simulate failed: {exc}")
         return None
-    return {
-        "ev_inr": float(res.get("expected_value_inr", 0.0)),
-        "p_stop": float(res.get("p_loss_hard_stop", 0.0)),
-        "p_target": float(res.get("p_win_target", 0.0)),
-        "p_scratch": float(res.get("p_breakeven_scratch", 0.0)),
-        "p_wick_stop": float(res.get("p_intrabar_wick_stop", 0.0)),
-        "cvar5": float(res.get("cvar5_inr", 0.0)),
-        "ms": float(res.get("gpu_execution_ms", res.get("wall_ms", 0.0)) or 0.0),
-    }
+    finally:
+        if eng is not None and hasattr(eng, "release"):
+            eng.release()
 
 
 def _reference_ev(
@@ -134,6 +138,7 @@ def _reference_ev(
 ) -> Optional[Dict[str, Any]]:
     """Runs the fine-grid reference engine at an explicit monitoring resolution."""
     try:
+        import gc
         import json
         import torch
         from simulator.gpu_desk_mc import DeskConfig, DeskEngine
@@ -144,6 +149,8 @@ def _reference_ev(
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     chunk = max(2_000, min(10_000, paths))
+    reps = max(1, paths // chunk)
+    eng = None
     try:
         z_dkw: Dict[str, Any] = {}
         if zero_ou_trend:
@@ -152,6 +159,8 @@ def _reference_ev(
                 "p_trend_day": 0.0,
                 "trend_drift_sigma": 0.0,
             }
+        # Capture CUDA graphs only when replay count justifies the private graph mempool overhead.
+        use_graph = bool(reps > 3)
         vp = None
         if calib_path:
             raw = json.loads(Path(calib_path).read_text(encoding="utf-8"))
@@ -159,36 +168,49 @@ def _reference_ev(
             d_kw = {k: src[k] for k in DeskConfig.__dataclass_fields__ if k in src and src[k] is not None}
             if d_kw.get("ou_half_life_bars") == "inf":
                 d_kw["ou_half_life_bars"] = float("inf")
-            d_kw.update({"n_paths": chunk, "monitoring": monitoring, "substeps": substeps, **z_dkw})
+            d_kw.update({"n_paths": chunk, "monitoring": monitoring, "substeps": substeps, "use_cuda_graph": use_graph, **z_dkw})
             dcfg = DeskConfig(**d_kw)
             vp = variance_profile_from_calibration_file(calib_path, n_bars=75)
         else:
-            dcfg = DeskConfig(n_paths=chunk, monitoring=monitoring, substeps=substeps, **z_dkw)
+            dcfg = DeskConfig(
+                n_paths=chunk, monitoring=monitoring, substeps=substeps, use_cuda_graph=use_graph, **z_dkw
+            )
         eng = DeskEngine(dcfg, device=dev, variance_profile=vp)
     except Exception as exc:  # pragma: no cover
         print(f"  [skip] reference engine init failed: {exc}")
+        if eng is not None and hasattr(eng, "release"):
+            eng.release()
         return None
 
-    reps = max(1, paths // chunk)
-    keys = ("expected_value_inr", "p_hard_stop", "p_target", "p_be_ratchet", "p_trail_stop", "p_wick_stop")
-    acc = {k: 0.0 for k in keys}
-    for i in range(reps):
-        try:
-            r = eng.simulate(seed=100 + i, **trade)
-        except Exception as exc:  # pragma: no cover
-            print(f"  [skip] reference simulate failed: {exc}")
-            return None
-        for k in keys:
-            acc[k] += r[k] / reps
-    return {
-        "ev_inr": acc["expected_value_inr"],
-        "p_stop": acc["p_hard_stop"],
-        "p_target": acc["p_target"],
-        "p_scratch": acc["p_be_ratchet"] + acc["p_trail_stop"],
-        "p_wick_stop": acc["p_wick_stop"],
-        "cvar5": float("nan"),
-        "ms": 0.0,
-    }
+    try:
+        keys = ("expected_value_inr", "p_hard_stop", "p_target", "p_be_ratchet", "p_trail_stop", "p_wick_stop")
+        acc = {k: 0.0 for k in keys}
+        for i in range(reps):
+            try:
+                r = eng.simulate(seed=100 + i, **trade)
+            except Exception as exc:  # pragma: no cover
+                print(f"  [skip] reference simulate failed: {exc}")
+                return None
+            for k in keys:
+                acc[k] += r[k] / reps
+        return {
+            "ev_inr": acc["expected_value_inr"],
+            "p_stop": acc["p_hard_stop"],
+            "p_target": acc["p_target"],
+            "p_scratch": acc["p_be_ratchet"] + acc["p_trail_stop"],
+            "p_wick_stop": acc["p_wick_stop"],
+            "cvar5": float("nan"),
+            "ms": 0.0,
+        }
+    finally:
+        eng.release()
+        del eng
+        gc.collect()
+        if dev == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def _verdict(gap_inr: float, friction_inr: float) -> Tuple[str, str]:

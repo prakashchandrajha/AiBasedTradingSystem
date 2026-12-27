@@ -738,6 +738,27 @@ class EnhancedAPEXOptionMonteCarlo:
             torch.cuda.synchronize()
         self._graphs.clear()
 
+    def release(self) -> None:
+        """Synchronizes CUDA and drops captured graph pools / host staging buffers."""
+        try:
+            self._clear_graphs()
+        except Exception:
+            self._graphs.clear()
+        if hasattr(self, "_host_prm"):
+            self._host_prm = None
+        if self.is_cuda:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:  # pragma: no cover - defensive destructor
+        try:
+            if getattr(self, "_graphs", None):
+                self._graphs.clear()
+        except Exception:
+            pass
+
     # -------------------------------------------------------- Black-76 + SVI
     @torch.no_grad()
     def _price_b76(

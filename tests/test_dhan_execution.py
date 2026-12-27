@@ -1013,6 +1013,55 @@ def test_dhan_monitor_resting_sl_l_post_restart_lpp_sync(
     assert "LPP_SYNC" in alerts_p.read_text(encoding="utf-8")
 
 
+def test_dhan_monitor_resting_sl_l_skips_rearm_when_closed_or_zero_netqty(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "ORD-RACE"}},
+        {"status": "success", "data": {"orderId": "SL-RACE-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED"}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED"}},
+    ]
+
+    ledger = AIPaperLedger(tmp_path / "race_rearm.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=3, poll_interval_seconds=0.0
+    )
+    broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=80.0,
+        target=140.0,
+        thesis="Concurrent exit vs Guardian SL-L rearm guard",
+        clock=_test_clock(),
+        max_risk=1300.0,
+        ticket=6500.0,
+    )
+    stale_trade_snapshot = dict(ledger.get_open_trades()[0])
+
+    # Case 1: Dhan position netQty is already 0 (concurrent exit in flight) -> must NOT place orphan SELL SL-L
+    dhan.get_positions.return_value = {"status": "success", "data": []}
+    assert broker.monitor_resting_sl_l(stale_trade_snapshot, current_mark=115.0, regime="NORMAL_DAY") is None
+    assert dhan.place_order.call_count == 2
+
+    # Case 2: Ledger already closed by UI/MCP while Guardian holds stale snapshot -> must NOT place orphan SELL SL-L
+    ledger.close_trade(int(stale_trade_snapshot["trade_id"]), 115.0, "OWNER_UI_BOOK_PROFIT")
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+    assert broker.monitor_resting_sl_l(stale_trade_snapshot, current_mark=115.0, regime="NORMAL_DAY") is None
+    assert dhan.place_order.call_count == 2
+
+
+
 
 
 

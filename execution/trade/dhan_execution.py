@@ -847,8 +847,18 @@ class LiveDhanExecutionBroker(BaseExecutionBroker):
                         return {"status": "ALREADY_TRADED", "trade_id": tid, "order_id": sl_oid, "exit_result": ex_res}
             return None
 
-        # Resting SL-L died on exchange (e.g. post-gap LPP band rejection or expiry). Re-arm if still open above SL.
+        # Resting SL-L died on exchange (e.g. post-gap LPP band rejection or expiry). Re-arm ONLY if still open with this sl_oid and broker long qty > 0.
         self._clear_sl_tracking(sl_oid)
+        open_now = next((t for t in self.ledger.get_open_trades() if int(t["trade_id"]) == tid), None)
+        if not open_now or str(open_now.get("exchange_sl_order_id") or "").strip() != sl_oid:
+            return None
+        try:
+            sec_long, _ = self.dhan_feed.resolve_contract(contract)
+            if sec_long and self._clamp_dhan_exit_qty(dhan, sec_long, qty, expected_side="LONG") <= 0:
+                self.ledger.update_exchange_sl_order_id(tid, None)
+                return None
+        except Exception:
+            pass
         new_oid = self._place_catastrophe_sl_l(dhan, contract, qty, sl_px, ref_30s=ref_px)
         self.ledger.update_exchange_sl_order_id(tid, new_oid)
         if new_oid:

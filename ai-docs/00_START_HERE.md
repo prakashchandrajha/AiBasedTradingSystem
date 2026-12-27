@@ -82,7 +82,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | `inspect_symbol` | Full chain, walls, GEX, friction, MC proxy for one symbol (inherits cached `macro_flow_ctx`) | Medium | Deep audit of one candidate |
 | `query_screener` | Screener cache, company page or screen | Medium | Fundamental context |
 | Web search (your own tool) | Forex Factory, Moneycontrol, StockEdge FII/DII, news, global cues | — | The reason half of the money-flow call; see `AGENT_DO_THIS.md` §2A |
-| `audit_sl_sizing` | ATR-synced option SL, `₹2,500` risk cap, spread alternative | Light | Before every entry |
+| `audit_sl_sizing` | ATR-synced option SL, `₹1,650` single-trade risk cap (`₹2,500` daily limit), spread alternative | Light | Before every entry |
 | `authorize_entry` | The only entry path: every gate, routing, and optional atomic `arm_exit` exit plan | Medium | A ready entry |
 | `arm_trigger` | Persistent spot barrier (`confirm_polls`, optional `max_2m_rank`, `reclaim_from_spot`) that fires `authorize_entry` | Light | Waiting for a level |
 | `cancel_trigger` | Cancels armed triggers | Light | 14:40, or a regime flip |

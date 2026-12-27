@@ -29,17 +29,17 @@ external_cio_authority:
   exchange_product: "NRML" # "NRML" (identical SEBI peak margin for buyers + full hedge margin + avoids 15:20 MIS auto-square-off fee) | "MIS"
   operating_principle: "The system supplies evidence and rejects unsafe requests; the external CIO decides entry, hold, trail, partial book, and exit."
 
-macro_the_6_generals: # legacy name: the executed set is 8 names == 49.65% of NIFTY 50 weight
-  description: "Mirror of trader_cockpit.generals_weights (the executed source). 8 constituents = 49.65% of NIFTY 50 index."
+macro_the_6_generals: # legacy name: the executed set is 8 names == 48.95% of NIFTY 50 weight (Nov 30, 2026 NSE factsheet)
+  description: "Mirror of trader_cockpit.generals_weights (the executed source). 8 constituents = 48.95% of NIFTY 50 index."
   constituents: # percent of NIFTY 50 weight, identical to trader_cockpit.generals_weights
-    HDFCBANK: 11.54
-    RELIANCE: 9.12
-    ICICIBANK: 7.91
-    INFY: 5.82
-    TCS: 3.98
-    BHARTIARTL: 3.85
-    ITC: 3.78
-    LT: 3.65
+    HDFCBANK: 11.09
+    ICICIBANK: 9.99
+    RELIANCE: 7.65
+    BHARTIARTL: 5.40
+    LT: 4.07
+    SBIN: 3.98
+    INFY: 3.46
+    AXISBANK: 3.31
   thresholds:
     green_light_score: 0.35 # weighted_avg_chg_pct >= +0.35 AND >= 5 of 8 above VWAP -> STRONG_INSTITUTIONAL_BULLISH
     red_light_score: -0.35  # weighted_avg_chg_pct <= -0.35 AND <= 3 of 8 above VWAP -> STRONG_INSTITUTIONAL_BEARISH
@@ -81,8 +81,8 @@ position_sizing_and_risk:
   price_source_max_skew_pct: 0.05 # Kite vs NSE/Telemetry spot disagreement beyond this % = PRICE_SOURCE_DISAGREEMENT (no trade); Kite stays the executable authority
   max_spread_net_debit_inr: 15000.0 # Capped debit for spreads inside 20k capital
   reserve_dry_powder_inr: 0.0 # Up to 100% allowed per owner instruction
-  max_concurrent_positions: 2 # Bounded to match ₹20k capital
-  max_single_trade_risk_inr: 2500.0 # Owner-approved max risk per trade
+  max_concurrent_positions: 1 # Single focused position on ₹20k capital / ₹10k usable bankroll above 1-lot floor
+  max_single_trade_risk_inr: 1650.0 # 66% of daily halt: fits 1-lot NIFTY ATM 15m ATR stops while preventing 1-trade halt breach
   low_premium_hard_block: false # Shadow warning only until owner approves hard-blocking
   heuristic_flow_drift_enabled: false # Keep MC alpha_drift=0.0 until flow_predictor clears P0.4 (>=20 OOS days)
   low_premium_index_floor_inr: 25.0 # Index option floor for friction-drag warning/block

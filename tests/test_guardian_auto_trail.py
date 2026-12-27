@@ -129,6 +129,7 @@ def test_guardian_missing_quote_uses_last_known_mark_at_eod(
         get_trading_policy(),
         demat_budget_inr=25000.0,
         max_position_deployment_inr=25000.0,
+        max_single_trade_risk_inr=2500.0,
         guardian_auto_trail_enabled=False,
     )
     cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)

@@ -314,9 +314,14 @@ def _make_test_cockpit(
     feed: Optional[_FakeFeed] = None,
     policy: Optional[TradingPolicy] = None,
 ) -> TraderCockpit:
-    # The harness enables spread entries so the spread paths stay exercised. The default-off
-    # behaviour is proven separately against the real strategy.yaml policy.
-    pol = policy or dataclasses.replace(get_trading_policy(), spread_entry_enabled=True)
+    # The harness enables spread entries and 2-lot test capacity so multi-lot spread/collision paths
+    # stay exercised independently of live strategy.yaml survival tightening.
+    pol = policy or dataclasses.replace(
+        get_trading_policy(),
+        spread_entry_enabled=True,
+        max_concurrent_positions=2,
+        max_single_trade_risk_inr=2500.0,
+    )
     fd = feed or _FakeFeed()
     br = bridge or _FakeBridge()
     led = AIPaperLedger(db_path=tmp_path / "test_ledger.db")
@@ -864,7 +869,7 @@ def test_live_broker_buys_ce_pe_and_briefing_surfaces_telemetry_macro_and_nse_qu
     cockpit.broker = live_broker
     cockpit.ledger = led
 
-    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=34.0)
+    ent = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=36.0)
     assert ent["status"] == "OPENED_TRADE"
     assert ent["venue"] == "LIVE"
     assert placed_orders[0]["transaction_type"] == "BUY"
@@ -2168,7 +2173,7 @@ def test_spread_entries_are_blocked_by_default_and_flagged_off(
         direction="CE",
         contract="RELIANCE26DEC1300CE",
         lots=1,
-        stop_loss_option=34.0,
+        stop_loss_option=36.0,
         thesis=VALID_THESIS,
     )
     assert single["status"] == "OPENED_TRADE"

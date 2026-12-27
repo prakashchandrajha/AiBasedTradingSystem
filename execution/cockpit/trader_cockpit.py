@@ -2468,19 +2468,19 @@ class TraderCockpit:
         universe = self.feed.get_full_fno_universe(include_indices=False)
         breadth = self.feed.fetch_live_market_breadth(universe) if universe else {"status": "NO_UNIVERSE", "stock_moves": []}
 
-        # 6 Generals Composite (commands ~42% of NIFTY weight)
+        # 8 Generals Composite (commands 48.95% of NIFTY 50 weight, Nov 30 2026 factsheet)
         moves = list(breadth.get("stock_moves") or [])
         by_sym = {str(m["symbol"]).upper(): m for m in moves}
 
         generals_weights = {
-            "HDFCBANK": 11.54,
-            "RELIANCE": 9.12,
-            "ICICIBANK": 7.91,
-            "INFY": 5.82,
-            "TCS": 3.98,
-            "BHARTIARTL": 3.85,
-            "ITC": 3.78,
-            "LT": 3.65,
+            "HDFCBANK": 11.09,
+            "ICICIBANK": 9.99,
+            "RELIANCE": 7.65,
+            "BHARTIARTL": 5.40,
+            "LT": 4.07,
+            "SBIN": 3.98,
+            "INFY": 3.46,
+            "AXISBANK": 3.31,
         }
         gen_tot_wt = 0.0
         gen_w_chg = 0.0

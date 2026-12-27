@@ -583,7 +583,8 @@ def test_dhan_session_retry_on_invalid_token_fundlimit_and_holiday_dte(
 
     pol = get_trading_policy()
     assert pol.demat_budget_inr == 20000.0
-    assert pol.max_single_trade_risk_inr == 2500.0
+    assert pol.max_concurrent_positions == 1
+    assert pol.max_single_trade_risk_inr == 1650.0
     assert pol.live_broker == "dhan"
     assert pol.guardian_auto_trail_enabled is True
 

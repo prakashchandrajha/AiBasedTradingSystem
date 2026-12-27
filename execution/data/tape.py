@@ -210,7 +210,7 @@ class TapeRecorder:
             return False
 
     def record_snapshot(self, snap: Any, ts: Optional[float] = None) -> bool:
-        """Convenience: record a LiveMarketSnapshot (spot + nearest ATM quote)."""
+        """Convenience: record a LiveMarketSnapshot (spot + nearest ATM quote + ATM IV/parity)."""
         try:
             t = float(ts if ts is not None else getattr(snap, "fetched_at", time.time()))
             bid5 = sum(q for _, q in (getattr(snap, "spot_bid_depth", None) or []))
@@ -221,6 +221,91 @@ class TapeRecorder:
             if chain and spot > 0:
                 atm = min(chain, key=lambda s: abs(float(s.strike) - spot))
             l1_book = str(getattr(snap, "l1_source", "spot") or "spot")
+            atm_iv: Optional[float] = None
+            extra_payload: Dict[str, Any] = {}
+            if l1_book != "spot":
+                extra_payload["l1"] = l1_book
+            if atm is not None:
+                c_iv = float(getattr(atm, "call_iv", 0.0) or 0.0)
+                p_iv = float(getattr(atm, "put_iv", 0.0) or 0.0)
+                if c_iv > 1.5:
+                    c_iv /= 100.0
+                if p_iv > 1.5:
+                    p_iv /= 100.0
+                ivs = [v for v in (c_iv, p_iv) if 0.02 <= v <= 3.0]
+                eff_dte = 1.0
+                try:
+                    from execution.analytics.greeks_gex import effective_dte_days
+                    from execution.core import trading_calendar as _tc
+
+                    dt_ist = datetime.fromtimestamp(t, tz=IST) if IST else datetime.fromtimestamp(t)
+                    dt_day = dt_ist.date()
+                    exp_str = str(getattr(snap, "expiry", "") or "").strip()
+                    t_days: Optional[int] = None
+                    if exp_str:
+                        try:
+                            exp_d = _date.fromisoformat(exp_str[:10])
+                            if exp_d <= dt_day:
+                                t_days = 0
+                            else:
+                                cal_holidays = getattr(self, "_cal_holidays", None)
+                                if cal_holidays is None:
+                                    try:
+                                        cal_holidays = _tc.holidays()
+                                    except Exception:
+                                        cal_holidays = frozenset()
+                                    self._cal_holidays = cal_holidays
+                                t_days = 0
+                                cur = dt_day + timedelta(days=1)
+                                while cur <= exp_d:
+                                    if cur.weekday() < 5 and cur not in cal_holidays:
+                                        t_days += 1
+                                    cur += timedelta(days=1)
+                        except ValueError:
+                            t_days = None
+                    eff_dte = float(effective_dte_days(t_days, now_ist=dt_ist))
+                except Exception:
+                    eff_dte = 1.0
+                if not ivs and spot > 0:
+                    try:
+                        from execution.analytics.greeks_gex import FrontierAnalyticsEngine
+
+                        c_px = float(getattr(atm, "call_ltp", 0.0) or 0.0)
+                        if c_px <= 0.0:
+                            cb, ca = float(getattr(atm, "call_bid", 0.0) or 0.0), float(getattr(atm, "call_ask", 0.0) or 0.0)
+                            if cb > 0 and ca > 0:
+                                c_px = 0.5 * (cb + ca)
+                        if c_px > 0.0:
+                            solved = FrontierAnalyticsEngine.solve_effective_iv(
+                                market_price=c_px,
+                                spot=spot,
+                                strike=float(atm.strike),
+                                dte=eff_dte,
+                                option_type="CE",
+                                default_iv=0.0,
+                            )
+                            if 0.02 <= solved <= 3.0:
+                                ivs = [solved]
+                    except Exception:
+                        pass
+                if ivs:
+                    atm_iv = round(sum(ivs) / len(ivs), 4)
+                c_b = float(getattr(atm, "call_bid", 0.0) or 0.0)
+                c_a = float(getattr(atm, "call_ask", 0.0) or 0.0)
+                p_b = float(getattr(atm, "put_bid", 0.0) or 0.0)
+                p_a = float(getattr(atm, "put_ask", 0.0) or 0.0)
+                c_mid = 0.5 * (c_b + c_a) if (c_b > 0 and c_a > 0) else float(getattr(atm, "call_ltp", 0.0) or 0.0)
+                p_mid = 0.5 * (p_b + p_a) if (p_b > 0 and p_a > 0) else float(getattr(atm, "put_ltp", 0.0) or 0.0)
+                if c_mid > 0 and p_mid > 0:
+                    extra_payload["f_syn"] = round(
+                        float(atm.strike) + math.exp(0.053 * max(0.0, eff_dte) / 365.0) * (c_mid - p_mid),
+                        2,
+                    )
+                if ivs and c_iv > 0:
+                    extra_payload["atm_call_iv"] = round(c_iv, 4)
+                if ivs and p_iv > 0:
+                    extra_payload["atm_put_iv"] = round(p_iv, 4)
+
             return self.tick(
                 getattr(snap, "symbol", "?"),
                 t,
@@ -236,13 +321,12 @@ class TapeRecorder:
                 buy_qty=int(getattr(snap, "spot_buy_qty", 0) or 0) or None,
                 sell_qty=int(getattr(snap, "spot_sell_qty", 0) or 0) or None,
                 atm_strike=float(atm.strike) if atm else None,
+                atm_iv=atm_iv,
                 # Tag the book only when it is NOT the index spot book: the spot book has no
                 # traded size, so an index row's imbalance is measured on NIFTY-FUT instead.
                 # NULL means the spot book (or a row written before 2026-12-05), and a stock
                 # row keeps the `{"opt": ...}` tag `guardian._record_tape` already put there.
-                extra_json=(
-                    json.dumps({"l1": l1_book}) if l1_book != "spot" else None
-                ),
+                extra_json=(json.dumps(extra_payload) if extra_payload else None),
             )
         except Exception:
             self.errors += 1

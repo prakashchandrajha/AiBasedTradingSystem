@@ -446,8 +446,15 @@ def _record_tape(
                 ):
                     if depth_entry.get(k) is not None:
                         extra_payload[k] = depth_entry[k]
-                if d20.get("l2_imb_20") is not None:
-                    extra_payload["l2_imb_20"] = d20["l2_imb_20"]
+                for dk, ek in (
+                    ("l2_imb_20", "l2_imb_20"),
+                    ("best_bid", "fut_best_bid"),
+                    ("best_ask", "fut_best_ask"),
+                    ("bid_qty20", "bid_qty20"),
+                    ("ask_qty20", "ask_qty20"),
+                ):
+                    if d20.get(dk) is not None:
+                        extra_payload[ek] = d20[dk]
             extra = json.dumps(extra_payload) if extra_payload else None
             with _TAPE_LOCK:
                 tape.tick(

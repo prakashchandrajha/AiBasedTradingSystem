@@ -2993,3 +2993,178 @@ def test_ema_pullback_rescues_afternoon_trend_continuation_without_allowing_blow
     assert setup["setup_type"] == "EMA_PULLBACK"
 
 
+def test_tape_records_atm_iv_parity_and_depth_midquote(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sqlite3
+    import execution.data.tape as tape_mod
+    from execution.analytics.options_analytics import OptionStrikeData as TOptionStrikeData
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    ts0 = datetime(2026, 12, 24, 10, 30, tzinfo=IST).timestamp()
+
+    # 1. Spot snapshot with ATM call/put IV & bids/asks persists atm_iv & f_syn parity
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_iv", flush_every=1)
+    snap_with_iv = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25505.0,
+        vwap_live=25495.0,
+        prev_close=25400.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=[
+            TOptionStrikeData(
+                strike=25500.0,
+                call_oi=500_000,
+                put_oi=600_000,
+                call_ltp=111.0,
+                put_ltp=100.0,
+                call_bid=110.0,
+                call_ask=112.0,
+                put_bid=99.0,
+                put_ask=101.0,
+                call_iv=0.145,
+                put_iv=0.155,
+            )
+        ],
+        contract_map={},
+        price_history=[25500.0],
+        volume_history=[100],
+        fetched_at=ts0,
+        l1_source="spot",
+    )
+    assert rec.record_snapshot(snap_with_iv, ts0) is True
+    # Kite-like snapshot with call_iv=0 still recovers atm_iv via BSM fallback
+    snap_no_iv = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25505.0,
+        vwap_live=25495.0,
+        prev_close=25400.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=[
+            TOptionStrikeData(
+                strike=25500.0,
+                call_ltp=111.0,
+                put_ltp=100.0,
+                call_bid=110.0,
+                call_ask=112.0,
+                put_bid=99.0,
+                put_ask=101.0,
+            )
+        ],
+        contract_map={},
+        price_history=[25500.0],
+        volume_history=[100],
+        fetched_at=ts0 + 4.0,
+        l1_source="spot",
+    )
+    assert rec.record_snapshot(snap_no_iv, ts0 + 4.0) is True
+    rec.close()
+
+    conn = sqlite3.connect(str(tmp_path / "tape_iv" / "tape_2026-12-24.db"))
+    rows = conn.execute("SELECT atm_strike, atm_iv, extra_json FROM ticks ORDER BY ts").fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert rows[0][0] == 25500.0 and float(rows[0][1]) == pytest.approx(0.15, abs=1e-4)
+    ex0 = json.loads(rows[0][2])
+    assert ex0["f_syn"] == 25511.0
+    assert rows[1][1] is not None and 0.05 <= float(rows[1][1]) <= 0.50
+
+    # 2. guardian._record_tape includes 20-depth futures best_bid/ask & qty20 alongside spot
+    dstream_p = tmp_path / "dhan_depth_stream.json"
+    dstream_p.write_text(
+        json.dumps(
+            {
+                "updated_ts": ts0,
+                "symbols": {
+                    "NIFTY": {
+                        "ts": ts0,
+                        "dhan_fut_depth_imb": 0.25,
+                        "cks_ofi_norm": 0.31,
+                        "pulled_bid_ratio": 0.10,
+                        "pulled_ask_ratio": 0.40,
+                        "iceberg_reload_score": 1.8,
+                        "depth_20": {
+                            "bid_qty5": 1200,
+                            "ask_qty5": 900,
+                            "bid_qty20": 5200,
+                            "ask_qty20": 4100,
+                            "best_bid": 25580.0,
+                            "best_ask": 25581.5,
+                            "l2_imb_5": 0.143,
+                            "l2_imb_20": 0.118,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec2 = tape_mod.TapeRecorder(tmp_path / "tape_d20", flush_every=1)
+    guardian._record_tape(rec2, [], {}, {"NIFTY": 25505.0}, ts0, depth_stream_path=dstream_p)
+    rec2.close()
+    conn2 = sqlite3.connect(str(tmp_path / "tape_d20" / "tape_2026-12-24.db"))
+    drow = conn2.execute("SELECT l1_imb, extra_json FROM ticks WHERE symbol='NIFTY'").fetchone()
+    conn2.close()
+    ex2 = json.loads(drow[1])
+    assert float(drow[0]) == pytest.approx(0.25)
+    assert ex2["fut_best_bid"] == 25580.0
+    assert ex2["fut_best_ask"] == 25581.5
+    assert ex2["bid_qty20"] == 5200 and ex2["ask_qty20"] == 4100
+
+
+def test_tape_records_0dte_morning_iv_without_spike(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sqlite3
+    import execution.data.tape as tape_mod
+    from execution.analytics.options_analytics import OptionStrikeData as TOptionStrikeData
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    ts_0dte = datetime(2026, 12, 29, 9, 30, tzinfo=IST).timestamp()
+    rec = tape_mod.TapeRecorder(tmp_path / "tape_0dte", flush_every=1)
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25500.0,
+        vwap_live=25495.0,
+        prev_close=25450.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-29",
+        chain=[
+            TOptionStrikeData(
+                strike=25500.0,
+                call_oi=500_000,
+                put_oi=500_000,
+                call_ltp=73.0,
+                put_ltp=70.0,
+                call_iv=0.0,
+                put_iv=0.0,
+            )
+        ],
+        contract_map={},
+        price_history=[25500.0],
+        volume_history=[100],
+        fetched_at=ts_0dte,
+        l1_source="spot",
+    )
+    assert rec.record_snapshot(snap, ts_0dte) is True
+    rec.close()
+    conn = sqlite3.connect(str(tmp_path / "tape_0dte" / "tape_2026-12-29.db"))
+    row = conn.execute("SELECT atm_iv, extra_json FROM ticks WHERE symbol='NIFTY'").fetchone()
+    conn.close()
+    assert row is not None
+    # On 0-DTE at 09:30 IST (eff_dte=0.96), ₹73 ATM call solves ~13.6% IV, NOT ~60% from broken 0.05-DTE clamp
+    assert 0.10 <= float(row[0]) <= 0.20
+    extra = json.loads(row[1])
+    assert extra["f_syn"] == pytest.approx(25503.0)
+
+
+
+

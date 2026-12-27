@@ -11,6 +11,7 @@ Design:
 """
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -50,6 +51,7 @@ from execution.trade.broker_execution import (  # noqa: E402
     parse_option_strike,
     resolve_trade_mark_from_quotes,
     round_nse_tick,
+    trade_action_lock,
 )
 from execution.analytics.greeks_gex import (  # noqa: E402
     FrontierAnalyticsEngine,
@@ -950,6 +952,7 @@ class TraderCockpit:
         dhan_feed: Optional[DhanFeed] = None,
     ) -> None:
         self._explicit_policy = policy is not None
+        self._explicit_broker = broker is not None
         self.policy = policy or get_trading_policy()
         self.bridge = bridge or LocalTelemetryBridge()
         self.ledger = ledger or AIPaperLedger()
@@ -975,6 +978,7 @@ class TraderCockpit:
         self._mc_engines_by_horizon: Dict[Tuple[int, int], Any] = {}
         self._mc_engine_attempted = False
         self._mc_lock = threading.RLock()
+        self._entry_lock = threading.RLock()
         self._last_briefing_snapshots: Dict[str, LiveMarketSnapshot] = {}
         self.now_fn = now_fn
 
@@ -991,6 +995,117 @@ class TraderCockpit:
         """
         now = self._current_ist() or datetime.now(timezone.utc).astimezone(IST)
         return now.astimezone(IST).date().isoformat()
+
+    def _sync_policy_and_broker(self) -> None:
+        """Refreshes policy from strategy.yaml when non-explicit and keeps broker aligned with venue."""
+        if getattr(self, "_explicit_policy", False):
+            return
+        old_venue = getattr(getattr(self, "policy", None), "target_venue", None)
+        old_live = getattr(getattr(self, "policy", None), "live_broker", None)
+        new_pol = get_trading_policy()
+        self.policy = new_pol
+        if (
+            not getattr(self, "_explicit_broker", False)
+            and (new_pol.target_venue != old_venue or new_pol.live_broker != old_live)
+        ):
+            self.broker = get_execution_broker(
+                policy=self.policy, ledger=self.ledger, feed=self.feed, dhan_feed=self.dhan_feed
+            )
+        elif getattr(self, "broker", None) is not None and hasattr(self.broker, "policy"):
+            self.broker.policy = self.policy
+
+    def _resolve_contract_meta(
+        self, symbol: str, contract: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Resolves contract-specific expiry, lot_size, and dte_days without assuming nearest expiry."""
+        sym_u = str(symbol or "").upper().strip()
+        tsym = str(contract or "").upper().strip()
+        now_d = (self._current_ist() or datetime.now(IST)).date()
+        base_meta: Dict[str, Any] = {}
+        if tsym and hasattr(self.feed, "get_contract_meta"):
+            try:
+                base_meta = dict(self.feed.get_contract_meta(tsym, fallback_symbol=sym_u) or {})
+            except Exception:
+                base_meta = {}
+        if not base_meta:
+            base_meta = dict(self.feed.get_symbol_meta(sym_u) or {})
+
+        exp_str = str(base_meta.get("expiry") or "") or None
+        lot_raw = base_meta.get("lot_size")
+        lot_size = int(lot_raw) if lot_raw else 1
+
+        parsed = None
+        if tsym:
+            try:
+                from execution.data.dhan_feed import parse_kite_fno_symbol
+                parsed = parse_kite_fno_symbol(tsym)
+            except Exception:
+                parsed = None
+
+        dhan_feed = getattr(self, "dhan_feed", None)
+        if parsed:
+            expected_prefix = str(parsed.get("expiry_date") or parsed.get("expiry_month") or "")
+            if parsed.get("expiry_date"):
+                exp_str = str(parsed["expiry_date"])
+            elif parsed.get("expiry_month"):
+                exp_mo = str(parsed["expiry_month"])
+                if not exp_str or not exp_str.startswith(exp_mo):
+                    resolved_exp = None
+                    if dhan_feed is not None and hasattr(dhan_feed, "resolve_contract_expiry"):
+                        try:
+                            resolved_exp = dhan_feed.resolve_contract_expiry(tsym)
+                        except Exception:
+                            resolved_exp = None
+                    if not resolved_exp:
+                        try:
+                            from execution.data.dhan_feed import infer_monthly_expiry_date
+                            resolved_exp = infer_monthly_expiry_date(exp_mo)
+                        except Exception:
+                            resolved_exp = None
+                    exp_str = resolved_exp or exp_str
+
+            base_exp = str(base_meta.get("expiry") or "")
+            series_mismatch = bool(expected_prefix and not base_exp.startswith(expected_prefix))
+            if dhan_feed is not None and hasattr(dhan_feed, "get_lot_size") and ((not lot_raw) or series_mismatch):
+                try:
+                    d_lot = dhan_feed.get_lot_size(sym_u, expiry=exp_str, contract=tsym)
+                    if d_lot:
+                        lot_size = int(d_lot)
+                except Exception:
+                    pass
+
+        dte_days = base_meta.get("dte_days")
+        if exp_str and (dte_days is None or (parsed and series_mismatch)):
+            try:
+                dte_days = max(0, (date.fromisoformat(exp_str) - now_d).days)
+            except ValueError:
+                pass
+        elif exp_str and not parsed:
+            dte_days = base_meta.get("dte_days")
+            if dte_days is None:
+                try:
+                    dte_days = max(0, (date.fromisoformat(exp_str) - now_d).days)
+                except ValueError:
+                    pass
+        out = dict(base_meta)
+        out["expiry"] = exp_str
+        out["lot_size"] = lot_size
+        out["dte_days"] = dte_days
+        return out
+
+    @staticmethod
+    def _mc_seed_kw(sim: Any) -> Dict[str, int]:
+        """Returns a shared CRN seed dict when sim.simulate supports `seed`."""
+        try:
+            sim_fn = getattr(sim, "simulate", None)
+            if sim_fn is None:
+                return {}
+            params = inspect.signature(sim_fn).parameters
+            if "seed" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return {"seed": int(time.time_ns() & 0x7FFFFFFF) or 1}
+        except (TypeError, ValueError):
+            pass
+        return {}
 
     def _get_telemetry_solver(self) -> Optional[Any]:
         # The old telemetry IV solver is gone. `greeks_gex.solve_effective_iv` has a pure-Python
@@ -1246,8 +1361,9 @@ class TraderCockpit:
             entry_bar=entry_bar,
         )
         drift = max(-0.045, min(0.045, float(alpha_drift or 0.0)))
-        res0 = sim.simulate(**base_kw, alpha_drift=0.0)
-        res = sim.simulate(**base_kw, alpha_drift=drift) if abs(drift) >= 0.002 else res0
+        seed_kw = self._mc_seed_kw(sim)
+        res0 = sim.simulate(**base_kw, alpha_drift=0.0, **seed_kw)
+        res = sim.simulate(**base_kw, alpha_drift=drift, **seed_kw) if abs(drift) >= 0.002 else res0
         return {
             "status": "OK",
             "expected_value_inr": round(float(res["expected_value_inr"]), 2),
@@ -1300,8 +1416,7 @@ class TraderCockpit:
         }
 
     def get_trading_authority(self) -> Dict[str, Any]:
-        if not getattr(self, "_explicit_policy", False):
-            self.policy = get_trading_policy()
+        self._sync_policy_and_broker()
         now_ist = self._current_ist()
         clock = evaluate_session_clock(self.policy, now_ist=now_ist)
         open_trades = self.ledger.get_open_trades()
@@ -3156,6 +3271,59 @@ class TraderCockpit:
         if clock["is_expiry_day"] and sym in INDEX_UNDERLYINGS and clock["hhmm_ist"] >= cutoff_hhmm:
             return {"status": "REJECTED", "reason": f"ZERO_DTE_ENTRY_CUTOFF:{clock['hhmm_ist']}>={cutoff_hhmm}"}
 
+        entry_lock = getattr(self, "_entry_lock", None) or threading.RLock()
+        with entry_lock, trade_action_lock(self.ledger.db_path):
+            return self._execute_authorize_entry_locked(
+                sym=sym,
+                d_upper=d_upper,
+                long_tsym=long_tsym,
+                short_tsym=short_tsym,
+                lots=lots,
+                stop_loss_option=stop_loss_option,
+                spot_stop_loss=spot_stop_loss,
+                target_option=target_option,
+                thesis=thesis,
+                allow_telemetry_overlap=allow_telemetry_overlap,
+                max_spread_pct=max_spread_pct,
+                active_now=active_now,
+                ref_now=ref_now,
+                ref_ts=ref_ts,
+                ref_price_override=ref_price_override,
+                allow_cooldown_override=allow_cooldown_override,
+                prefetched_quotes=prefetched_quotes,
+                prefetched_spot_ltps=prefetched_spot_ltps,
+                cross_check_spot=cross_check_spot,
+                exit_plan=exit_plan,
+                exit_path=exit_path,
+                clock=clock,
+            )
+
+    def _execute_authorize_entry_locked(
+        self,
+        *,
+        sym: str,
+        d_upper: str,
+        long_tsym: str,
+        short_tsym: Optional[str],
+        lots: int,
+        stop_loss_option: Optional[float],
+        spot_stop_loss: Optional[float],
+        target_option: Optional[float],
+        thesis: str,
+        allow_telemetry_overlap: bool,
+        max_spread_pct: float,
+        active_now: Optional[datetime],
+        ref_now: datetime,
+        ref_ts: float,
+        ref_price_override: Optional[float],
+        allow_cooldown_override: bool,
+        prefetched_quotes: Optional[Dict[str, Dict[str, Any]]],
+        prefetched_spot_ltps: Optional[Dict[str, float]],
+        cross_check_spot: Optional[float],
+        exit_plan: Optional[Dict[str, Any]],
+        exit_path: Optional[Path],
+        clock: Dict[str, Any],
+    ) -> Dict[str, Any]:
         # 1. Combined Drawdown hard halt & 2-loss 30-min Cooldown guard
         # The policy is NOT reloaded here: one entry decision must use exactly one policy, or the
         # limits can change between gates (and an injected policy would be silently discarded).
@@ -3208,14 +3376,19 @@ class TraderCockpit:
             if sym in telemetry_syms:
                 return {"status": "REJECTED", "reason": f"TELEMETRY_COLLISION:{sym}"}
 
-        # 4. E-4 single-stock physical delivery protection
-        meta = self.feed.get_symbol_meta(sym) or {}
+        # 4. E-4 single-stock physical delivery protection + contract-specific expiry/lot_size resolution
+        meta = self._resolve_contract_meta(sym, long_tsym)
         lot_size = int(meta.get("lot_size") or 1)
         expiry_str = meta.get("expiry")
         ref_date = (active_now or datetime.now(IST)).date()
         blocked_deliv, t_days = is_delivery_restricted_stock(sym, expiry_str, today=ref_date)
         if blocked_deliv:
             return {"status": "REJECTED", "reason": f"T_MINUS_{t_days}_PHYSICAL_DELIVERY_BAN:{sym}"}
+        if short_tsym:
+            short_exp = self._resolve_contract_meta(sym, short_tsym).get("expiry")
+            s_blocked, s_days = is_delivery_restricted_stock(sym, short_exp, today=ref_date)
+            if s_blocked:
+                return {"status": "REJECTED", "reason": f"T_MINUS_{s_days}_PHYSICAL_DELIVERY_BAN:{sym}"}
 
         thesis_text = str(thesis or "").strip()
 
@@ -3344,6 +3517,22 @@ class TraderCockpit:
             required_capital = float(margin_est["total_required_inr"])
 
         existing_deployed = mtm["capital_deployed_inr"]
+        if (
+            self.policy.target_venue == "LIVE"
+            and str(getattr(self.policy, "live_broker", "dhan")).lower() == "dhan"
+            and getattr(self, "dhan_feed", None) is not None
+        ):
+            try:
+                fl = self.dhan_feed.fetch_fundlimit()
+                avail_live = fl.get("available_balance") if isinstance(fl, dict) else None
+                if isinstance(avail_live, (int, float)) and not isinstance(avail_live, bool):
+                    if required_capital > float(avail_live) + 1e-6:
+                        return {
+                            "status": "REJECTED",
+                            "reason": f"INSUFFICIENT_LIVE_MARGIN:req_₹{required_capital:.2f}>dhan_avail_₹{float(avail_live):.2f}",
+                        }
+            except Exception:
+                pass
         if (existing_deployed + required_capital) > self.policy.demat_budget_inr:
             elm_tag = "_WITH_ELM" if (short_tsym and self.policy.is_expiry_day(ref_date) and sym in INDEX_UNDERLYINGS) else ""
             return {
@@ -3352,6 +3541,18 @@ class TraderCockpit:
                     f"EXCEEDS_DEMAT_BUDGET{elm_tag}:{(existing_deployed + required_capital):.2f}"
                     f">{self.policy.demat_budget_inr:.2f} (Existing: ₹{existing_deployed:.2f}, ReqCap: ₹{required_capital:.2f}, Debit: ₹{ticket:.2f})"
                 ),
+            }
+        max_spread_debit = float(getattr(self.policy, "max_spread_net_debit_inr", 0.0) or 0.0)
+        if short_tsym and max_spread_debit > 0.0 and ticket > (max_spread_debit + 1e-6):
+            return {
+                "status": "REJECTED",
+                "reason": f"EXCEEDS_DEMAT_BUDGET:spread_debit_₹{ticket:.2f}>max_spread_net_debit_₹{max_spread_debit:.2f}",
+            }
+        max_pos_deploy = float(getattr(self.policy, "max_position_deployment_inr", 0.0) or 0.0)
+        if max_pos_deploy > 0.0 and ticket > (max_pos_deploy + 1e-6):
+            return {
+                "status": "REJECTED",
+                "reason": f"EXCEEDS_DEMAT_BUDGET:ticket_₹{ticket:.2f}>max_position_deployment_₹{max_pos_deploy:.2f}",
             }
         if max_risk > (self.policy.max_single_trade_risk_inr * 1.05):
             return {"status": "REJECTED", "reason": f"EXCEEDS_MAX_TRADE_RISK:{max_risk:.2f}>{self.policy.max_single_trade_risk_inr:.2f}"}
@@ -3560,8 +3761,9 @@ class TraderCockpit:
                     stop_loss_pct=sl_pct,
                     entry_bar=entry_bar,
                 )
-                mc0 = sim.simulate(**base_kw, alpha_drift=0.0)
-                mc_res = sim.simulate(**base_kw, alpha_drift=auth_drift) if abs(auth_drift) >= 0.002 else mc0
+                seed_kw = self._mc_seed_kw(sim)
+                mc0 = sim.simulate(**base_kw, alpha_drift=0.0, **seed_kw)
+                mc_res = sim.simulate(**base_kw, alpha_drift=auth_drift, **seed_kw) if abs(auth_drift) >= 0.002 else mc0
                 mc_eval = {
                     "expected_value_inr": round(float(mc_res["expected_value_inr"]), 2),
                     "ev_0drift_inr": round(float(mc0["expected_value_inr"]), 2),
@@ -3659,6 +3861,7 @@ class TraderCockpit:
                     pass
             append_alert("INFO", "TRADE_OPENED", f"Opened #{result.get('trade_id')} {long_tsym} @ ₹{exec_px:.2f} SL ₹{sl_px:.2f}", result)
             if exit_plan is not None and result.get("trade_id"):
+                import execution.trade.armed_exits as armed_exits
                 auto_ex = armed_exits.apply_exit_plan_on_fill(
                     trade_id=int(result["trade_id"]),
                     actual_entry_price=float(result.get("entry_price") or exec_px),
@@ -3694,7 +3897,10 @@ class TraderCockpit:
             strike = parse_option_strike(str(trade.get("symbol") or ""))
             short_sym = trade.get("short_contract")
             short_strike = parse_option_strike(str(short_sym)) if short_sym else None
-            meta = self.feed.get_symbol_meta(str(trade.get("underlying") or "")) or {}
+            meta = self._resolve_contract_meta(
+                str(trade.get("underlying") or ""),
+                str(trade.get("symbol") or ""),
+            )
             # Decision horizon is time left before the hard flat, not the option's expiry.
             now_ist = self._current_ist() or datetime.now(IST)
             sess_minutes = self.policy.get_session_minutes(now_ist.date())
@@ -3787,7 +3993,8 @@ class TraderCockpit:
             spot = float(spots.get(under) or 0.0)
             if spot <= 0:
                 continue
-            meta = self.feed.get_symbol_meta(under) or {}
+            long_sym = str(t.get("symbol") or "").upper()
+            meta = self._resolve_contract_meta(under, long_sym)
             dte = effective_dte_days(
                 meta.get("dte_days"), now_ist=self._current_ist(), session_minutes=sess_minutes
             )
@@ -3797,7 +4004,6 @@ class TraderCockpit:
             if qty <= 0:
                 continue
             leg_priced = False
-            long_sym = str(t.get("symbol") or "").upper()
             strike = parse_option_strike(long_sym)
             lq = quotes.get(long_sym) or {}
             px = float(lq.get("mark") or lq.get("ltp") or lq.get("bid") or 0.0)
@@ -3862,29 +4068,40 @@ class TraderCockpit:
         reason: str = "",
         new_spot_sl: Optional[float] = None,
     ) -> Dict[str, Any]:
-        open_trades = self.ledger.get_open_trades()
-        trade = next((t for t in open_trades if int(t["trade_id"]) == int(trade_id)), None)
-        if not trade:
-            return {"status": "REJECTED", "reason": f"OPEN_TRADE_NOT_FOUND:{trade_id}"}
-
+        self._sync_policy_and_broker()
         act = str(action or "").upper().strip()
         if act not in ("TRAIL_SL", "PARTIAL_BOOK", "BOOK_PROFIT", "EXIT"):
             return {"status": "REJECTED", "reason": f"UNSUPPORTED_ACTION:{act}"}
 
-        mark, short_mark = self._live_mark_for_trade(trade)
-        clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
-        res = self.broker.execute_exit(
-            trade=trade,
-            mark=mark,
-            action=act,
-            reason=reason or f"Master {act}",
-            regime=clock["expiry_regime"],
-            exit_lots=exit_lots,
-            new_sl=round_nse_tick(float(new_sl)) if new_sl is not None else None,
-            short_mark=short_mark,
-            new_spot_sl=round_nse_tick(float(new_spot_sl)) if new_spot_sl is not None else None,
-        )
-        return res
+        with trade_action_lock(self.ledger.db_path, int(trade_id)):
+            open_trades = self.ledger.get_open_trades()
+            trade = next((t for t in open_trades if int(t["trade_id"]) == int(trade_id)), None)
+            if not trade:
+                return {"status": "REJECTED", "reason": f"OPEN_TRADE_NOT_FOUND:{trade_id}"}
+
+            mark, short_mark = self._live_mark_for_trade(trade)
+            clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
+            exit_kw: Dict[str, Any] = dict(
+                trade=trade,
+                mark=mark,
+                action=act,
+                reason=reason or f"Master {act}",
+                regime=clock["expiry_regime"],
+                exit_lots=exit_lots,
+                new_sl=round_nse_tick(float(new_sl)) if new_sl is not None else None,
+                short_mark=short_mark,
+                new_spot_sl=round_nse_tick(float(new_spot_sl)) if new_spot_sl is not None else None,
+            )
+            try:
+                sig = inspect.signature(self.broker.execute_exit)
+                if "exit_ts" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    exit_kw["exit_ts"] = clock.get("now_ist")
+            except (TypeError, ValueError):
+                pass
+            res = self.broker.execute_exit(**exit_kw)
+            return res
 
     def log_stand_aside(
         self,

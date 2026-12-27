@@ -3166,5 +3166,130 @@ def test_tape_records_0dte_morning_iv_without_spike(
     assert extra["f_syn"] == pytest.approx(25503.0)
 
 
+def test_wave2_ledger_guardian_caps_and_mc_crn_regressions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    day_prev = datetime(2026, 12, 23, 14, 0, tzinfo=IST)
+    day_now = datetime(2026, 12, 24, 10, 30, tzinfo=IST)
+    led = AIPaperLedger(db_path=tmp_path / "wave2_led.db")
 
+    # 1. Overnight trade opened yesterday and closed today attributes PnL to today (exit_timestamp)
+    t_ovr = led.open_trade(
+        "NIFTY", "NIFTY27JAN25500CE", "CE", 100.0, 75.0, 140.0,
+        lots=1, lot_size=65, source_tag="LIVE_DHAN", entry_ts=day_prev.isoformat(),
+    )
+    led.close_trade(t_ovr, 120.0, "TP", exit_ts="2026-12-24T09:20:00+05:30")
+    assert led.get_today_pnl(date_str="2026-12-23") == 0.0
+    assert led.get_today_pnl(date_str="2026-12-24") > 0.0
 
+    # 2. Chronological loss streak + partial_close_trade(exit_lots >= open_lots) + mixed UTC/IST ISO timestamps + detach_short_leg PnL
+    t_old = led.open_trade(
+        "NIFTY", "NIFTY26DEC25500CE", "CE", 100.0, 75.0, 140.0,
+        lots=1, lot_size=65, entry_ts="2026-12-24T09:30:00+05:30",
+    )
+    t_new = led.open_trade(
+        "BANKNIFTY", "BANKNIFTY26DEC60000CE", "CE", 200.0, 170.0, 260.0,
+        lots=2, lot_size=30, entry_ts="2026-12-24T09:35:00+05:30",
+    )
+    # t_new closes first as a WIN at 09:40 IST (04:10 UTC), t_old closes later as a LOSS at 04:20 UTC (09:50 IST) -> streak=1!
+    led.partial_close_trade(t_new, 2, 220.0, "FULL_VIA_PARTIAL", exit_ts="2026-12-24T09:40:00+05:30")
+    led.close_trade(t_old, 80.0, "SL", exit_ts="2026-12-24T04:20:00+00:00")
+    streak = led.get_today_loss_streak(date_str="2026-12-24", now_dt=day_now)
+    assert streak["consecutive_losses"] == 1
+
+    # detach_short_leg records realized short leg row & adjusts long leg entry_friction
+    t_sp = led.open_trade(
+        "RELIANCE", "RELIANCE27JAN1300CE", "CE", 14.0, 9.0, 25.0,
+        lots=1, lot_size=250, short_contract="RELIANCE27JAN1320CE", short_entry_price=28.0,
+        entry_ts="2026-12-24T10:00:00+05:30",
+    )
+    det = led.detach_short_leg(
+        t_sp, new_entry_price=42.0, new_stop_loss=37.0, actual_short_exit_price=26.0,
+    )
+    assert det is True
+    with led._get_conn() as conn:
+        det_row = conn.execute(
+            "SELECT * FROM ai_paper_trades WHERE exit_reason = 'SHORT_LEG_DETACHED_EXIT'"
+        ).fetchone()
+    assert det_row is not None and float(det_row["gross_pnl"]) == pytest.approx((28.0 - 26.0) * 250, abs=0.01)
+    assert float(det_row["net_pnl"]) > 0.0
+
+    # 3. Guardian _fill_missing_exit_quotes reconstructs spread legs cleanly without double-subtracting
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=60000.0,
+        max_position_deployment_inr=12000.0,
+        max_spread_net_debit_inr=8000.0,
+        max_single_trade_risk_inr=5000.0,
+        spread_entry_enabled=True,
+    )
+    cp = _make_test_cockpit(tmp_path / "g", now_dt=day_now, policy=pol)
+    t_missing = cp.ledger.open_trade(
+        "RELIANCE", "RELIANCE27JAN1300CE", "CE", 13.4, 9.0, 24.0,
+        lots=1, lot_size=250, short_contract="RELIANCE27JAN1320CE", short_entry_price=28.8,
+        entry_ts=day_now.isoformat(),
+    )
+    row_m = next(t for t in cp.ledger.get_open_trades() if t["trade_id"] == t_missing)
+    q_missing: Dict[str, Dict[str, Any]] = {}
+    guardian._fill_missing_exit_quotes(
+        cp, [row_m], q_missing, last_known_marks={t_missing: (16.0, 29.0)}, log_alert=False
+    )
+    resolved_net, resolved_short = guardian.resolve_trade_mark_from_quotes(row_m, q_missing)
+    assert resolved_short == pytest.approx(29.0, abs=0.05)
+    assert resolved_net == pytest.approx(16.0, abs=0.05)
+    cp.ledger.close_trade(t_missing, 16.0, "TEST_DONE", short_exit_price=29.0, exit_ts=day_now.isoformat())
+
+    # 4. parse_option_strike handles digit-ending underlyings & authorize_entry enforces deployment caps + CRN MC seed
+    from execution.trade.broker_execution import parse_option_strike
+    assert parse_option_strike("NIFTYNXT5026DEC65000CE") == 65000.0
+    assert parse_option_strike("360ONE26DEC1200PE") == 1200.0
+
+    cp.feed.contract_quotes["NIFTY27JAN25400CE"] = {"bid": 199.5, "ask": 200.0, "ltp": 199.8, "mark": 199.8}
+    cp.feed.spot_ltps["NIFTY"] = 25400.0
+    rej_dep = cp.authorize_entry(
+        symbol="NIFTY", direction="CE", contract="NIFTY27JAN25400CE",
+        lots=1, stop_loss_option=190.0, thesis=VALID_THESIS,
+    )
+    assert rej_dep["status"] == "REJECTED" and "EXCEEDS_DEMAT_BUDGET" in rej_dep["reason"]
+
+    # Next-month contract RELIANCE27JAN1300CE is NOT blocked even when nearest meta expiry is Dec E-4
+    cp.feed.expiry = "2026-12-28"  # inside E-4 of Dec 24
+    cp.policy = dataclasses.replace(pol, max_position_deployment_inr=60000.0, max_spread_net_debit_inr=60000.0)
+    cp.feed.contract_quotes["RELIANCE27JAN1300CE"] = {"bid": 41.8, "ask": 42.2, "ltp": 42.0, "mark": 42.0}
+    ok_jan = _authorize(
+        cp, "RELIANCE", "CE", "RELIANCE27JAN1300CE", lots=1, stop_loss_option=34.0,
+    )
+    assert ok_jan["status"] == "OPENED_TRADE"
+
+    # _run_option_monte_carlo passes identical CRN seed across alpha=0 and alpha=drift
+    seen_seeds: List[Any] = []
+    class _SeedSpySim:
+        class cfg:
+            eod_bar = 72
+        def simulate(self, *, seed=None, alpha_drift=0.0, **_kw):
+            seen_seeds.append((alpha_drift, seed))
+            return {
+                "expected_value_inr": 100.0 + alpha_drift * 1000.0,
+                "p_win_target": 0.5, "p_breakeven_scratch": 0.1,
+                "p_loss_hard_stop": 0.4, "p_intrabar_wick_stop": 0.2,
+                "cvar5_inr": -900.0, "profit_factor": 1.2, "win_loss_ratio": 1.5,
+                "gpu_execution_ms": 0.5,
+            }
+    cp._get_mc_engine_for_dte = lambda **_k: _SeedSpySim()  # type: ignore[method-assign]
+    snap = cp.feed.fetch_spot_and_option_chain("NIFTY")
+    mc_out = cp._run_option_monte_carlo(
+        snap=snap,
+        contract_info={"strike": 25400.0, "ask": 120.0, "lot_size": 75},
+        direction="CE",
+        vwap=24500.0,
+        call_wall=24700.0,
+        put_wall=24300.0,
+        atr_5m=12.0,
+        t_days=10.0,
+        realized_vol_annual=0.16,
+        alpha_drift=0.015,
+    )
+    assert mc_out["status"] == "OK"
+    assert len(seen_seeds) == 2
+    assert seen_seeds[0][1] is not None and seen_seeds[0][1] == seen_seeds[1][1]

@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -74,9 +75,9 @@ _MONTH_ABBR = {
     "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
 }
 _MON_ALT = "|".join(_MONTH_ABBR.keys())
-_MONTHLY_OPT_RE = re.compile(rf"^([A-Z0-9&-]+?)(\d{{2}})({_MON_ALT})([\d.]+)(CE|PE)$")
-_MONTHLY_FUT_RE = re.compile(rf"^([A-Z0-9&-]+?)(\d{{2}})({_MON_ALT})FUT$")
-_WEEKLY_OPT_RE = re.compile(r"^([A-Z0-9&-]+?)(\d{2})([1-9OND])(\d{2})([\d.]+)(CE|PE)$")
+_MONTHLY_OPT_RE = re.compile(rf"^(NIFTYNXT50|SENSEX50|[A-Z0-9&-]*?[A-Z&-])(\d{{2}})({_MON_ALT})([\d.]+)(CE|PE)$")
+_MONTHLY_FUT_RE = re.compile(rf"^(NIFTYNXT50|SENSEX50|[A-Z0-9&-]*?[A-Z&-])(\d{{2}})({_MON_ALT})FUT$")
+_WEEKLY_OPT_RE = re.compile(r"^(NIFTYNXT50|SENSEX50|[A-Z0-9&-]*?[A-Z&-])(\d{2})([1-9OND])(\d{2})([\d.]+)(CE|PE)$")
 _DHAN_EXPIRY_SPLIT_RE = re.compile(rf"-(?:{_MON_ALT})\d{{4}}(?:-|$)", re.IGNORECASE)
 
 
@@ -125,6 +126,33 @@ def parse_kite_fno_symbol(ticker: str) -> Optional[Dict[str, Any]]:
                 "option_type": opt_type,
                 "is_future": False,
             }
+    return None
+
+
+def infer_monthly_expiry_date(exp_month: str) -> Optional[str]:
+    """Infers last NSE expiry date in YYYY-MM via market_calendar (with last-Tuesday fallback)."""
+    import calendar
+    try:
+        y_s, m_s = str(exp_month or "").split("-", 1)
+        year, month = int(y_s), int(m_s)
+        last_dom = calendar.monthrange(year, month)[1]
+    except Exception:
+        return None
+    try:
+        from execution.core import market_calendar as trading_calendar
+        for day in range(last_dom, 0, -1):
+            d = dt.date(year, month, day)
+            try:
+                if trading_calendar.is_expiry_day(d):
+                    return d.isoformat()
+            except trading_calendar.CalendarError:
+                break
+    except Exception:
+        pass
+    for day in range(last_dom, 0, -1):
+        d = dt.date(year, month, day)
+        if d.weekday() == 1:
+            return d.isoformat()
     return None
 
 
@@ -285,9 +313,15 @@ class DhanFeed:
         self._idx_index: Dict[str, Tuple[str, str]] = dict(DHAN_INDEX_MAP)
         self._index_futures: Dict[str, Tuple[str, str, str]] = {}
         self._lot_sizes: Dict[str, int] = {}
+        self._lot_sizes_by_expiry: Dict[Tuple[str, str], int] = {}
+        self._lot_sizes_by_month: Dict[Tuple[str, str], int] = {}
+        self._monthly_expiries: Dict[Tuple[str, str], str] = {}
         self._strike_steps: Dict[str, float] = {}
         self._secid_to_meta: Dict[str, Dict[str, Any]] = {}
         self._scrip_meta_loaded = False
+        self._has_in_memory_scrip_rows = scrip_rows is not None
+        self._last_scrip_refresh_attempt: Optional[float] = None
+        self._oc_rate_lock = threading.Lock()
 
         if scrip_rows is not None:
             self._build_scrip_index(scrip_rows)
@@ -500,7 +534,33 @@ class DhanFeed:
     # ------------------------------------------------------------------
     # Scrip Master Resolution (read-only fallback to SmartTrading cache)
     # ------------------------------------------------------------------
-    def _resolve_scrip_master_path(self, *, allow_download: bool = False) -> Optional[Path]:
+    @staticmethod
+    def _is_fresh_csv(cand: Path, max_age_hours: float = 18.0) -> bool:
+        try:
+            if not cand.exists() or cand.stat().st_size <= 1024:
+                return False
+            return (time.time() - float(cand.stat().st_mtime)) <= float(max_age_hours) * 3600.0
+        except OSError:
+            return False
+
+    def _download_scrip_master(self) -> Optional[Path]:
+        target = self.scrip_cache_path or DEFAULT_SCRIP_CACHE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            urllib.request.urlretrieve(DHAN_SCRIP_MASTER_URL, tmp)
+            if tmp.exists() and tmp.stat().st_size > 1024:
+                os.replace(tmp, target)
+                return target
+            tmp.unlink(missing_ok=True)
+            return None
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            return None
+
+    def _resolve_scrip_master_path(
+        self, *, allow_download: bool = False, max_age_hours: float = 18.0
+    ) -> Optional[Path]:
         candidates: List[Path] = []
         if self.scrip_cache_path is not None:
             candidates.append(self.scrip_cache_path)
@@ -509,23 +569,20 @@ class DhanFeed:
             if READONLY_SMARTTRADING_SCRIP.exists():
                 candidates.append(READONLY_SMARTTRADING_SCRIP)
 
+        # Prefer a fresh (<18h) CSV first; if all caches are stale and downloads are enabled, refresh first.
+        for cand in candidates:
+            if self._is_fresh_csv(cand, max_age_hours=max_age_hours):
+                return cand
+
+        if allow_download:
+            downloaded = self._download_scrip_master()
+            if downloaded is not None:
+                return downloaded
+
         for cand in candidates:
             if cand.exists() and cand.stat().st_size > 1024:
                 return cand
-
-        if not allow_download:
-            return None
-
-        target = self.scrip_cache_path or DEFAULT_SCRIP_CACHE
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-        try:
-            urllib.request.urlretrieve(DHAN_SCRIP_MASTER_URL, tmp)
-            os.replace(tmp, target)
-            return target
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            return None
+        return None
 
     @staticmethod
     def _csv_field(row: Dict[str, str], legacy: str, current: str) -> str:
@@ -540,9 +597,14 @@ class DhanFeed:
         today_str = dt.datetime.now(IST).strftime("%Y-%m-%d")
         fno_index: Dict[Tuple[Any, ...], Tuple[str, str]] = {}
         eq_index: Dict[str, Tuple[str, str]] = {}
+        eq_series: Dict[str, str] = {}
         idx_index: Dict[str, Tuple[str, str]] = dict(DHAN_INDEX_MAP)
         idx_futs: Dict[str, Tuple[str, str, str]] = {}
         lot_sizes: Dict[str, int] = {}
+        lot_expiries: Dict[str, str] = {}
+        lot_sizes_by_expiry: Dict[Tuple[str, str], int] = {}
+        lot_sizes_by_month: Dict[Tuple[str, str], int] = {}
+        monthly_expiries: Dict[Tuple[str, str], str] = {}
         strikes_by_sym: Dict[str, set[float]] = {}
         secid_to_meta: Dict[str, Dict[str, Any]] = {}
 
@@ -564,11 +626,15 @@ class DhanFeed:
                 continue
 
             if exch == "NSE" and seg == "E" and inst in ("EQUITY", "EQ", ""):
-                # In the short CSV schema UNDERLYING_SYMBOL holds the ticker ("RELIANCE")
-                # while SYMBOL_NAME holds the full legal name ("RELIANCE INDUSTRIES LTD").
+                # Prefer canonical EQ series over D1/BE rows (e.g. MOTHERSON).
+                series_u = self._csv_field(row, "SEM_SERIES", "SERIES").upper()
                 for sym_alias in (underlying_col, trading_sym):
-                    if sym_alias:
+                    if not sym_alias:
+                        continue
+                    prev_s = eq_series.get(sym_alias, "")
+                    if sym_alias not in eq_index or (series_u == "EQ" and prev_s != "EQ"):
                         eq_index[sym_alias] = (sec_id, "NSE_EQ")
+                        eq_series[sym_alias] = series_u
                 continue
 
             if exch not in ("NSE", "BSE") or seg != "D":
@@ -586,13 +652,26 @@ class DhanFeed:
             strike_raw = self._csv_field(row, "SEM_STRIKE_PRICE", "STRIKE_PRICE")
             lot_raw = self._csv_field(row, "SEM_LOT_UNITS", "LOT_SIZE")
             exp_flag = (self._csv_field(row, "SEM_EXPIRY_FLAG", "EXPIRY_FLAG") or "M").upper()
-            if exch == "NSE" and lot_raw and underlying not in lot_sizes:
+            if exch == "NSE" and lot_raw:
                 try:
                     lot_val = int(float(lot_raw))
                     if lot_val > 0:
-                        lot_sizes[underlying] = lot_val
+                        lot_sizes_by_expiry[(underlying, exp_raw)] = lot_val
+                        ym = exp_raw[:7]
+                        if exp_flag == "M" or (underlying, ym) not in lot_sizes_by_month:
+                            lot_sizes_by_month[(underlying, ym)] = lot_val
+                        if exp_raw >= today_str:
+                            prev_exp = lot_expiries.get(underlying)
+                            if prev_exp is None or exp_raw < prev_exp:
+                                lot_sizes[underlying] = lot_val
+                                lot_expiries[underlying] = exp_raw
+                        elif underlying not in lot_sizes:
+                            lot_sizes[underlying] = lot_val
                 except ValueError:
                     pass
+
+            if exp_flag == "M" and exch == "NSE":
+                monthly_expiries[(underlying, exp_raw[:7])] = exp_raw
 
             if opt_type in ("CE", "PE") and strike_raw:
                 try:
@@ -655,22 +734,76 @@ class DhanFeed:
         self._idx_index = idx_index
         self._index_futures = idx_futs
         self._lot_sizes = lot_sizes
+        self._lot_sizes_by_expiry = lot_sizes_by_expiry
+        self._lot_sizes_by_month = lot_sizes_by_month
+        self._monthly_expiries = monthly_expiries
         self._strike_steps = strike_steps
         self._secid_to_meta = secid_to_meta
         self._scrip_meta_loaded = True
 
-    def _ensure_scrip_index(self, *, allow_download: bool = False) -> bool:
-        if self._fno_index is not None:
+    def get_lot_size(
+        self,
+        symbol: str,
+        *,
+        expiry: Optional[str] = None,
+        contract: Optional[str] = None,
+    ) -> Optional[int]:
+        """Resolves NSE lot size for a specific expiry/contract, falling back to nearest active expiry."""
+        self._ensure_scrip_index()
+        und = str(symbol or "").upper().strip()
+        if contract:
+            parsed = parse_kite_fno_symbol(contract)
+            if parsed:
+                und = str(parsed["underlying"]).upper()
+                if parsed["expiry_date"] and (und, parsed["expiry_date"]) in self._lot_sizes_by_expiry:
+                    return int(self._lot_sizes_by_expiry[(und, parsed["expiry_date"])])
+                if parsed["expiry_month"] and (und, parsed["expiry_month"]) in self._lot_sizes_by_month:
+                    return int(self._lot_sizes_by_month[(und, parsed["expiry_month"])])
+        if expiry:
+            exp_s = str(expiry).strip()
+            if (und, exp_s) in self._lot_sizes_by_expiry:
+                return int(self._lot_sizes_by_expiry[(und, exp_s)])
+            if (und, exp_s[:7]) in self._lot_sizes_by_month:
+                return int(self._lot_sizes_by_month[(und, exp_s[:7])])
+        val = self._lot_sizes.get(und)
+        return int(val) if val else None
+
+    def resolve_contract_expiry(self, ticker: str) -> Optional[str]:
+        """Resolves a Kite weekly or monthly F&O symbol to its exact YYYY-MM-DD expiry date."""
+        parsed = parse_kite_fno_symbol(ticker)
+        if not parsed:
+            return None
+        if parsed["expiry_date"]:
+            return str(parsed["expiry_date"])
+        self._ensure_scrip_index()
+        und = str(parsed["underlying"]).upper()
+        ym = str(parsed["expiry_month"] or "")
+        return self._monthly_expiries.get((und, ym))
+
+    def _ensure_scrip_index(self, *, allow_download: bool = False, force_refresh: bool = False) -> bool:
+        if self._fno_index is not None and not force_refresh:
             return True
         with self._lock:
-            if self._fno_index is not None:
+            if self._fno_index is not None and not force_refresh:
                 return True
-            path = self._resolve_scrip_master_path(allow_download=allow_download)
+            if force_refresh:
+                if not allow_download:
+                    return False
+                downloaded = self._download_scrip_master()
+                path = downloaded or self._resolve_scrip_master_path(allow_download=False)
+            else:
+                path = self._resolve_scrip_master_path(allow_download=allow_download)
             if path is None or not path.exists():
                 return False
             try:
                 with path.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
-                    self._build_scrip_index(list(csv.DictReader(fh)))
+                    rows = list(csv.DictReader(fh))
+                if not rows:
+                    return False
+                self._build_scrip_index(rows)
+                if not (self._fno_index or self._eq_index or self._idx_index):
+                    self._fno_index = None
+                    return False
                 return True
             except OSError:
                 return False
@@ -717,6 +850,12 @@ class DhanFeed:
             key = (underlying, parsed["expiry_month"], round(parsed["strike"], 2), parsed["option_type"])
 
         resolved = self._fno_index.get(key)
+        if not resolved and not self._has_in_memory_scrip_rows and self.scrip_cache_path is None:
+            now_m = time.monotonic()
+            if self._last_scrip_refresh_attempt is None or (now_m - self._last_scrip_refresh_attempt) >= 600.0:
+                self._last_scrip_refresh_attempt = now_m
+                if self._ensure_scrip_index(allow_download=True, force_refresh=True):
+                    resolved = (self._fno_index or {}).get(key)
         if not resolved:
             raise KeyError(f"Dhan securityId not found for {ticker} (lookup={key})")
         return resolved
@@ -793,7 +932,13 @@ class DhanFeed:
             if hit and (now - hit[0]) <= cache_ttl_s:
                 return hit[1]
 
-            wait_s = self._min_oc_interval_s - (now - self._last_oc_call_ts)
+        with self._oc_rate_lock:
+            with self._lock:
+                now = time.time()
+                hit = self._oc_cache.get(ck)
+                if hit and (now - hit[0]) <= cache_ttl_s:
+                    return hit[1]
+            wait_s = self._min_oc_interval_s - (time.time() - self._last_oc_call_ts)
             if wait_s > 0:
                 time.sleep(min(wait_s, 3.5))
             self._last_oc_call_ts = time.time()
@@ -857,7 +1002,8 @@ class DhanFeed:
                 "strikes": strikes,
                 "fetched_at": time.time(),
             }
-            self._oc_cache[ck] = (out["fetched_at"], out)
+            with self._lock:
+                self._oc_cache[ck] = (out["fetched_at"], out)
             return out
 
     def enrich_snapshot(self, snap: LiveMarketSnapshot) -> Dict[str, Any]:
@@ -887,10 +1033,10 @@ class DhanFeed:
                 row.call_delta = round(float(ce["delta"]), 4)
             if abs(float(pe.get("delta") or 0.0)) > 0:
                 row.put_delta = round(float(pe["delta"]), 4)
-            if int(row.call_change_oi or 0) == 0 and int(ce.get("change_oi") or 0) != 0:
+            if int(ce.get("previous_oi") or 0) > 0:
                 row.call_change_oi = int(ce["change_oi"])
                 oi_hydrated += 1
-            if int(row.put_change_oi or 0) == 0 and int(pe.get("change_oi") or 0) != 0:
+            if int(pe.get("previous_oi") or 0) > 0:
                 row.put_change_oi = int(pe["change_oi"])
                 oi_hydrated += 1
             if float(row.call_prev_close or 0.0) <= 0 and float(ce.get("prev_close") or 0.0) > 0:
@@ -932,7 +1078,8 @@ class DhanFeed:
         sec_id, seg = resolved
         ck = (sym, int(days))
         now = time.time()
-        hit = self._bars_cache.get(ck)
+        with self._lock:
+            hit = self._bars_cache.get(ck)
         if hit and (now - hit[0]) <= cache_ttl_s:
             return list(hit[1])
 
@@ -985,7 +1132,8 @@ class DhanFeed:
 
         bars = [bars_by_ts[k] for k in sorted(bars_by_ts.keys())]
         if bars:
-            self._bars_cache[ck] = (now, bars)
+            with self._lock:
+                self._bars_cache[ck] = (now, bars)
         return bars
 
     def fetch_market_movers(
@@ -1033,7 +1181,7 @@ class DhanFeed:
         body = resp.get("body") or {}
         rows = body.get("data") if isinstance(body, dict) else []
         out = [dict(r) if isinstance(r, dict) else r for r in rows] if isinstance(rows, list) else []
-        if ttl > 0.0:
+        if ttl > 0.0 and out:
             with self._lock:
                 self._movers_cache[ck] = (time.time(), [dict(r) if isinstance(r, dict) else r for r in out])
         return out
@@ -1061,10 +1209,7 @@ class DhanFeed:
                 if hit and (now - hit[0]) <= ttl:
                     return [dict(r) if isinstance(r, dict) else r for r in hit[1]]
 
-        sessions = self._iter_sessions()
-        cid = str(sessions[0]["client_id"]) if sessions else ""
         payload: Dict[str, Any] = {
-            "dhanClientId": cid,
             "categories": list(cats),
             "limit": lim,
             "stockList": list(sids),
@@ -1076,7 +1221,7 @@ class DhanFeed:
         data = self._unwrap_data_dict(resp) if isinstance(body, dict) else {}
         latest = data.get("latestNews") or data.get("nextNews") or []
         out = [dict(r) if isinstance(r, dict) else r for r in latest] if isinstance(latest, list) else []
-        if ttl > 0.0:
+        if ttl > 0.0 and out:
             with self._lock:
                 self._news_cache[ck] = (time.time(), [dict(r) if isinstance(r, dict) else r for r in out])
         return out
@@ -1119,7 +1264,8 @@ class DhanFeed:
         else:
             vwap_live = spot_price
 
-        lot_size = int(self._lot_sizes.get(sym, 1))
+        exp_str = str(oc["expiry"])
+        lot_size = int(self.get_lot_size(sym, expiry=exp_str) or self._lot_sizes.get(sym, 1))
         step = float(self._strike_steps.get(sym, 0.0))
         if step <= 0 and len(all_strikes) >= 2:
             diffs = [round(all_strikes[i + 1] - all_strikes[i], 2) for i in range(len(all_strikes) - 1)]
@@ -1127,9 +1273,13 @@ class DhanFeed:
         elif step <= 0:
             step = 50.0
 
-        exp_str = str(oc["expiry"])
         exp_dt = dt.date.fromisoformat(exp_str)
-        mon_tag = exp_dt.strftime("%y%b").upper()
+        monthly_exp = self._monthly_expiries.get((sym, exp_str[:7]))
+        if monthly_exp and exp_str != monthly_exp:
+            m_code = {10: "O", 11: "N", 12: "D"}.get(exp_dt.month, str(exp_dt.month))
+            exp_tag = f"{exp_dt.strftime('%y')}{m_code}{exp_dt.day:02d}"
+        else:
+            exp_tag = exp_dt.strftime("%y%b").upper()
         chain: List[OptionStrikeData] = []
         contract_map: Dict[Tuple[float, str], str] = {}
         for k in selected:
@@ -1138,8 +1288,8 @@ class DhanFeed:
             pe = row.get("pe") or {}
             k_lbl = str(int(k)) if abs(k - round(k)) < 1e-6 else str(k)
             # Synthetic placeholder symbol strictly for read-only inspection display
-            contract_map[(k, "CE")] = f"{sym}{mon_tag}{k_lbl}CE"
-            contract_map[(k, "PE")] = f"{sym}{mon_tag}{k_lbl}PE"
+            contract_map[(k, "CE")] = f"{sym}{exp_tag}{k_lbl}CE"
+            contract_map[(k, "PE")] = f"{sym}{exp_tag}{k_lbl}PE"
             chain.append(
                 OptionStrikeData(
                     strike=float(k),
@@ -1215,16 +1365,18 @@ class DhanFeed:
 
     def _write_iv_cache(self, symbol: str, daily_iv: Dict[str, float]) -> Path:
         path = self._iv_cache_path(symbol)
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "symbol": str(symbol).upper().strip(),
             "updated_at_ist": dt.datetime.now(IST).isoformat(),
             "sessions": len(daily_iv),
             "daily_iv": dict(sorted(daily_iv.items())),
         }
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        body = json.dumps(payload, indent=2)
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            tmp.write_text(body, encoding="utf-8")
+            os.replace(tmp, path)
         return path
 
     def get_cached_iv_history(self, symbol: str, *, include_iv: Optional[float] = None) -> List[float]:
@@ -1279,6 +1431,7 @@ class DhanFeed:
         inst = "OPTIDX" if seg == "IDX_I" else "OPTSTK"
         expiry_flag = "WEEK" if sym == "NIFTY" else "MONTH"
         daily = self._read_iv_cache(sym)
+        prev_last_cached = max(daily.keys()) if daily else ""
         cur_date = end_date or (dt.datetime.now(IST).date() - dt.timedelta(days=1))
 
         calls_made = 0
@@ -1286,7 +1439,11 @@ class DhanFeed:
         checked_days = 0
         max_lookback = max(int(sessions) * 2, 120)
 
-        while len(daily) < int(sessions) and checked_days < max_lookback and calls_made < max_api_calls:
+        while (
+            (len(daily) < int(sessions) or (prev_last_cached and cur_date.isoformat() > prev_last_cached))
+            and checked_days < max_lookback
+            and calls_made < max_api_calls
+        ):
             if cur_date.weekday() < 5:
                 d_str = cur_date.isoformat()
                 if d_str not in daily:
@@ -1407,7 +1564,10 @@ class DhanFeed:
                 deadline = time.monotonic() + float(timeout_s)
                 while time.monotonic() < deadline and (bids is None or asks is None):
                     rem = max(0.1, deadline - time.monotonic())
-                    pkt = await asyncio.wait_for(ws.recv(), timeout=rem)
+                    try:
+                        pkt = await asyncio.wait_for(ws.recv(), timeout=rem)
+                    except asyncio.TimeoutError:
+                        break
                     if not isinstance(pkt, (bytes, bytearray)):
                         continue
                     buf: Optional[bytes] = bytes(pkt)
@@ -1464,12 +1624,14 @@ class DhanFeed:
         sec_id, seg = resolved
         ck = f"{seg}:{sec_id}"
         now = time.time()
-        hit = self._depth20_cache.get(ck)
+        with self._lock:
+            hit = self._depth20_cache.get(ck)
         if hit and (now - hit[0]) <= cache_ttl_s:
             return hit[1]
         snap = self._ws_fetch_depth_20(sec_id, seg, float(timeout_s))
         if snap:
-            self._depth20_cache[ck] = (now, snap)
+            with self._lock:
+                self._depth20_cache[ck] = (now, snap)
         return snap
 
 

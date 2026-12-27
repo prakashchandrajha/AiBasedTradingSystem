@@ -200,99 +200,101 @@ class LiveKiteFeed:
     def _ensure_instruments(self) -> bool:
         if self._instruments_loaded:
             return bool(self._nfo_opts)
+        with self._state_lock:
+            if self._instruments_loaded:
+                return bool(self._nfo_opts)
 
-        today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-        inst_path = None
-        if hasattr(self.bridge, "get_master_instruments_path"):
-            try:
-                inst_path = self.bridge.get_master_instruments_path()
-            except Exception:
-                inst_path = None
-        elif hasattr(self.bridge, "get_instruments_path"):
-            try:
-                inst_path = self.bridge.get_instruments_path(today_str)
-            except TypeError:
-                inst_path = self.bridge.get_instruments_path()
-            except Exception:
-                inst_path = None
+            today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+            inst_path = None
+            if hasattr(self.bridge, "get_master_instruments_path"):
+                try:
+                    inst_path = self.bridge.get_master_instruments_path()
+                except Exception:
+                    inst_path = None
+            elif hasattr(self.bridge, "get_instruments_path"):
+                try:
+                    inst_path = self.bridge.get_instruments_path(today_str)
+                except TypeError:
+                    inst_path = self.bridge.get_instruments_path()
+                except Exception:
+                    inst_path = None
 
-        if inst_path is None or not Path(inst_path).exists():
-            for cand in [
-                ROOT_DIR / "data" / "instruments.json",
-                ROOT_DIR / "execution" / "instruments.json",
-                REPO_ROOT / "common" / "data" / "instruments.json",
-                REPO_ROOT / "common" / "zerodha" / "instruments.json",
-                Path("/tmp/instruments.json"),
-            ]:
-                if cand.exists():
-                    inst_path = cand
-                    break
+            if inst_path is None or not Path(inst_path).exists():
+                for cand in [
+                    ROOT_DIR / "data" / "instruments.json",
+                    ROOT_DIR / "execution" / "instruments.json",
+                    REPO_ROOT / "common" / "data" / "instruments.json",
+                    REPO_ROOT / "common" / "zerodha" / "instruments.json",
+                    Path("/tmp/instruments.json"),
+                ]:
+                    if cand.exists():
+                        inst_path = cand
+                        break
 
-        if inst_path is None or not Path(inst_path).exists():
-            return False
-
-        try:
-            payload = json.loads(Path(inst_path).read_text(encoding="utf-8"))
-            raw_list = payload.get("raw", payload) if isinstance(payload, dict) else payload
-            if not isinstance(raw_list, list):
+            if inst_path is None or not Path(inst_path).exists():
                 return False
 
-            by_name_exp: Dict[str, Dict[str, List[dict]]] = {}
-            fut_expiry: Dict[str, str] = {}
-            for item in raw_list:
-                seg = item.get("segment")
-                if seg == "NSE" and item.get("instrument_type") == "EQ":
-                    tsym = item.get("tradingsymbol", "")
-                    if tsym:
-                        self._spot_tokens[f"NSE:{tsym}"] = int(item["instrument_token"])
-                elif seg == "INDICES":
-                    tsym = item.get("tradingsymbol", "")
-                    if tsym:
-                        self._spot_tokens[f"NSE:{tsym}"] = int(item["instrument_token"])
-                elif seg == "NFO-OPT" and item.get("instrument_type") in ("CE", "PE"):
-                    name = str(item.get("name", "")).upper()
-                    exp = str(item.get("expiry", ""))
-                    if not name or not exp or exp < today_str:
-                        continue
-                    by_name_exp.setdefault(name, {}).setdefault(exp, []).append(item)
-                elif seg == "NFO-FUT" and item.get("instrument_type") == "FUT":
-                    # The index itself has no tradeable depth; its front-month future does.
-                    name = str(item.get("name", "")).upper()
-                    exp = str(item.get("expiry", ""))
-                    tsym = str(item.get("tradingsymbol", ""))
-                    # NFO-FUT lists every stock future too (~200 names). Only INDEX_SPOT_MAP
-                    # names are ever quoted from this map, so keep it an index map: the
-                    # docstring above, and the memory, should not claim stock coverage.
-                    if name not in INDEX_SPOT_MAP or not exp or not tsym or exp < today_str:
-                        continue
-                    if name not in fut_expiry or exp < fut_expiry[name]:
-                        fut_expiry[name] = exp
-                        self._index_futs[name] = tsym
+            try:
+                payload = json.loads(Path(inst_path).read_text(encoding="utf-8"))
+                raw_list = payload.get("raw", payload) if isinstance(payload, dict) else payload
+                if not isinstance(raw_list, list):
+                    return False
 
-            for sym, exp_dict in by_name_exp.items():
-                sorted_expiries = sorted(exp_dict.keys())
-                nearest = sorted_expiries[0]
-                contracts = exp_dict[nearest]
-                self._nfo_opts[sym] = exp_dict
-                self._nearest_expiry[sym] = nearest
-                self._lot_sizes[sym] = int(contracts[0].get("lot_size", 1))
-                strikes = sorted({float(c["strike"]) for c in contracts})
-                if len(strikes) >= 2:
-                    mid_idx = len(strikes) // 2
-                    local_diffs = [
-                        round(strikes[i + 1] - strikes[i], 2)
-                        for i in range(max(0, mid_idx - 5), min(len(strikes) - 1, mid_idx + 5))
-                        if strikes[i + 1] > strikes[i]
-                    ]
-                    self._strike_steps[sym] = min(local_diffs) if local_diffs else round(strikes[1] - strikes[0], 2)
-                else:
-                    self._strike_steps[sym] = 10.0
+                by_name_exp: Dict[str, Dict[str, List[dict]]] = {}
+                fut_expiry: Dict[str, str] = {}
+                for item in raw_list:
+                    seg = item.get("segment")
+                    if seg == "NSE" and item.get("instrument_type") == "EQ":
+                        tsym = item.get("tradingsymbol", "")
+                        if tsym:
+                            self._spot_tokens[f"NSE:{tsym}"] = int(item["instrument_token"])
+                    elif seg == "INDICES":
+                        tsym = item.get("tradingsymbol", "")
+                        if tsym:
+                            self._spot_tokens[f"NSE:{tsym}"] = int(item["instrument_token"])
+                    elif seg == "NFO-OPT" and item.get("instrument_type") in ("CE", "PE"):
+                        name = str(item.get("name", "")).upper()
+                        exp = str(item.get("expiry", ""))
+                        if not name or not exp or exp < today_str:
+                            continue
+                        by_name_exp.setdefault(name, {}).setdefault(exp, []).append(item)
+                    elif seg == "NFO-FUT" and item.get("instrument_type") == "FUT":
+                        # The index itself has no tradeable depth; its front-month future does.
+                        name = str(item.get("name", "")).upper()
+                        exp = str(item.get("expiry", ""))
+                        tsym = str(item.get("tradingsymbol", ""))
+                        # NFO-FUT lists every stock future too (~200 names). Only INDEX_SPOT_MAP
+                        # names are ever quoted from this map, so keep it an index map: the
+                        # docstring above, and the memory, should not claim stock coverage.
+                        if name not in INDEX_SPOT_MAP or not exp or not tsym or exp < today_str:
+                            continue
+                        if name not in fut_expiry or exp < fut_expiry[name]:
+                            fut_expiry[name] = exp
+                            self._index_futs[name] = tsym
 
-            self._instruments_loaded = True
-            return bool(self._nfo_opts)
-        except Exception:
-            self._instruments_loaded = True
-            return False
+                for sym, exp_dict in by_name_exp.items():
+                    sorted_expiries = sorted(exp_dict.keys())
+                    nearest = sorted_expiries[0]
+                    contracts = exp_dict[nearest]
+                    self._nfo_opts[sym] = exp_dict
+                    self._nearest_expiry[sym] = nearest
+                    self._lot_sizes[sym] = int(contracts[0].get("lot_size", 1))
+                    strikes = sorted({float(c["strike"]) for c in contracts})
+                    if len(strikes) >= 2:
+                        mid_idx = len(strikes) // 2
+                        local_diffs = [
+                            round(strikes[i + 1] - strikes[i], 2)
+                            for i in range(max(0, mid_idx - 5), min(len(strikes) - 1, mid_idx + 5))
+                            if strikes[i + 1] > strikes[i]
+                        ]
+                        self._strike_steps[sym] = min(local_diffs) if local_diffs else round(strikes[1] - strikes[0], 2)
+                    else:
+                        self._strike_steps[sym] = 10.0
+
+                self._instruments_loaded = bool(self._nfo_opts)
+                return bool(self._nfo_opts)
+            except Exception:
+                return False
 
     def _index_fut_l1(
         self, symbol: str
@@ -360,6 +362,37 @@ class LiveKiteFeed:
             "lot_size": lot_sz,
             "strike_step": self._strike_steps.get(sym, 10.0),
         }
+
+    def get_contract_meta(self, contract_symbol: str, fallback_symbol: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Resolves expiry and lot_size for a specific option tradingsymbol (never nearest-expiry guess)."""
+        tsym = str(contract_symbol or "").upper().strip()
+        if not tsym:
+            return self.get_symbol_meta(fallback_symbol) if fallback_symbol else None
+        if self._ensure_instruments():
+            search_syms = [str(fallback_symbol).upper()] if (fallback_symbol and str(fallback_symbol).upper() in self._nfo_opts) else list(self._nfo_opts.keys())
+            for sym in search_syms:
+                for exp_s, c_list in (self._nfo_opts.get(sym) or {}).items():
+                    for item in c_list:
+                        if str(item.get("tradingsymbol", "")).upper() == tsym:
+                            return self.get_symbol_meta(sym, target_expiry=exp_s)
+        try:
+            from execution.data.dhan_feed import parse_kite_fno_symbol
+            parsed = parse_kite_fno_symbol(tsym)
+        except Exception:
+            parsed = None
+        if parsed:
+            und = str(parsed["underlying"]).upper()
+            target_exp = parsed.get("expiry_date")
+            if target_exp:
+                meta = self.get_symbol_meta(und, target_expiry=str(target_exp))
+                if meta:
+                    return meta
+            exp_mo = str(parsed.get("expiry_month") or "")
+            if exp_mo and self._ensure_instruments() and und in self._nfo_opts:
+                month_exps = sorted(k for k in self._nfo_opts[und].keys() if k.startswith(exp_mo))
+                if month_exps:
+                    return self.get_symbol_meta(und, target_expiry=month_exps[-1])
+        return self.get_symbol_meta(fallback_symbol) if fallback_symbol else None
 
     def get_available_universe(self, candidates: List[str]) -> List[str]:
         """Filters candidate symbols to those with active NFO-OPT contracts in instruments.json."""
@@ -462,7 +495,9 @@ class LiveKiteFeed:
             ]
             if out and use_cache:
                 cache_dir.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(out), encoding="utf-8")
+                tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(out), encoding="utf-8")
+                os.replace(tmp, cache_file)
                 return out
             # Empty intraday refetch: serve previous cache rather than blanking callers.
             return out if out else (cached_bars or [])
@@ -770,7 +805,11 @@ class LiveKiteFeed:
         if kite is None or not tradingsymbols:
             return {}
 
-        nfo_keys = [f"NFO:{s}" if not s.startswith("NFO:") else s for s in tradingsymbols]
+        nfo_keys = [
+            f"NFO:{str(s).strip().upper()}" if not str(s).strip().upper().startswith("NFO:") else str(s).strip().upper()
+            for s in tradingsymbols
+            if str(s).strip()
+        ]
         try:
             raw = kite.quote(nfo_keys)
         except Exception:
@@ -778,7 +817,7 @@ class LiveKiteFeed:
 
         parsed: Dict[str, Dict[str, Any]] = {}
         for full_key, q in raw.items():
-            short = full_key.replace("NFO:", "", 1)
+            short = full_key.replace("NFO:", "", 1).upper()
             bid_d, ask_d = _extract_5level_depth(q.get("depth"))
             with self._state_lock:
                 prev_bd, prev_ad = self._prev_opt_depth.get(short, ([], []))
@@ -786,11 +825,15 @@ class LiveKiteFeed:
                     self._prev_opt_depth[short] = (bid_d, ask_d)
             bid = bid_d[0][0] if bid_d else 0.0
             ask = ask_d[0][0] if ask_d else 0.0
+            ask_qty = int(ask_d[0][1]) if ask_d else 0
+            ask_qty5 = sum(int(lvl[1]) for lvl in ask_d[:5]) if ask_d else 0
             ltp = float(q.get("last_price", 0.0) or 0.0)
             parsed[short] = {
                 "ltp": ltp,
                 "bid": bid,
                 "ask": ask,
+                "ask_qty": ask_qty,
+                "ask_qty5": ask_qty5,
                 "oi": int(q.get("oi", 0) or 0),
                 "volume": int(q.get("volume", 0) or 0),
                 "mark": bid if bid > 0 else ltp,

@@ -414,13 +414,29 @@ def evaluate_triggers_against_quotes(
                         })
                         long_ask = -1.0
                         break
+                if long_ask >= 0.0 and "ask_qty" not in long_q and "ask_qty5" not in long_q and isinstance(long_q.get("ask_depth"), list):
+                    d_ask_qty = 0
+                    for lv in long_q["ask_depth"]:
+                        if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+                            d_ask_qty += int(lv[1] or 0)
+                        elif isinstance(lv, dict):
+                            d_ask_qty += int(lv.get("quantity") or lv.get("qty") or 0)
+                    if d_ask_qty <= 0:
+                        trg["status_reason"] = "SNIPER_ASK_DEPTH_VETO:ask_depth=0"
+                        dirty = True
+                        events.append({
+                            "trigger_id": tid, "symbol": sym, "event": "SNIPER_ASK_DEPTH_VETO",
+                            "spot": spot, "contract": contract, "depth_key": "ask_depth",
+                        })
+                        long_ask = -1.0
                 if long_ask < 0.0:
                     continue
 
-                # 2. Spread / ask-pull guard
+                # 2. Spread / ask-pull guard (normalized by option mid price)
                 max_spread_pct = trg.get("max_spread_pct")
                 if max_spread_pct is not None and long_bid > 0.0 and long_ask > 0.0:
-                    spread_pct = ((long_ask - long_bid) / long_ask) * 100.0
+                    mid = 0.5 * (long_ask + long_bid)
+                    spread_pct = ((long_ask - long_bid) / max(0.05, mid)) * 100.0
                     if spread_pct > float(max_spread_pct):
                         trg["status_reason"] = f"SNIPER_SPREAD_VETO:{spread_pct:.2f}%>{float(max_spread_pct):.2f}%"
                         dirty = True
@@ -512,17 +528,28 @@ def evaluate_triggers_against_quotes(
             if sl_val is None and resolved_entry > 0.0:
                 sl_val = round(max(0.05, resolved_entry * 0.70), 2)
 
-            exec_res = entry_executor(
-                symbol=sym,
-                direction=str(trg["direction"]),
-                contract=str(trg.get("contract") or ""),
-                short_contract=str(trg.get("short_contract") or "") or None,
-                lots=int(trg["lots"]),
-                stop_loss_option=sl_val,
-                spot_stop_loss=trg.get("spot_stop_loss"),
-                target_option=trg.get("target_option"),
-                thesis=f"[ARMED_TRIGGER {tid} @ spot {trg.get('triggered_spot')}] {trg.get('thesis', '')}".strip(),
-            )
+            exec_kw: Dict[str, Any] = {
+                "symbol": sym,
+                "direction": str(trg["direction"]),
+                "contract": str(trg.get("contract") or ""),
+                "short_contract": str(trg.get("short_contract") or "") or None,
+                "lots": int(trg["lots"]),
+                "stop_loss_option": sl_val,
+                "spot_stop_loss": trg.get("spot_stop_loss"),
+                "target_option": trg.get("target_option"),
+                "thesis": f"[ARMED_TRIGGER {tid} @ spot {trg.get('triggered_spot')}] {trg.get('thesis', '')}".strip(),
+            }
+            if trg.get("max_spread_pct") is not None:
+                import inspect
+                try:
+                    params = inspect.signature(entry_executor).parameters
+                    if "max_spread_pct" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        exec_kw["max_spread_pct"] = float(trg["max_spread_pct"])
+                except (TypeError, ValueError):
+                    pass
+            exec_res = entry_executor(**exec_kw)
         except Exception as exc:
             exec_res = {"status": "ERROR", "error": str(exc)}
 

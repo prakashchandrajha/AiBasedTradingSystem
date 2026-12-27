@@ -144,6 +144,10 @@ def run_preflight(
                     if hasattr(dhan_feed, "fetch_fundlimit"):
                         funds = dhan_feed.fetch_fundlimit() or {}
                         dhan_info["available_balance_inr"] = funds.get("available_balance")
+                    if hasattr(dhan_feed, "_ensure_scrip_index"):
+                        dhan_info["scrip_master_ready"] = bool(
+                            dhan_feed._ensure_scrip_index(allow_download=True)
+                        )
                 else:
                     # Do not report valid=True when /v2/profile rejects the token (e.g. DH-906).
                     dhan_info["valid"] = False

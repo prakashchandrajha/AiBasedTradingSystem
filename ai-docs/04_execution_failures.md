@@ -94,6 +94,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `INVALID_RECLAIM_LEVEL` | Two-stage `reclaim_from_spot` sits on the wrong side of `spot_trigger` (`GTE` needs `< spot_trigger`; `LTE` needs `> spot_trigger`). | Set `reclaim_from_spot` strictly beyond the trigger on the touch side. |
 | `INVALID_SPOT_CONDITION` | The spot condition cannot be parsed. | Re-derive it from a completed bar. |
 | `INVALID_SPOT_SL` | The spot stop sits on the wrong side of the live spot. | Re-derive the spot stop from the bar. |
+| `INSUFFICIENT_LIVE_MARGIN` | Live Dhan available margin is below the estimated capital needed for the order. | Reject entry before placing order; stand aside or resize down. |
 | `INVALID_SPOT_TRIGGER` | The spot trigger is not a valid price. | Re-derive it from a completed bar. |
 | `INVALID_SYMBOL` | The symbol is not in the master. | Do not trade it; re-read the universe. |
 | `INVALID_TRAIL_SL` | The requested trail is looser than the current stop or sits through the mark. | Only tighten; re-derive it from the band. |
@@ -148,6 +149,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `OUTSIDE_ENTRY_WINDOW` | The entry would fall outside the session window. | No order; wait for the window. |
 | `PARTIAL_BOOKED` | Part of the position was booked. | Update the stop on the remainder; re-read `position_math`. |
 | `PARTIAL_BOOK_FAILED` | The partial book did not execute. | The full position is still open: retry once, then alert. |
+| `PARTIAL_EXIT_FILL` | A live `SELL` exit filled fewer units than requested (`PART_TRADED` / timeout cancel). | Close only filled lots in SQLite, keep remaining lots open, and re-arm `SL-L` immediately. |
 | `PARTIAL_PROFIT_BOOK_CIO` | A profit-taking partial was executed. | Trail the remainder; do not re-add. |
 | `PARTIAL_SQUAREOFF_RETRY_NEEDED` | A partial square-off needs a retry. | Retry once; the remainder stays open. |
 | `PART_TRADED` | Dhan reported a partially filled active order leg. | Track actual filled quantity and unwind/cancel any unmatched leg. |
@@ -174,6 +176,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SL_L_CANCEL_NOT_CONFIRMED` | Rotation aborted because cancelling the prior Dhan `SL-L` left the order in an active status (`PENDING`/`TRANSIT`/`PART_TRADED`); replacement placement skipped to prevent double-SELL. | Verify resting `SL-L` status in portfolio before modifying/re-rotating. |
 | `SL_L_LPP_SYNCED` | Live `monitor_resting_sl_l` modified resting Dhan `SL-L` limit upward into current NSE `LPP_low` band (see `LPP_SYNC` alert). | Confirm updated `SL-L` limit price in order book. |
 | `SL_L_MOD_ROTATED` | Resting Dhan `SL-L` approached the 25-modification cap (or rejected a mod); cancelled safely and placed a fresh `SL-L`. | Confirm replacement `exchange_sl_order_id` is open in ledger/order book. |
+| `SL_L_MISSING_ORDER_ID` | Dhan accepted a resting `SL-L` but neither the response nor the order query returned an order id. | Treat the stop as unverified: inspect the broker order book and act on the `LIVE_SL_L_UNPROTECTED` alert. |
 | `SL_L_REARMED` | Guardian detected a cancelled/rejected resting Dhan `SL-L` and re-armed a replacement order. | Verify `LIVE_SL_L_REARMED` alert and replacement `exchange_sl_order_id`. |
 | `SL_L_REARM_FAILED` | Guardian detected a dead resting Dhan `SL-L` and re-arming failed (e.g., LPP band rejection). | Inspect `LIVE_SL_L_UNPROTECTED` alert; Guardian software stops remain active while manual order-book check runs. |
 | `SL_L_ROTATE_CANCEL_PENDING` | Alert: Dhan `SL-L` rotation aborted because prior order stayed active after cancel/poll (`SL_L_CANCEL_NOT_CONFIRMED`). | Keep monitoring existing `exchange_sl_order_id`; never double-place until cancel is confirmed. |

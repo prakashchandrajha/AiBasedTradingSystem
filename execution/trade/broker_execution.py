@@ -7,6 +7,8 @@ Toggled seamlessly via strategy.yaml: external_cio_authority.target_venue = "PAP
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import re
 import threading
@@ -15,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     from zoneinfo import ZoneInfo
@@ -38,15 +40,61 @@ def round_nse_tick(price: float, tick: float = 0.05) -> float:
     return max(0.05, round(round(price / tick) * tick, 2))
 
 
+_TRADE_ACTION_LOCKS: Dict[str, threading.RLock] = {}
+_TRADE_ACTION_LOCKS_GUARD = threading.Lock()
+_TRADE_ACTION_LOCAL = threading.local()
+
+
+@contextmanager
+def trade_action_lock(db_path: Path | str, trade_id: Optional[int] = None) -> Iterator[None]:
+    """Reentrant thread + cross-process lock per ledger DB (serializes Guardian, UI, monitor_resting_sl_l)."""
+    del trade_id
+    key = str(Path(db_path).resolve())
+    with _TRADE_ACTION_LOCKS_GUARD:
+        tlock = _TRADE_ACTION_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _TRADE_ACTION_LOCKS[key] = tlock
+    depths = getattr(_TRADE_ACTION_LOCAL, "depths", None)
+    if depths is None:
+        depths = {}
+        _TRADE_ACTION_LOCAL.depths = depths
+    lock_path = Path(f"{key}.trade.lock")
+    with tlock:
+        depth = int(depths.get(key, 0))
+        if depth > 0:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = depth
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def parse_option_strike(tradingsymbol: str) -> float:
     """Extracts numeric strike price from an NSE weekly/monthly option tradingsymbol."""
     sym = str(tradingsymbol or "").upper().strip()
     if not sym:
         return 0.0
-    m_wk = re.search(r"\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
+    m_wk = re.search(
+        r"^(?:NIFTYNXT50|SENSEX50|[A-Z0-9&-]*?[A-Z&-])\d{2}[1-9OND]\d{2}(\d+(?:\.\d+)?)(?:CE|PE)$",
+        sym,
+    )
     if m_wk:
         return float(m_wk.group(1))
-    m_mo = re.search(r"[A-Z]{3}(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
+    m_mo = re.search(
+        r"^(?:NIFTYNXT50|SENSEX50|[A-Z0-9&-]*?[A-Z&-])\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d+(?:\.\d+)?)(?:CE|PE)$",
+        sym,
+    )
     if m_mo:
         return float(m_mo.group(1))
     m_fall = re.search(r"(\d+(?:\.\d+)?)(?:CE|PE)$", sym)
@@ -202,6 +250,7 @@ class BaseExecutionBroker(ABC):
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
         new_spot_sl: Optional[float] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Manages active position: exit, book profit, partial book, or trail SL."""
         raise NotImplementedError
@@ -212,6 +261,7 @@ class BaseExecutionBroker(ABC):
         open_trades: List[Dict[str, Any]],
         live_quotes: Dict[str, Any],
         reason: str,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Executes mandatory EOD square-off across all open positions."""
         raise NotImplementedError
@@ -636,8 +686,21 @@ class BaseExecutionBroker(ABC):
     ) -> None:
         """Updates remaining runner stop loss (option and/or spot) cleanly after a partial book."""
         trade_id = int(trade["trade_id"])
-        sl_upd = round(float(new_sl), 2) if (new_sl is not None and new_sl > float(trade["stop_loss"])) else None
-        spot_upd = round(float(new_spot_sl), 2) if new_spot_sl is not None else None
+        sl_upd = (
+            round_nse_tick(float(new_sl))
+            if (new_sl is not None and round_nse_tick(float(new_sl)) > float(trade["stop_loss"]))
+            else None
+        )
+        spot_upd: Optional[float] = None
+        if new_spot_sl is not None:
+            cand_spot = round(float(new_spot_sl), 2)
+            old_spot = trade.get("spot_stop_loss")
+            d_str = str(trade.get("direction") or "").upper()
+            is_pe = "PE" in d_str
+            if old_spot is None or float(old_spot) <= 0.0:
+                spot_upd = cand_spot
+            elif (not is_pe and cand_spot > float(old_spot)) or (is_pe and cand_spot < float(old_spot)):
+                spot_upd = cand_spot
         if sl_upd is not None or spot_upd is not None:
             self.ledger.update_stop_loss(trade_id, new_stop_loss=sl_upd, new_spot_stop_loss=spot_upd)
             if sl_upd is not None:
@@ -656,19 +719,26 @@ def _simulate_depth_walk_px(
     if not isinstance(quote_row, dict) or quantity <= 0:
         return round(float(fallback_px), 2)
     is_buy = str(side or "").upper().startswith("BUY")
-    levels: List[Dict[str, Any]] = []
+    levels: List[Any] = []
     depth = quote_row.get("depth")
     if isinstance(depth, dict):
         levels = list(depth.get("sell" if is_buy else "buy") or [])
     if not levels:
         levels = list(quote_row.get("asks" if is_buy else "bids") or [])
-    valid = [
-        (float(lv.get("price") or lv.get("px") or 0.0), int(lv.get("quantity") or lv.get("qty") or 0))
-        for lv in levels
-        if isinstance(lv, dict)
-        and float(lv.get("price") or lv.get("px") or 0.0) > 0
-        and int(lv.get("quantity") or lv.get("qty") or 0) > 0
-    ]
+    if not levels:
+        levels = list(quote_row.get("ask_depth" if is_buy else "bid_depth") or [])
+    valid: List[Tuple[float, int]] = []
+    for lv in levels:
+        if isinstance(lv, dict):
+            px = float(lv.get("price") or lv.get("px") or 0.0)
+            q = int(lv.get("quantity") or lv.get("qty") or 0)
+        elif isinstance(lv, (list, tuple)) and len(lv) >= 2:
+            px = float(lv[0] or 0.0)
+            q = int(lv[1] or 0)
+        else:
+            continue
+        if px > 0.0 and q > 0:
+            valid.append((px, q))
     if not valid or len(valid) <= 1 or quantity <= valid[0][1]:
         return round(float(fallback_px), 2)
     rem = int(quantity)
@@ -821,51 +891,77 @@ class PaperExecutionBroker(BaseExecutionBroker):
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
         new_spot_sl: Optional[float] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         trade_id = int(trade["trade_id"])
-        contract = trade["symbol"]
         act = action.upper()
-
-        if act == "TRAIL_SL":
-            return self._validate_and_execute_trail(
-                trade=trade,
-                mark=mark,
-                reason=reason,
-                regime=regime,
-                venue_label="PAPER",
-                new_sl=new_sl,
-                new_spot_sl=new_spot_sl,
-            )
-
-        if act == "PARTIAL_BOOK":
-            book_lots = int(exit_lots or max(1, int(trade["lots"]) // 2))
-            res = self.ledger.partial_close_trade(
-                trade_id,
-                book_lots,
-                mark,
-                exit_reason=f"CIO_PARTIAL_BOOK:{reason[:40]}",
-                short_exit_price=short_mark,
-            )
-            if res and (new_sl is not None or new_spot_sl is not None):
-                self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
-            if res:
-                self.ledger.log_cio_decision(
-                    action="PARTIAL_BOOK", trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime, reasoning=reason, context={**res, "venue": "PAPER"},
+        with trade_action_lock(self.ledger.db_path, trade_id):
+            if hasattr(self.ledger, "get_open_trades"):
+                open_now = next(
+                    (t for t in self.ledger.get_open_trades() if int(t["trade_id"]) == trade_id),
+                    None,
                 )
-            return {"status": "PARTIAL_BOOKED", "venue": "PAPER", **res} if res else {"status": "ERROR", "reason": "PARTIAL_BOOK_FAILED"}
+                if not open_now:
+                    return {"status": "ERROR", "reason": "OPEN_TRADE_NOT_FOUND"}
+                trade = dict(open_now)
+            contract = trade["symbol"]
 
-        if act in ("BOOK_PROFIT", "EXIT"):
-            reason_tag = reason if reason.startswith(("GUARDIAN_", "HARD_EOD_", "HARD_E5_", "STOP_LOSS_")) else f"CIO_{act}"
-            res = self.ledger.close_trade(trade_id, mark, exit_reason=reason_tag, short_exit_price=short_mark)
-            if res:
-                self.ledger.log_cio_decision(
-                    action=act, trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime, reasoning=reason, context={**res, "venue": "PAPER"},
+            if act == "TRAIL_SL":
+                return self._validate_and_execute_trail(
+                    trade=trade,
+                    mark=mark,
+                    reason=reason,
+                    regime=regime,
+                    venue_label="PAPER",
+                    new_sl=new_sl,
+                    new_spot_sl=new_spot_sl,
                 )
-            return {"status": "CLOSED", "venue": "PAPER", "reason": reason, **res} if res else {"status": "ERROR", "reason": "CLOSE_FAILED"}
 
-        return {"status": "ERROR", "reason": f"UNSUPPORTED_ACTION:{act}"}
+            if act == "PARTIAL_BOOK":
+                open_lots = max(1, int(trade["lots"]))
+                book_lots = int(exit_lots or max(1, open_lots // 2))
+                is_full_close = book_lots >= open_lots
+                res = self.ledger.partial_close_trade(
+                    trade_id,
+                    book_lots,
+                    mark,
+                    exit_reason=f"CIO_PARTIAL_BOOK:{reason[:40]}",
+                    short_exit_price=short_mark,
+                    exit_ts=exit_ts,
+                )
+                if res and not is_full_close and (new_sl is not None or new_spot_sl is not None):
+                    self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
+                if res:
+                    self.ledger.log_cio_decision(
+                        action="EXIT" if is_full_close else "PARTIAL_BOOK",
+                        trade_id=trade_id,
+                        underlying=trade["underlying"],
+                        contract=contract,
+                        regime=regime,
+                        reasoning=reason,
+                        context={**res, "venue": "PAPER"},
+                    )
+                if not res:
+                    return {"status": "ERROR", "reason": "PARTIAL_BOOK_FAILED"}
+                return {"status": "CLOSED" if is_full_close else "PARTIAL_BOOKED", "venue": "PAPER", **res}
+
+            if act in ("BOOK_PROFIT", "EXIT"):
+                reason_tag = reason if reason.startswith(("GUARDIAN_", "HARD_EOD_", "HARD_E5_", "STOP_LOSS_")) else f"CIO_{act}"
+                res = self.ledger.close_trade(
+                    trade_id,
+                    mark,
+                    exit_reason=reason_tag,
+                    short_exit_price=short_mark,
+                    exit_ts=exit_ts,
+                )
+                if res:
+                    self.ledger.log_cio_decision(
+                        action=act, trade_id=trade_id, underlying=trade["underlying"],
+                        contract=contract, regime=regime, reasoning=reason, context={**res, "venue": "PAPER"},
+                    )
+                return {"status": "CLOSED", "venue": "PAPER", "reason": reason, **res} if res else {"status": "ERROR", "reason": "CLOSE_FAILED"}
+
+            return {"status": "ERROR", "reason": f"UNSUPPORTED_ACTION:{act}"}
 
     def square_off_all(
         self,
@@ -873,6 +969,7 @@ class PaperExecutionBroker(BaseExecutionBroker):
         live_quotes: Dict[str, Any],
         reason: str,
         last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         closed_count = 0
         total_realized_net = 0.0
@@ -886,7 +983,7 @@ class PaperExecutionBroker(BaseExecutionBroker):
             if not live_quotes.get(sym):
                 fallback_trades.append(int(tid))
                 print(f" ⚠️ [PAPER RESILIENCE] Live quote missing for #{tid} ({sym}); squaring off at fallback mark ₹{mark:.2f}.")
-            res = self.ledger.close_trade(tid, mark, reason, short_exit_price=short_exit)
+            res = self.ledger.close_trade(tid, mark, reason, short_exit_price=short_exit, exit_ts=exit_ts)
 
             total_friction += res.get("friction", 0.0)
             total_realized_net += res.get("net_pnl", 0.0)
@@ -1345,6 +1442,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                             trade_id,
                             new_entry_price=long_in,
                             new_stop_loss=round(max(0.05, long_in - spread_stop_dist), 2),
+                            actual_short_exit_price=round(actual_short_ex, 2),
                         )
                     return None, net_mark, actual_short_ex, f"LONG_LEG_EXIT_FAILED_AFTER_SHORT_CLOSE:{exc}"
 
@@ -1372,74 +1470,85 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         new_sl: Optional[float] = None,
         short_mark: Optional[float] = None,
         new_spot_sl: Optional[float] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         trade_id = int(trade["trade_id"])
-        contract = trade["symbol"]
         act = action.upper()
-
-        if act == "TRAIL_SL":
-            return self._validate_and_execute_trail(
-                trade=trade,
-                mark=mark,
-                reason=reason,
-                regime=regime,
-                venue_label="LIVE",
-                new_sl=new_sl,
-                new_spot_sl=new_spot_sl,
-            )
-
-        if act in ("BOOK_PROFIT", "EXIT"):
-            kite = self._get_kite()
-            qty = int(trade["quantity"])
-            order_id, fill_net, fill_short, err = self._exit_live_position(
-                kite, trade, qty, mark, short_mark, is_partial=False,
-            )
-            if err:
-                return {"status": "LIVE_EXIT_REJECTED", "venue": "LIVE", "error": err}
-
-            reason_prefix = reason if reason.startswith(("GUARDIAN_", "HARD_EOD_", "HARD_E5_", "STOP_LOSS_")) else "LIVE_EXCHANGE_EXIT"
-            res = self.ledger.close_trade(
-                trade_id, fill_net, exit_reason=f"{reason_prefix}:{order_id}", short_exit_price=fill_short,
-            )
-            if res:
-                self.ledger.log_cio_decision(
-                    action=act, trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime, reasoning=reason,
-                    context={**res, "venue": "LIVE", "exchange_order_id": order_id},
+        with trade_action_lock(self.ledger.db_path, trade_id):
+            if hasattr(self.ledger, "get_open_trades"):
+                open_now = next(
+                    (t for t in self.ledger.get_open_trades() if int(t["trade_id"]) == trade_id),
+                    None,
                 )
-            return {"status": "CLOSED", "venue": "LIVE", "reason": reason, "exchange_order_id": order_id, **res} if res else {"status": "ERROR", "reason": "CLOSE_FAILED"}
+                if not open_now:
+                    return {"status": "ERROR", "reason": "OPEN_TRADE_NOT_FOUND"}
+                trade = dict(open_now)
+            contract = trade["symbol"]
 
-        if act == "PARTIAL_BOOK":
-            open_lots = int(trade["lots"])
-            book_lots = int(exit_lots or max(1, open_lots // 2))
-            if book_lots >= open_lots:
-                return self.execute_exit(trade, mark, "EXIT", reason, regime, exit_lots=None, new_sl=new_sl, short_mark=short_mark, new_spot_sl=new_spot_sl)
-
-            kite = self._get_kite()
-            lot_size = max(1, int(trade["quantity"]) // max(1, open_lots))
-            exit_qty = book_lots * lot_size
-            order_id, fill_net, fill_short, err = self._exit_live_position(
-                kite, trade, exit_qty, mark, short_mark, is_partial=True,
-            )
-            if err:
-                return {"status": "LIVE_PARTIAL_REJECTED", "venue": "LIVE", "error": err}
-
-            res = self.ledger.partial_close_trade(
-                trade_id, book_lots, fill_net,
-                exit_reason=f"LIVE_EXCHANGE_PARTIAL:{order_id}",
-                short_exit_price=fill_short,
-            )
-            if res and (new_sl is not None or new_spot_sl is not None):
-                self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
-            if res:
-                self.ledger.log_cio_decision(
-                    action="PARTIAL_BOOK", trade_id=trade_id, underlying=trade["underlying"],
-                    contract=contract, regime=regime, reasoning=reason,
-                    context={**res, "venue": "LIVE", "exchange_order_id": order_id},
+            if act == "TRAIL_SL":
+                return self._validate_and_execute_trail(
+                    trade=trade,
+                    mark=mark,
+                    reason=reason,
+                    regime=regime,
+                    venue_label="LIVE",
+                    new_sl=new_sl,
+                    new_spot_sl=new_spot_sl,
                 )
-            return {"status": "PARTIAL_BOOKED", "venue": "LIVE", "exchange_order_id": order_id, **res} if res else {"status": "ERROR", "reason": "PARTIAL_BOOK_FAILED"}
 
-        return {"status": "ERROR", "reason": f"UNSUPPORTED_ACTION:{act}"}
+            if act in ("BOOK_PROFIT", "EXIT"):
+                kite = self._get_kite()
+                qty = int(trade["quantity"])
+                order_id, fill_net, fill_short, err = self._exit_live_position(
+                    kite, trade, qty, mark, short_mark, is_partial=False,
+                )
+                if err:
+                    return {"status": "LIVE_EXIT_REJECTED", "venue": "LIVE", "error": err}
+
+                reason_prefix = reason if reason.startswith(("GUARDIAN_", "HARD_EOD_", "HARD_E5_", "STOP_LOSS_")) else "LIVE_EXCHANGE_EXIT"
+                res = self.ledger.close_trade(
+                    trade_id, fill_net, exit_reason=f"{reason_prefix}:{order_id}", short_exit_price=fill_short, exit_ts=exit_ts,
+                )
+                if res:
+                    self.ledger.log_cio_decision(
+                        action=act, trade_id=trade_id, underlying=trade["underlying"],
+                        contract=contract, regime=regime, reasoning=reason,
+                        context={**res, "venue": "LIVE", "exchange_order_id": order_id},
+                    )
+                return {"status": "CLOSED", "venue": "LIVE", "reason": reason, "exchange_order_id": order_id, **res} if res else {"status": "ERROR", "reason": "CLOSE_FAILED"}
+
+            if act == "PARTIAL_BOOK":
+                open_lots = int(trade["lots"])
+                book_lots = int(exit_lots or max(1, open_lots // 2))
+                if book_lots >= open_lots:
+                    return self.execute_exit(trade, mark, "EXIT", reason, regime, exit_lots=None, new_sl=new_sl, short_mark=short_mark, new_spot_sl=new_spot_sl, exit_ts=exit_ts)
+
+                kite = self._get_kite()
+                lot_size = max(1, int(trade["quantity"]) // max(1, open_lots))
+                exit_qty = book_lots * lot_size
+                order_id, fill_net, fill_short, err = self._exit_live_position(
+                    kite, trade, exit_qty, mark, short_mark, is_partial=True,
+                )
+                if err:
+                    return {"status": "LIVE_PARTIAL_REJECTED", "venue": "LIVE", "error": err}
+
+                res = self.ledger.partial_close_trade(
+                    trade_id, book_lots, fill_net,
+                    exit_reason=f"LIVE_EXCHANGE_PARTIAL:{order_id}",
+                    short_exit_price=fill_short,
+                    exit_ts=exit_ts,
+                )
+                if res and (new_sl is not None or new_spot_sl is not None):
+                    self._apply_partial_runner_sl(trade, res, new_sl, new_spot_sl)
+                if res:
+                    self.ledger.log_cio_decision(
+                        action="PARTIAL_BOOK", trade_id=trade_id, underlying=trade["underlying"],
+                        contract=contract, regime=regime, reasoning=reason,
+                        context={**res, "venue": "LIVE", "exchange_order_id": order_id},
+                    )
+                return {"status": "PARTIAL_BOOKED", "venue": "LIVE", "exchange_order_id": order_id, **res} if res else {"status": "ERROR", "reason": "PARTIAL_BOOK_FAILED"}
+
+            return {"status": "ERROR", "reason": f"UNSUPPORTED_ACTION:{act}"}
 
     def square_off_all(
         self,
@@ -1447,6 +1556,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
         live_quotes: Dict[str, Any],
         reason: str,
         last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
         kite = self._get_kite()
         closed_count = 0
@@ -1471,7 +1581,7 @@ class LiveKiteExecutionBroker(BaseExecutionBroker):
                 failed_count += 1
                 continue
 
-            res = self.ledger.close_trade(tid, fill_net, f"{reason}:{order_id}", short_exit_price=fill_short)
+            res = self.ledger.close_trade(tid, fill_net, f"{reason}:{order_id}", short_exit_price=fill_short, exit_ts=exit_ts)
             total_friction += res.get("friction", 0.0)
             total_realized_net += res.get("net_pnl", 0.0)
             closed_count += 1

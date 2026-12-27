@@ -22,7 +22,7 @@ from execution.trade.armed_triggers import (
     normalize_spot_condition as _normalize_spot_condition,
     save_json_records_unlocked,
 )
-from execution.trade.broker_execution import resolve_trade_mark_from_quotes
+from execution.trade.broker_execution import resolve_trade_mark_from_quotes, round_nse_tick
 
 EXECUTION_DIR = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = EXECUTION_DIR / "runtime"
@@ -193,7 +193,7 @@ def arm_exit(
         tgt_opt_val = round(float(target_option), 2)
         if tgt_opt_val <= 0.0:
             return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_opt_val}<=0"}
-        if act in ("BOOK_PROFIT", "PARTIAL_BOOK") and entry_px > 0.0 and tgt_opt_val <= entry_px:
+        if act in ("BOOK_PROFIT", "PARTIAL_BOOK", "EXIT") and entry_px > 0.0 and tgt_opt_val <= entry_px:
             return {"status": "REJECTED", "reason": f"INVALID_EXIT_TARGET:{tgt_opt_val}<=entry_{entry_px}"}
 
     spot_cond_clean = _normalize_spot_condition(spot_condition)
@@ -230,6 +230,24 @@ def arm_exit(
             floor_pts = round(floor_val / qty, 4)
         giveback_armed = initial_peak_pts >= activate_pts
 
+    est_charges_warning: Optional[str] = None
+    if has_giveback and floor_val is not None:
+        try:
+            from execution.trade.paper_ledger import AIPaperLedger
+
+            if trade.get("short_contract"):
+                s_in = float(trade.get("short_entry_price") or 0.0)
+                est_fric = AIPaperLedger.calculate_vertical_spread_friction(entry_px + s_in, entry_px + s_in, s_in, s_in, qty)
+            else:
+                est_fric = AIPaperLedger.calculate_indian_friction(entry_px, entry_px, qty)
+            if floor_val <= est_fric:
+                est_charges_warning = (
+                    f"floor_profit_inr (₹{floor_val:.2f} gross) <= est charges ₹{est_fric:.2f} "
+                    f"(net exit would be ~₹{floor_val - est_fric:+.2f})"
+                )
+        except Exception:
+            pass
+
     exit_lots_val: Optional[int] = None
     if act == "PARTIAL_BOOK":
         if open_lots < 2:
@@ -242,7 +260,7 @@ def arm_exit(
         if exit_lots_val <= 0:
             return {"status": "REJECTED", "reason": f"INVALID_EXIT_LOTS:{exit_lots_val}"}
 
-    new_sl_val = round(float(new_sl), 2) if new_sl is not None else None
+    new_sl_val = round_nse_tick(float(new_sl)) if new_sl is not None else None
     new_spot_sl_val = round(float(new_spot_sl), 2) if new_spot_sl is not None else None
     if act == "TRAIL_SL":
         if new_sl_val is None and new_spot_sl_val is None:
@@ -302,7 +320,10 @@ def arm_exit(
         exits.append(record)
         save_json_records_unlocked(path, exits, key="exits")
 
-    return {"status": "ARMED_EXIT", "exit_rule": record}
+    out_res: Dict[str, Any] = {"status": "ARMED_EXIT", "exit_rule": record}
+    if est_charges_warning:
+        out_res["warning"] = est_charges_warning
+    return out_res
 
 
 def cancel_exit(
@@ -381,6 +402,7 @@ def evaluate_exits_against_quotes(
     now_ts: Optional[float] = None,
     exit_path: Optional[Path] = None,
     last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+    ledger: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """
     Evaluates all ARMED exit rules against current open trades, option marks, and spot LTPs.
@@ -392,7 +414,17 @@ def evaluate_exits_against_quotes(
     ts = float(now_ts if now_ts is not None else time.time())
     trades_by_id: Dict[int, Dict[str, Any]] = {int(t["trade_id"]): t for t in open_trades if t.get("trade_id")}
     marks_by_tid: Dict[int, Tuple[float, Optional[float]]] = {}
+    has_live_mark_by_tid: Dict[int, bool] = {}
+    q_map = contract_quotes if isinstance(contract_quotes, dict) else {}
     for tid, tr in trades_by_id.items():
+        lsym = str(tr.get("symbol") or "").upper()
+        ssym = str(tr.get("short_contract") or "").upper()
+        lq = q_map.get(lsym)
+        sq = q_map.get(ssym) if ssym else None
+        l_live = isinstance(lq, dict) and float(lq.get("bid") or lq.get("mark") or lq.get("ltp") or lq.get("ask") or 0.0) > 0.0
+        s_live = (not ssym) or (isinstance(sq, dict) and float(sq.get("ask") or sq.get("mark") or sq.get("ltp") or sq.get("bid") or 0.0) > 0.0)
+        has_cached = bool(last_known_marks and tid in last_known_marks and float(last_known_marks[tid][0] or 0.0) > 0.0)
+        has_live_mark_by_tid[tid] = bool((l_live and s_live) or has_cached)
         marks_by_tid[tid] = resolve_trade_mark_from_quotes(tr, contract_quotes, last_known_marks=last_known_marks)
 
     events: List[Dict[str, Any]] = []
@@ -436,17 +468,18 @@ def evaluate_exits_against_quotes(
                 continue
 
             mark, short_mark = marks_by_tid.get(tid, (0.0, None))
+            has_live_mark = has_live_mark_by_tid.get(tid, False)
             entry_px = float(trade.get("entry_price") or rule.get("entry_price") or 0.0)
             qty = max(1, int(trade.get("quantity") or 1))
             und = str(trade.get("underlying") or rule.get("symbol") or "").upper()
             spot = float(spot_ltps.get(und) or 0.0)
 
-            curr_pts = (mark - entry_px) if (mark > 0.0 and entry_px > 0.0) else 0.0
+            curr_pts = (mark - entry_px) if (has_live_mark and mark > 0.0 and entry_px > 0.0) else 0.0
             trigger_code: Optional[str] = None
             trigger_detail: str = ""
 
-            # Update trailing giveback state monotonically from live mark & trade excursion
-            if rule.get("activate_pts") is not None and mark > 0.0 and entry_px > 0.0:
+            # Update trailing giveback state monotonically ONLY from genuine live/cached marks (never entry_price fallback)
+            if rule.get("activate_pts") is not None and has_live_mark and mark > 0.0 and entry_px > 0.0:
                 hist_peak_pts = max(0.0, float(trade.get("max_mark_seen") or entry_px) - entry_px)
                 prev_peak_pts = float(rule.get("_peak_pts") or 0.0)
                 peak_pts = max(prev_peak_pts, hist_peak_pts, curr_pts)
@@ -486,7 +519,7 @@ def evaluate_exits_against_quotes(
             cond_hit_detail: str = ""
             if trigger_code is None:
                 tgt_opt = rule.get("target_option")
-                if tgt_opt is not None and mark > 0.0 and mark >= float(tgt_opt):
+                if tgt_opt is not None and has_live_mark and mark > 0.0 and mark >= float(tgt_opt):
                     cond_hit_code = "EXIT_RULE_TARGET_OPTION_HIT"
                     cond_hit_detail = f"mark ₹{mark:.2f} >= target ₹{float(tgt_opt):.2f}"
                 elif rule.get("spot_target") is not None and rule.get("spot_condition") and spot > 0.0:
@@ -517,8 +550,10 @@ def evaluate_exits_against_quotes(
                     trigger_code = cond_hit_code
                     trigger_detail = cond_hit_detail
                 elif rule.get("_confirm_count"):
-                    rule["_confirm_count"] = 0
-                    dirty = True
+                    opt_missing_only = (tgt_opt is not None and rule.get("spot_target") is None and not has_live_mark)
+                    if not opt_missing_only:
+                        rule["_confirm_count"] = 0
+                        dirty = True
 
             if trigger_code is None:
                 continue
@@ -554,6 +589,31 @@ def evaluate_exits_against_quotes(
         trig_detail = str(item["_trigger_detail"])
         exec_reason = f"GUARDIAN_ARMED_EXIT_{trig_code} [{eid}] ({trig_detail}; {item.get('reason', '')})".strip()
 
+        if tid in closed_tids:
+            with _trigger_file_lock(path):
+                exits = load_json_records_unlocked(path, key="exits")
+                for row in exits:
+                    if row.get("exit_id") == eid and row.get("status") == "TRIGGERING":
+                        row["status"] = "CANCELLED"
+                        row["status_reason"] = "SUPERSEDED_BY_CLOSE"
+                save_json_records_unlocked(path, exits, key="exits")
+            continue
+
+        if ledger is not None and hasattr(ledger, "get_open_trades"):
+            fresh_trade = next((t for t in ledger.get_open_trades() if int(t["trade_id"]) == tid), None)
+            if fresh_trade is None:
+                closed_tids.add(tid)
+                with _trigger_file_lock(path):
+                    exits = load_json_records_unlocked(path, key="exits")
+                    for row in exits:
+                        if row.get("exit_id") == eid and row.get("status") == "TRIGGERING":
+                            row["status"] = "CANCELLED"
+                            row["status_reason"] = "TRADE_ALREADY_CLOSED"
+                    save_json_records_unlocked(path, exits, key="exits")
+                events.append({"exit_id": eid, "trade_id": tid, "event": "TRADE_ALREADY_CLOSED"})
+                continue
+            trade = dict(fresh_trade)
+
         try:
             exec_res = exit_executor(
                 trade=trade,
@@ -569,24 +629,63 @@ def evaluate_exits_against_quotes(
             exec_res = {"status": "ERROR", "error": str(exc)}
 
         res_status = str(exec_res.get("status") or "").upper()
-        succeeded = res_status in ("CLOSED", "PARTIAL_BOOKED", "SL_UPDATED")
+        partial_fill_keep_armed = (
+            act in ("EXIT", "BOOK_PROFIT")
+            and (
+                str(exec_res.get("reason") or "").upper() == "PARTIAL_EXIT_FILL"
+                or res_status == "PARTIAL_BOOKED"
+            )
+        )
+        succeeded = (res_status in ("CLOSED", "PARTIAL_BOOKED", "SL_UPDATED")) and not partial_fill_keep_armed
         if res_status == "CLOSED":
             closed_tids.add(tid)
+        err_reason = str(exec_res.get("reason") or exec_res.get("error") or res_status or trig_code)
+        err_upper = err_reason.upper()
+        non_retryable = (
+            res_status in ("OPEN_TRADE_NOT_FOUND", "UNSUPPORTED_ACTION", "PARTIAL_REQUIRES_MULTI_LOT")
+            or res_status.startswith("INVALID_")
+            or err_upper in ("OPEN_TRADE_NOT_FOUND", "UNSUPPORTED_ACTION", "PARTIAL_REQUIRES_MULTI_LOT")
+            or err_upper.startswith("INVALID_")
+        )
         final_status = "EXECUTED" if succeeded else "REJECTED"
-        event_name = "EXIT_RULE_EXECUTED" if succeeded else "EXIT_RULE_REJECTED"
+        rearmed_retry = False
 
         with _trigger_file_lock(path):
             exits = load_json_records_unlocked(path, key="exits")
             for row in exits:
                 if row.get("exit_id") == eid:
-                    row["status"] = final_status
-                    row["status_reason"] = str(exec_res.get("reason") or res_status or trig_code)
+                    if partial_fill_keep_armed:
+                        final_status = "ARMED"
+                        rearmed_retry = True
+                        row["status"] = "ARMED"
+                        row["triggered_ts"] = None
+                        row["status_reason"] = "PARTIAL_EXIT_FILL"
+                    elif succeeded:
+                        row["status"] = "EXECUTED"
+                        row["status_reason"] = str(exec_res.get("reason") or res_status or trig_code)
+                    elif not non_retryable:
+                        retry_cnt = int(row.get("_retry_count") or 0) + 1
+                        row["_retry_count"] = retry_cnt
+                        if retry_cnt < 3:
+                            final_status = "ARMED"
+                            rearmed_retry = True
+                            row["status"] = "ARMED"
+                            row["status_reason"] = err_reason
+                        else:
+                            final_status = "REJECTED"
+                            row["status"] = "REJECTED"
+                            row["status_reason"] = err_reason
+                    else:
+                        final_status = "REJECTED"
+                        row["status"] = "REJECTED"
+                        row["status_reason"] = err_reason
                     row["execution_result"] = exec_res
                 elif tid in closed_tids and row.get("status") == "ARMED" and int(row.get("trade_id") or 0) == tid:
                     row["status"] = "CANCELLED"
                     row["status_reason"] = "SUPERSEDED_BY_CLOSE"
             save_json_records_unlocked(path, exits, key="exits")
 
+        event_name = "EXIT_RULE_EXECUTED" if (succeeded or partial_fill_keep_armed) else "EXIT_RULE_REJECTED"
         events.append({
             "exit_id": eid,
             "trade_id": tid,
@@ -594,6 +693,8 @@ def evaluate_exits_against_quotes(
             "action": act,
             "rule_code": trig_code,
             "event": event_name,
+            "status": final_status,
+            "rearmed": rearmed_retry,
             "mark": item["_mark"],
             "spot": item.get("triggered_spot"),
             "result": exec_res,

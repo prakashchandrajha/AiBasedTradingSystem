@@ -16,6 +16,8 @@ STRICT MASTER/SLAVE INVARIANT:
 from __future__ import annotations
 
 import argparse
+import fcntl
+import inspect
 import json
 import os
 import signal
@@ -196,13 +198,20 @@ def _restart_guardian(poll_seconds: float = 4.0) -> Optional[int]:
         return None
 
 
-def _terminate_pid(pid: Optional[int]) -> None:
+def _terminate_pid(pid: Optional[int], wait_seconds: float = 2.5) -> None:
     if not pid or pid <= 0:
         return
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        pass
+        return
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.1)
 
 
 def _read_pid_file(pid_path: Path) -> Optional[int]:
@@ -520,15 +529,24 @@ def _fill_missing_exit_quotes(
     for t in trades:
         tid = int(t["trade_id"])
         ls = str(t.get("symbol") or "").upper()
-        if not ls or quotes.get(ls):
+        ss = str(t.get("short_contract") or "").upper()
+        need_long = bool(ls and not quotes.get(ls))
+        need_short = bool(ss and not quotes.get(ss))
+        if not need_long and not need_short:
             continue
         cached = (last_known_marks or {}).get(tid)
         if cached and float(cached[0]) > 0:
             fb_m = round(float(cached[0]), 2)
-            quotes[ls] = {"mark": fb_m, "bid": fb_m, "ltp": fb_m, "fallback": "LAST_KNOWN_MARK"}
-            ss = str(t.get("short_contract") or "").upper()
-            if ss and not quotes.get(ss) and len(cached) > 1 and cached[1] is not None and float(cached[1]) > 0:
-                fb_s = round(float(cached[1]), 2)
+            fb_s = (
+                round(float(cached[1]), 2)
+                if (len(cached) > 1 and cached[1] is not None and float(cached[1]) > 0)
+                else round(float(t.get("short_entry_price") or 0.0), 2)
+            )
+            if need_long:
+                # Cached spread net mark is (long_bid - short_ask); reconstruct long leg so resolve_trade_mark_from_quotes does not subtract short_ask twice.
+                long_fb = round(fb_m + fb_s, 2) if (ss and fb_s > 0) else fb_m
+                quotes[ls] = {"mark": long_fb, "bid": long_fb, "ltp": long_fb, "fallback": "LAST_KNOWN_MARK"}
+            if need_short and fb_s > 0:
                 quotes[ss] = {"mark": fb_s, "ask": fb_s, "ltp": fb_s, "fallback": "LAST_KNOWN_MARK"}
             if log_alert:
                 append_alert(
@@ -759,12 +777,26 @@ def run_guardian_cycle(
     trailed_stops: List[Dict[str, Any]] = []
 
     # 1. CAS-Aware Hard EOD Square-Off
-    if open_trades and clock["hhmm_ist"] >= clock["eod_square_off_hhmm"] and now_dt.weekday() < 5:
+    if (
+        open_trades
+        and clock.get("phase") != "HOLIDAY_CLOSED"
+        and clock["hhmm_ist"] >= clock["eod_square_off_hhmm"]
+        and now_dt.weekday() < 5
+    ):
         _fill_missing_exit_quotes(cockpit, open_trades, quotes, last_known_marks, log_alert=True)
+        sq_kw: Dict[str, Any] = {"reason": f"HARD_EOD_{clock['eod_square_off_hhmm'].replace(':', '')}"}
+        try:
+            sq_sig = inspect.signature(cockpit.broker.square_off_all)
+            if "exit_ts" in sq_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sq_sig.parameters.values()
+            ):
+                sq_kw["exit_ts"] = now_dt.isoformat()
+        except (TypeError, ValueError):
+            pass
         sq_res = cockpit.broker.square_off_all(
             open_trades,
             quotes,
-            reason=f"HARD_EOD_{clock['eod_square_off_hhmm'].replace(':', '')}",
+            **sq_kw,
         )
         append_alert(
             "CRITICAL",
@@ -780,6 +812,15 @@ def run_guardian_cycle(
     for _stale_tid in list(_SPOOF_PEAK_TRACKERS):
         if _stale_tid not in open_tids:
             _SPOOF_PEAK_TRACKERS.pop(_stale_tid, None)
+    _replay_exit_ts: Optional[str] = None
+    try:
+        ex_sig = inspect.signature(cockpit.broker.execute_exit)
+        if "exit_ts" in ex_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_sig.parameters.values()
+        ):
+            _replay_exit_ts = now_dt.isoformat()
+    except (TypeError, ValueError):
+        _replay_exit_ts = None
 
     # 2. Hard Option SL, Spot SL, E-5/E-4 Physical Delivery Protection & Deterministic Auto-Trail per Open Position
     for trade in open_trades:
@@ -850,15 +891,51 @@ def run_guardian_cycle(
                 exit_msg = f"GUARDIAN_SPOT_SL #{tid} {sym} spot {live_spot:.2f} >= SL {s_sl:.2f}"
 
         if exit_code is None:
-            meta = cockpit.feed.get_symbol_meta(sym) or {}
-            deliv_reason = _check_delivery_exit_due(sym, meta.get("expiry"), clock["hhmm_ist"], today=now_dt.date())
+            contract_exp: Optional[str] = None
+            if hasattr(cockpit.feed, "get_contract_meta"):
+                try:
+                    c_meta = cockpit.feed.get_contract_meta(long_sym, fallback_symbol=sym) or {}
+                    contract_exp = c_meta.get("expiry")
+                except Exception:
+                    contract_exp = None
+            if not contract_exp:
+                meta = cockpit.feed.get_symbol_meta(sym) or {}
+                feed_exp = str(meta.get("expiry") or "") or None
+                try:
+                    from execution.data.dhan_feed import parse_kite_fno_symbol
+                    parsed = parse_kite_fno_symbol(long_sym)
+                except Exception:
+                    parsed = None
+                if parsed and parsed.get("expiry_date"):
+                    contract_exp = str(parsed["expiry_date"])
+                elif parsed and parsed.get("expiry_month"):
+                    exp_mo = str(parsed["expiry_month"])
+                    if feed_exp and feed_exp.startswith(exp_mo):
+                        contract_exp = feed_exp
+                    else:
+                        dhan_feed = getattr(cockpit, "dhan_feed", None)
+                        if dhan_feed is not None and hasattr(dhan_feed, "resolve_contract_expiry"):
+                            try:
+                                contract_exp = dhan_feed.resolve_contract_expiry(long_sym)
+                            except Exception:
+                                contract_exp = None
+                        if not contract_exp:
+                            try:
+                                from execution.data.dhan_feed import infer_monthly_expiry_date
+                                contract_exp = infer_monthly_expiry_date(exp_mo)
+                            except Exception:
+                                contract_exp = None
+                else:
+                    contract_exp = feed_exp
+
+            deliv_reason = _check_delivery_exit_due(sym, contract_exp, clock["hhmm_ist"], today=now_dt.date())
             if deliv_reason:
                 exit_code = "HARD_DELIVERY_EXIT"
                 exit_msg = deliv_reason
             else:
                 zdte_reason = _check_zero_dte_flat_due(
                     trade=trade,
-                    expiry_str=meta.get("expiry"),
+                    expiry_str=contract_exp,
                     clock=clock,
                     policy=cockpit.policy,
                     today=now_dt.date(),
@@ -878,7 +955,7 @@ def run_guardian_cycle(
                 if exit_code == "EXPIRY_DAY_FLAT_1455"
                 else f"STOP_LOSS_{exit_code}:{exit_msg}"
             )
-            res = cockpit.broker.execute_exit(
+            ex_kw: Dict[str, Any] = dict(
                 trade=trade,
                 mark=round(mark, 2),
                 action="EXIT",
@@ -886,6 +963,9 @@ def run_guardian_cycle(
                 regime=clock["expiry_regime"],
                 short_mark=short_mark,
             )
+            if _replay_exit_ts is not None:
+                ex_kw["exit_ts"] = _replay_exit_ts
+            res = cockpit.broker.execute_exit(**ex_kw)
             append_alert("CRITICAL", exit_code, exit_msg, {"trade_id": tid, "result": res})
             exits.append({"trade_id": tid, "rule": exit_code, "result": res})
         else:
@@ -929,7 +1009,7 @@ def run_guardian_cycle(
     )
     if active_exit_rules and remaining_open:
         def _exec_from_armed_exit(**kwargs: Any) -> Dict[str, Any]:
-            return cockpit.broker.execute_exit(
+            ex_kw: Dict[str, Any] = dict(
                 trade=kwargs["trade"],
                 mark=float(kwargs["mark"]),
                 action=str(kwargs["action"]),
@@ -940,6 +1020,9 @@ def run_guardian_cycle(
                 short_mark=kwargs.get("short_mark"),
                 new_spot_sl=kwargs.get("new_spot_sl"),
             )
+            if _replay_exit_ts is not None:
+                ex_kw["exit_ts"] = _replay_exit_ts
+            return cockpit.broker.execute_exit(**ex_kw)
 
         exit_rule_events = armed_exits.evaluate_exits_against_quotes(
             open_trades=remaining_open,
@@ -949,6 +1032,7 @@ def run_guardian_cycle(
             now_ts=ts,
             exit_path=exit_path,
             last_known_marks=last_known_marks,
+            ledger=cockpit.ledger,
         )
         for ev in exit_rule_events:
             ev_name = str(ev.get("event") or "")
@@ -1059,6 +1143,41 @@ def run_guardian_cycle(
     return summary
 
 
+def _acquire_guardian_singleton_lock(once: bool) -> Any:
+    if once:
+        return None
+    lock_path = HEARTBEAT_PATH.with_name("guardian_daemon.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + 2.5
+    while True:
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+            return fh
+        except BlockingIOError:
+            fh.close()
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+
+def _release_guardian_singleton_lock(fh: Any) -> None:
+    if not fh:
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
 def run_guardian_loop(
     poll_seconds: float = 4.0,
     briefing_interval_seconds: float = 20.0,
@@ -1067,30 +1186,39 @@ def run_guardian_loop(
     enable_depth_stream: bool = True,
     once: bool = False,
 ) -> None:
-    cockpit = get_cockpit()
-    screener_srv = None
-    if enable_screener_server:
-        health = screener_bridge.is_bridge_running(port=screener_port)
-        if not health.get("running"):
-            # A restart overlaps the previous daemon's shutdown: the old `:8776` bridge can
-            # still answer the health probe (or still hold the port) for a second or two, so
-            # a single attempt either skips the start or raises OSError - and the desk is
-            # left with NO bridge once the old daemon exits (2026-12-03 handover). Retry
-            # briefly, and prove the port answers before declaring the start done.
-            for _attempt in range(4):
-                try:
-                    screener_srv = screener_bridge.start_screener_server(
-                        port=screener_port, blocking=False
-                    )
-                except OSError:
-                    screener_srv = None
-                if screener_srv is not None:
-                    break
-                if screener_bridge.is_bridge_running(port=screener_port).get("running"):
-                    break
-                time.sleep(1.5)
+    daemon_lock_fh = _acquire_guardian_singleton_lock(once)
+    if daemon_lock_fh is False:
+        append_alert(
+            "WARN",
+            "GUARDIAN_HEARTBEAT_STALE",
+            "Duplicate Guardian daemon detected (guardian_daemon.lock held); aborting.",
+        )
+        return
 
+    def _emit_startup_heartbeat(phase: str = "STARTUP") -> None:
+        try:
+            _write_heartbeat(
+                {
+                    "ts": time.time(),
+                    "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
+                    "phase": phase,
+                    "open_trades_checked": 0,
+                    "active_triggers_checked": 0,
+                    "exits": [],
+                    "trailed_stops": [],
+                    "trigger_events": [],
+                    "briefing_refreshed": False,
+                }
+            )
+        except Exception:
+            pass
+
+    cockpit: Optional[TraderCockpit] = None
+    screener_srv = None
     stop_requested = False
+    tape = None
+    depth_stream = None
+    briefing_thread: Optional[threading.Thread] = None
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
@@ -1099,65 +1227,92 @@ def run_guardian_loop(
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
-    # 4 s microstructure tape. Optional and fail-safe: a storage problem must never stop a stop-loss.
-    tape = None
     try:
-        from execution.data.tape import TapeRecorder
+        # Emit heartbeat BEFORE get_cockpit() / :8776 bridge retry waits so the watchdog
+        # never misclassifies cold startup I/O as a stale hang.
+        _emit_startup_heartbeat("STARTUP_BOOTING")
 
-        tape = TapeRecorder(RUNTIME_DIR / "tape", flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
-    except Exception:
-        tape = None
-
-    # Continuous 20-level L2 WebSocket stream on front-month index futures (CKS OFI + spoof pull).
-    # Optional and strictly fail-safe: disabled in --once mode, tests, or closed sessions.
-    depth_stream = None
-    depth_prev_books: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]], float]] = {}
-    if enable_depth_stream and not once and cockpit.dhan_feed is not None:
-        try:
-            init_clock = evaluate_session_clock(cockpit.policy)
-            if (
-                init_clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED")
-                and hasattr(cockpit.dhan_feed, "is_configured")
-                and cockpit.dhan_feed.is_configured(require_today=True)
-                and hasattr(cockpit.dhan_feed, "resolve_index_future_id")
-            ):
-                from execution.data.dhan_depth_stream import DhanDepthStream
-
-                ds = DhanDepthStream(
-                    enabled=True,
-                    stale_after_s=8.0,
-                    session_provider=cockpit.dhan_feed._resolve_session,
-                )
-                reg_count = 0
-                for idx_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
-                    fut_info = cockpit.dhan_feed.resolve_index_future_id(idx_sym)
-                    if fut_info and len(fut_info) >= 2:
-                        ds.register_instrument(idx_sym, str(fut_info[1]), str(fut_info[0]))
-                        reg_count += 1
-                if reg_count > 0 and ds.start():
-                    depth_stream = ds
-        except Exception:
-            depth_stream = None
-
-    last_briefing_ts = 0.0
-    consecutive_failures = 0
-    last_known_marks: Dict[int, Tuple[float, Optional[float]]] = {}
-    briefing_thread: Optional[threading.Thread] = None
-
-    def _async_briefing_worker(cp: TraderCockpit, tp: Any, refresh_ts: float) -> None:
-        try:
-            cp.build_briefing(force_refresh=True)
-            if tp is not None and hasattr(tp, "record_snapshot"):
-                for _snap in (getattr(cp, "_last_briefing_snapshots", None) or {}).values():
+        cockpit = get_cockpit()
+        if enable_screener_server:
+            health = screener_bridge.is_bridge_running(port=screener_port)
+            if not health.get("running"):
+                # A restart overlaps the previous daemon's shutdown: the old `:8776` bridge can
+                # still answer the health probe (or still hold the port) for a second or two, so
+                # a single attempt either skips the start or raises OSError - and the desk is
+                # left with NO bridge once the old daemon exits (2026-12-03 handover). Retry
+                # briefly, and prove the port answers before declaring the start done.
+                for _attempt in range(4):
                     try:
-                        with _TAPE_LOCK:
-                            tp.record_snapshot(_snap, ts=refresh_ts)
-                    except Exception:
-                        pass
-        except Exception as exc:
-            append_alert("WARN", "BRIEFING_REFRESH_ERROR", str(exc))
+                        screener_srv = screener_bridge.start_screener_server(
+                            port=screener_port, blocking=False
+                        )
+                    except OSError:
+                        screener_srv = None
+                    if screener_srv is not None:
+                        break
+                    if screener_bridge.is_bridge_running(port=screener_port).get("running"):
+                        break
+                    time.sleep(1.5)
 
-    try:
+        # 4 s microstructure tape. Optional and fail-safe: a storage problem must never stop a stop-loss.
+        try:
+            from execution.data.tape import TapeRecorder
+
+            tape = TapeRecorder(RUNTIME_DIR / "tape", flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
+        except Exception:
+            tape = None
+
+        # Continuous 20-level L2 WebSocket stream on front-month index futures (CKS OFI + spoof pull).
+        # Optional and strictly fail-safe: disabled in --once mode, tests, or closed sessions.
+        depth_prev_books: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]], float]] = {}
+        if enable_depth_stream and not once and cockpit.dhan_feed is not None:
+            try:
+                init_clock = evaluate_session_clock(cockpit.policy)
+                if (
+                    init_clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED")
+                    and hasattr(cockpit.dhan_feed, "is_configured")
+                    and cockpit.dhan_feed.is_configured(require_today=True)
+                    and hasattr(cockpit.dhan_feed, "resolve_index_future_id")
+                ):
+                    from execution.data.dhan_depth_stream import DhanDepthStream
+
+                    ds = DhanDepthStream(
+                        enabled=True,
+                        stale_after_s=8.0,
+                        session_provider=cockpit.dhan_feed._resolve_session,
+                    )
+                    reg_count = 0
+                    for idx_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+                        fut_info = cockpit.dhan_feed.resolve_index_future_id(idx_sym)
+                        if fut_info and len(fut_info) >= 2:
+                            ds.register_instrument(idx_sym, str(fut_info[1]), str(fut_info[0]))
+                            reg_count += 1
+                    if reg_count > 0 and ds.start():
+                        depth_stream = ds
+            except Exception:
+                depth_stream = None
+
+        last_briefing_ts = 0.0
+        consecutive_failures = 0
+        last_known_marks: Dict[int, Tuple[float, Optional[float]]] = {}
+
+        def _async_briefing_worker(cp: TraderCockpit, tp: Any, refresh_ts: float) -> None:
+            try:
+                cp.build_briefing(force_refresh=True)
+                if tp is not None and hasattr(tp, "record_snapshot"):
+                    for _snap in (getattr(cp, "_last_briefing_snapshots", None) or {}).values():
+                        try:
+                            with _TAPE_LOCK:
+                                tp.record_snapshot(_snap, ts=refresh_ts)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                append_alert("WARN", "BRIEFING_REFRESH_ERROR", str(exc))
+
+        # Write immediate startup heartbeat BEFORE synchronous reconciler / broker network I/O so
+        # the watchdog does not mistake startup latency or yesterday's stale heartbeat for a hang.
+        _emit_startup_heartbeat("STARTUP_RECONCILING")
+
         # Startup reconciliation. A ledger row left over from a previous session is not a
         # protected position, and a local success is not exchange execution: say which it is
         # before the first poll can act on a stale book.
@@ -1178,27 +1333,18 @@ def run_guardian_loop(
                     0,
                     json.dumps(startup_rec.get("mismatches"), default=str)[:2000],
                 )
-        except Exception:
-            pass
-
-        # Write an immediate startup heartbeat so the watchdog does not treat
-        # the first heavy briefing refresh as a dead Guardian.
-        try:
-            _write_heartbeat(
-                {
-                    "ts": time.time(),
-                    "timestamp_ist": datetime.now(timezone.utc).astimezone(IST).isoformat(),
-                    "phase": "STARTUP",
-                    "open_trades_checked": 0,
-                    "active_triggers_checked": 0,
-                    "exits": [],
-                    "trailed_stops": [],
-                    "trigger_events": [],
-                    "briefing_refreshed": False,
-                }
+        except Exception as exc:
+            err_txt = str(exc)[:1000]
+            is_live = getattr(getattr(cockpit, "policy", None), "target_venue", "PAPER") == "LIVE"
+            append_alert(
+                "CRITICAL" if is_live else "WARN",
+                "STARTUP_RECONCILE_MISMATCH",
+                f"Startup reconcile failed: {err_txt}",
             )
-        except Exception:
-            pass
+            if is_live:
+                _write_safe_mode("STARTUP_RECONCILE_MISMATCH", 0, f"Startup reconciler exception: {err_txt}")
+
+        _emit_startup_heartbeat("STARTUP")
 
         while not stop_requested:
             now_ts = time.time()
@@ -1249,6 +1395,7 @@ def run_guardian_loop(
                 pass
         if screener_srv is not None:
             screener_srv.stop()
+        _release_guardian_singleton_lock(daemon_lock_fh)
 
 
 def main() -> None:  # pragma: no cover

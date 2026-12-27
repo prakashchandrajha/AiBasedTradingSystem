@@ -744,3 +744,223 @@ def test_dhan_depth_stream_publish_cockpit_reuse_and_oi_movers(
     assert "CKS=" in insp["formatted_text"]
     assert "PullB=" in insp["formatted_text"]
 
+
+def test_stale_scrip_master_refreshes_on_preflight_and_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import csv
+    import os
+    import time
+    import execution.data.dhan_feed as dhan_feed_mod
+
+    header = [
+        "SEM_EXM_EXCH_ID",
+        "SEM_SEGMENT",
+        "SEM_SMST_SECURITY_ID",
+        "SEM_TRADING_SYMBOL",
+        "SEM_CUSTOM_SYMBOL",
+        "SEM_EXPIRY_DATE",
+        "SEM_STRIKE_PRICE",
+        "SEM_OPTION_TYPE",
+        "SEM_EXPIRY_FLAG",
+        "SEM_LOT_UNITS",
+    ]
+    old_row = [
+        "NSE",
+        "D",
+        "51234",
+        "NIFTY-Dec2026-25550-PE",
+        "NIFTY26D2225550PE",
+        "2026-12-22 14:30:00",
+        "25550.0",
+        "PE",
+        "W",
+        "65",
+    ]
+    new_row = [
+        "NSE",
+        "D",
+        "59999",
+        "NIFTY-Dec2026-26000-CE",
+        "NIFTY26D2226000CE",
+        "2026-12-22 14:30:00",
+        "26000.0",
+        "CE",
+        "W",
+        "65",
+    ]
+
+    def _write_csv(path: Path, rows: list[list[str]], pad_count: int = 30) -> None:
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(header)
+            for r in rows:
+                w.writerow(r)
+            for i in range(pad_count):
+                w.writerow(["NSE", "E", str(9000 + i), f"DUMMY{i}", f"Dummy Co {i}", "", "", "", "", "1"])
+
+    stale_csv = tmp_path / "stale_scrip.csv"
+    fresh_csv = tmp_path / "fresh_scrip.csv"
+    _write_csv(stale_csv, [old_row])
+    old_ts = time.time() - 24 * 3600.0
+    os.utime(stale_csv, (old_ts, old_ts))
+
+    dl_calls = {"n": 0}
+    feed = DhanFeed(client_id="111", access_token="tok", scrip_cache_path=stale_csv)
+
+    def _fake_download() -> Path:
+        dl_calls["n"] += 1
+        _write_csv(fresh_csv, [old_row, new_row])
+        return fresh_csv
+
+    monkeypatch.setattr(feed, "_download_scrip_master", _fake_download)
+    assert feed._ensure_scrip_index(allow_download=True) is True
+    assert dl_calls["n"] == 1
+    assert feed.resolve_contract("NIFTY26D2226000CE") == ("59999", "NSE_FNO")
+
+    # Verify KeyError miss on default cache triggers one throttled refresh too
+    default_csv = tmp_path / "default_scrip.csv"
+    _write_csv(default_csv, [old_row])
+    monkeypatch.setattr(dhan_feed_mod, "DEFAULT_SCRIP_CACHE", default_csv)
+    monkeypatch.setattr(dhan_feed_mod, "READONLY_SMARTTRADING_SCRIP", tmp_path / "missing_ro.csv")
+
+    dl_miss = {"n": 0}
+    feed2 = DhanFeed(client_id="111", access_token="tok")
+
+    def _fake_download_2() -> Path:
+        dl_miss["n"] += 1
+        _write_csv(default_csv, [old_row, new_row])
+        return default_csv
+
+    monkeypatch.setattr(feed2, "_download_scrip_master", _fake_download_2)
+    assert feed2.resolve_contract("NIFTY26D2226000CE") == ("59999", "NSE_FNO")
+    assert dl_miss["n"] == 1
+
+
+def test_wave2_dhan_feed_symbols_lot_rollover_cache_and_kite_depth(tmp_path: Path) -> None:
+    from datetime import date as _date
+    from execution.data.live_kite_feed import LiveKiteFeed
+    from execution.trade import armed_triggers
+
+    # 1. Digit-ending symbols & MOTHERSON EQ preference + multi-expiry lot size rollover
+    assert parse_kite_fno_symbol("NIFTYNXT5026DEC65000CE")["underlying"] == "NIFTYNXT50"
+    assert parse_kite_fno_symbol("SENSEX5026D2222000PE")["underlying"] == "SENSEX50"
+    assert parse_kite_fno_symbol("360ONE26DEC1200CE")["underlying"] == "360ONE"
+
+    rows = list(_sample_scrip_rows()) + [
+        {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "E", "SEM_SMST_SECURITY_ID": "77701",
+            "SEM_TRADING_SYMBOL": "MOTHERSON", "UNDERLYING_SYMBOL": "MOTHERSON",
+            "SEM_SERIES": "BE", "SEM_INSTRUMENT_NAME": "EQUITY",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "E", "SEM_SMST_SECURITY_ID": "77702",
+            "SEM_TRADING_SYMBOL": "MOTHERSON", "UNDERLYING_SYMBOL": "MOTHERSON",
+            "SEM_SERIES": "EQ", "SEM_INSTRUMENT_NAME": "EQUITY",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D", "SEM_SMST_SECURITY_ID": "88001",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-25500-CE", "SEM_EXPIRY_DATE": "2026-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "25500", "SEM_OPTION_TYPE": "CE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_EXPIRY_FLAG": "M", "SEM_LOT_UNITS": "65",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D", "SEM_SMST_SECURITY_ID": "88002",
+            "SEM_TRADING_SYMBOL": "NIFTY-Jan2027-25500-CE", "SEM_EXPIRY_DATE": "2027-01-27 14:30:00",
+            "SEM_STRIKE_PRICE": "25500", "SEM_OPTION_TYPE": "CE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_EXPIRY_FLAG": "M", "SEM_LOT_UNITS": "75",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D", "SEM_SMST_SECURITY_ID": "88003",
+            "SEM_TRADING_SYMBOL": "NIFTYNXT50-Dec2026-65000-CE", "SEM_EXPIRY_DATE": "2026-12-29 14:30:00",
+            "SEM_STRIKE_PRICE": "65000", "SEM_OPTION_TYPE": "CE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_EXPIRY_FLAG": "M", "SEM_LOT_UNITS": "25",
+        },
+    ]
+
+    empty_calls = {"movers": 0, "news": 0, "iv": 0}
+    def _mock_http(method: str, endpoint: str, payload: Any, headers: Dict[str, str]) -> Dict[str, Any]:
+        if endpoint == "/data/marketmovers":
+            empty_calls["movers"] += 1
+            return {"ok": True, "http_code": 200, "body": {"data": [] if empty_calls["movers"] == 1 else [{"symbol": "RELIANCE"}]}}
+        if endpoint == "/data/newsheadline":
+            empty_calls["news"] += 1
+            return {"ok": True, "http_code": 200, "body": {"data": {"latestNews": [] if empty_calls["news"] == 1 else [{"headline": "RBI update"}]}}}
+        if endpoint == "/charts/rollingoption":
+            empty_calls["iv"] += 1
+            return {"ok": True, "http_code": 200, "body": {"data": {"ce": {"iv": [16.0]}}}}
+        if endpoint == "/optionchain/expirylist":
+            return {"ok": True, "http_code": 200, "body": {"data": ["2027-01-27"]}}
+        if endpoint == "/optionchain":
+            return {
+                "ok": True, "http_code": 200,
+                "body": {"data": {"last_price": 25500.0, "oc": {"25500.000000": {
+                    "ce": {"last_price": 120.0, "top_bid_price": 119.5, "top_ask_price": 120.5, "oi": 1000, "previous_oi": 900, "volume": 100},
+                    "pe": {"last_price": 115.0, "top_bid_price": 114.5, "top_ask_price": 115.5, "oi": 1200, "previous_oi": 1100, "volume": 100},
+                }}}},
+            }
+        return {"ok": True, "http_code": 200, "body": {"data": {}}}
+
+    iv_dir = tmp_path / "iv_catchup"
+    iv_dir.mkdir()
+    seed_iv = {f"2026-09-{i + 1:02d}": 0.14 for i in range(30)}
+    seed_iv.update({f"2026-10-{i + 1:02d}": 0.15 for i in range(30)})
+    seed_iv.update({f"2026-11-{i + 1:02d}": 0.14 for i in range(6)})
+    (iv_dir / "NIFTY_iv_history.json").write_text(json.dumps({"symbol": "NIFTY", "daily_iv": seed_iv}), encoding="utf-8")
+
+    feed = DhanFeed(
+        client_id="cid", access_token="tok", scrip_rows=rows,
+        iv_cache_dir=iv_dir, http_client=_mock_http, min_option_chain_interval_s=0.0,
+    )
+    assert feed.resolve_underlying_id("MOTHERSON") == ("77702", "NSE_EQ")
+    assert feed.get_lot_size("NIFTY", expiry="2026-12-29") == 65
+    assert feed.get_lot_size("NIFTY", contract="NIFTY27JAN25500CE") == 75
+    assert feed.resolve_contract("NIFTYNXT5026DEC65000CE") == ("88003", "NSE_FNO")
+
+    # Readonly fallback uses expiry-specific Jan lot size (75)
+    ro = feed.fetch_spot_and_option_chain_readonly("NIFTY", target_expiry="2027-01-27")
+    assert ro is not None and ro.lot_size == 75
+
+    # Empty movers & news responses are NOT cached across calls
+    assert feed.fetch_market_movers(cache_ttl_s=60.0) == []
+    assert len(feed.fetch_market_movers(cache_ttl_s=60.0)) == 1
+    assert feed.fetch_news_headlines(cache_ttl_s=60.0) == []
+    assert len(feed.fetch_news_headlines(cache_ttl_s=60.0)) == 1
+
+    # Rolling IV catches up Dec session even with >= 65 cached sessions
+    iv_res = feed.fetch_rolling_iv_history("NIFTY", sessions=65, throttle_seconds=0.0, max_api_calls=3, end_date=_date(2026, 12, 2))
+    assert iv_res["calls_made"] >= 1
+    assert "2026-12-02" in feed._read_iv_cache("NIFTY")
+
+    # 2. LiveKiteFeed.fetch_contract_quotes uppercases symbols and emits ask_qty / ask_qty5 for armed_triggers
+    class _StubKite:
+        def quote(self, keys: List[str]) -> Dict[str, Any]:
+            assert keys == ["NFO:NIFTY26DEC25500CE"]
+            return {
+                "NFO:NIFTY26DEC25500CE": {
+                    "last_price": 120.0,
+                    "depth": {
+                        "buy": [{"price": 119.5, "quantity": 100}],
+                        "sell": [{"price": 120.5, "quantity": 0}, {"price": 121.0, "quantity": 0}],
+                    },
+                }
+            }
+    kf = LiveKiteFeed(bridge=_FakeBridge())
+    kf._kite = _StubKite()
+    q_res = kf.fetch_contract_quotes(["nifty26dec25500ce"])
+    assert q_res["NIFTY26DEC25500CE"]["ask_qty"] == 0
+    assert q_res["NIFTY26DEC25500CE"]["ask_qty5"] == 0
+
+    tpath = tmp_path / "trg_depth.json"
+    armed_triggers.arm_trigger(
+        symbol="NIFTY", direction="CE", spot_condition="GTE", spot_trigger=25490.0,
+        contract="NIFTY26DEC25500CE", stop_loss_option=95.0, thesis="Tuple ask_depth zero qty veto check",
+        trigger_path=tpath,
+    )
+    ev = armed_triggers.evaluate_triggers_against_quotes(
+        spot_ltps={"NIFTY": 25500.0},
+        contract_quotes={"NIFTY26DEC25500CE": {"bid": 119.5, "ask": 120.5, "ask_depth": [(120.5, 0)]}},
+        entry_executor=lambda **_k: {"status": "OPENED_TRADE", "trade_id": 1},
+        trigger_path=tpath,
+    )
+    assert ev[0]["event"] == "SNIPER_ASK_DEPTH_VETO"

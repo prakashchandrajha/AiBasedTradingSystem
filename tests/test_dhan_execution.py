@@ -1061,7 +1061,313 @@ def test_dhan_monitor_resting_sl_l_skips_rearm_when_closed_or_zero_netqty(tmp_pa
     assert dhan.place_order.call_count == 2
 
 
+def test_partial_exit_fill_keeps_remainder_open_and_rearms_sll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "BUY-2LOT"}},
+        {"status": "success", "data": {"orderId": "SL-2LOT"}},
+        {"status": "success", "data": {"orderId": "EX-PART-1"}},
+        {"status": "success", "data": {"orderId": "SL-REM-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        # Entry poll -> 130 filled @ 100
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 130}},
+        # _cancel_sl_before_exit pre-check -> SL-2LOT PENDING
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+        # _cancel_sl_before_exit post-cancel -> CANCELLED
+        {"status": "success", "data": {"orderStatus": "CANCELLED", "filledQty": 0}},
+        # Exit order poll -> PENDING, then cancel_and_recheck -> CANCELLED with 65 filled @ 120
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED", "filledQty": 65, "averageTradedPrice": 120.0}},
+    ]
+    dhan.get_positions.side_effect = [
+        # _clamp_dhan_exit_qty before placing exit (130 open)
+        {"status": "success", "data": [{"securityId": "51234", "netQty": 130, "productType": "MARGIN"}]},
+        # _clamp_dhan_exit_qty before re-arming SL-L on remaining 65
+        {"status": "success", "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}]},
+    ]
+
+    ledger = AIPaperLedger(tmp_path / "partial_exit.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=1, poll_interval_seconds=0.0
+    )
+
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=2,
+        lot_size=65,
+        exec_px=100.0,
+        sl=80.0,
+        target=140.0,
+        thesis="Partial exit fill should keep remaining 1 lot open with SL-L",
+        clock=_test_clock(),
+        max_risk=2600.0,
+        ticket=13000.0,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    trade = ledger.get_open_trades()[0]
+
+    ex = broker.execute_exit(trade=trade, mark=120.0, action="EXIT", reason="BOOK_PROFIT_TEST", regime="NORMAL_DAY")
+    assert ex["status"] == "PARTIAL_BOOKED"
+    assert ex["reason"] == "PARTIAL_EXIT_FILL"
+    open_after = ledger.get_open_trades()
+    assert len(open_after) == 1
+    assert open_after[0]["quantity"] == 65
+    assert open_after[0]["lots"] == 1
+    assert open_after[0]["exchange_sl_order_id"] == "SL-REM-1"
+    sl_rem_kw = dhan.place_order.call_args_list[3].kwargs
+    assert sl_rem_kw["order_type"] == "SL" and sl_rem_kw["quantity"] == 65
 
 
+def test_empty_dhan_acks_never_fake_sll_success_and_missing_sll_auto_heals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    alerts_p = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", alerts_p)
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "BUY-1"}},
+        {},  # Initial SL-L returns empty gateway body {}
+        {"status": "success", "data": {"orderId": "SL-HEAL-1"}},  # Auto-heal in monitor_resting_sl_l
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "filledQty": 0}},
+    ]
+    dhan.get_order_by_correlationID.return_value = {}
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+    dhan.modify_order.return_value = {}
+
+    ledger = AIPaperLedger(tmp_path / "empty_ack.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=1, poll_interval_seconds=0.0
+    )
+
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=80.0,
+        target=140.0,
+        thesis="Empty ack safety + missing SL-L heal test",
+        clock=_test_clock(),
+        max_risk=1300.0,
+        ticket=6500.0,
+    )
+    assert ent["exchange_sl_order_id"] is None
+    assert "LIVE_SL_L_UNPROTECTED" in alerts_p.read_text(encoding="utf-8")
+
+    # monitor_resting_sl_l auto-heals missing SL-L when current_mark > 0
+    healed = broker.monitor_resting_sl_l(ledger.get_open_trades()[0], current_mark=108.0, regime="NORMAL_DAY")
+    assert healed is not None
+    assert healed["status"] == "SL_L_REARMED"
+    assert healed["new_order_id"] == "SL-HEAL-1"
+    assert ledger.get_open_trades()[0]["exchange_sl_order_id"] == "SL-HEAL-1"
+
+    # Empty {} from modify_order must NEVER succeed or increment _sl_mod_counts
+    st_mod, _ = broker._modify_catastrophe_sl_l(
+        dhan, "SL-HEAL-1", 65, 90.0, contract="NIFTY26DEC25450CE", ref_30s=108.0
+    )
+    assert st_mod == "FAILED"
+    assert broker._sl_mod_counts.get("SL-HEAL-1", 0) == 0
+
+
+def test_get_open_positions_filters_non_fno_and_cnc_mtf(tmp_path: Path) -> None:
+    dhan = _make_mock_dhan()
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [
+            {"securityId": "1333", "tradingSymbol": "HDFCBANK", "netQty": 10, "productType": "CNC", "exchangeSegment": "NSE_EQ"},
+            {"securityId": "2885", "tradingSymbol": "RELIANCE", "netQty": 5, "productType": "MTF", "exchangeSegment": "NSE_EQ"},
+            {"securityId": "3045", "tradingSymbol": "SBIN", "netQty": 20, "productType": "INTRADAY", "exchangeSegment": "NSE_EQ"},
+            {"securityId": "51234", "netQty": 65, "productType": "MARGIN", "exchangeSegment": "NSE_FNO"},
+        ],
+    }
+    ledger = AIPaperLedger(tmp_path / "pos_filter.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(ledger=ledger, dhan_feed=dfeed, dhan_client=dhan)
+    positions = broker.get_open_positions()
+    assert len(positions) == 1
+    assert positions[0]["security_id"] == "51234"
+    assert positions[0]["quantity"] == 65
+
+
+def test_execute_entry_post_fill_actual_risk_and_live_margin_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from tests.test_ai_trader_system import _authorize, _make_test_cockpit, _patch_runtime_paths
+
+    # Part A: slipped fill updates max_risk_inr to actual (net_entry - sl) * actual_qty
+    dhan = _make_mock_dhan()
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "BUY-SLIP"}},
+        {"status": "success", "data": {"orderId": "SL-SLIP"}},
+    ]
+    dhan.get_order_by_id.return_value = {
+        "status": "success",
+        "data": {"orderStatus": "TRADED", "averageTradedPrice": 104.0, "filledQty": 65},
+    }
+    ledger = AIPaperLedger(tmp_path / "slip_risk.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, dhan_client=dhan, poll_attempts=1, poll_interval_seconds=0.0
+    )
+    ent = broker.execute_entry(
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        lot_size=65,
+        exec_px=100.0,
+        sl=80.0,
+        target=140.0,
+        thesis="Slippage post-fill risk test",
+        clock=_test_clock(),
+        max_risk=1300.0,
+        ticket=6500.0,
+    )
+    assert ent["max_risk_inr"] == 1560.0
+    assert ent["quoted_max_risk_inr"] == 1300.0
+
+    # Part B: TraderCockpit.authorize_entry rejects on INSUFFICIENT_LIVE_MARGIN before order placement
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    ist = ZoneInfo("Asia/Kolkata")
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        target_venue="LIVE",
+        live_broker="dhan",
+        demat_budget_inr=100000.0,
+        max_single_trade_risk_inr=5000.0,
+        max_concurrent_positions=2,
+    )
+    cp = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 12, 23, 10, 30, tzinfo=ist), policy=pol)
+    dfeed_margin = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    monkeypatch.setattr(dfeed_margin, "fetch_fundlimit", lambda: {"available_balance": 1500.0})
+    cp.dhan_feed = dfeed_margin
+    dhan_calls = {"n": 0}
+    cp.broker = broker
+    orig_exec = broker.execute_entry
+
+    def _spy_exec(*a: Any, **kw: Any) -> Dict[str, Any]:
+        dhan_calls["n"] += 1
+        return orig_exec(*a, **kw)
+
+    monkeypatch.setattr(broker, "execute_entry", _spy_exec)
+    auth = _authorize(
+        cp,
+        symbol="NIFTY",
+        direction="CE",
+        contract="NIFTY26DEC25450CE",
+        lots=1,
+        stop_loss_option=80.0,
+        target_option=140.0,
+        prefetched_quotes={
+            "NIFTY26DEC25450CE": {
+                "ltp": 100.0,
+                "bid": 99.5,
+                "ask": 100.5,
+                "mark": 100.0,
+                "oi": 500000,
+                "volume": 1000000,
+                "lot_size": 65,
+            }
+        },
+        prefetched_spot_ltps={"NIFTY": 25500.0},
+    )
+    assert auth["status"] == "REJECTED"
+    assert "INSUFFICIENT_LIVE_MARGIN" in str(auth.get("reason") or "")
+    assert dhan_calls["n"] == 0
+
+
+def test_wave2_dhan_one_lot_partial_cancels_sll_trigger_drift_and_tuple_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.cockpit.trader_cockpit as trader_cockpit
+
+    monkeypatch.setattr(trader_cockpit, "ALERTS_LOG_PATH", tmp_path / "alerts.jsonl")
+    ledger = AIPaperLedger(db_path=tmp_path / "w2_dhan.db")
+    dfeed = DhanFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    dhan = MagicMock()
+    dhan.NSE_FNO = "NSE_FNO"
+    dhan.BUY = "BUY"
+    dhan.SELL = "SELL"
+    dhan.LIMIT = "LIMIT"
+    dhan.SL = "SL"
+    dhan.MARGIN = "MARGIN"
+    dhan.DAY = "DAY"
+    dhan.get_positions.return_value = {
+        "status": "success",
+        "data": [{"securityId": "51234", "netQty": 65, "productType": "MARGIN"}],
+    }
+    dhan.place_order.side_effect = [
+        {"status": "success", "data": {"orderId": "BUY-1"}},
+        {"status": "success", "data": {"orderId": "SL-1"}},
+        {"status": "success", "data": {"orderId": "EX-1"}},
+    ]
+    dhan.get_order_by_id.side_effect = [
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 100.0, "filledQty": 65}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "triggerPrice": 80.0, "price": 78.0, "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "triggerPrice": 80.0, "price": 78.0, "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "PENDING", "triggerPrice": 90.0, "price": 87.5, "filledQty": 0}},
+        {"status": "success", "data": {"orderStatus": "CANCELLED"}},
+        {"status": "success", "data": {"orderStatus": "TRADED", "averageTradedPrice": 120.0, "filledQty": 65}},
+    ]
+    dhan.cancel_order.return_value = {"status": "success", "data": {"orderStatus": "CANCELLED"}}
+    dhan.modify_order.return_value = {"status": "success", "data": {"orderId": "SL-1"}}
+
+    # 1. tuple depth walk
+    from unittest.mock import patch
+    class _DepthTupleFeed(DhanFeed):
+        def fetch_contract_quotes(self, contracts: List[str]) -> Dict[str, Any]:
+            return {c: {"bid": 99.0, "ask": 100.0, "depth": {"sell": [(100.0, 20), (101.0, 100)], "buy": [(99.0, 100)]}} for c in contracts}
+    q_feed = _DepthTupleFeed(client_id="111", access_token="tok", scrip_rows=_sample_scrip_rows())
+    broker = LiveDhanExecutionBroker(
+        ledger=ledger, dhan_feed=dfeed, feed=q_feed, dhan_client=dhan, poll_attempts=1, poll_interval_seconds=0.0,
+    )
+    walk_lim = broker._book_walked_limit_px("NIFTY26DEC25450CE", "BUY", 65, 100.0, 0.05)
+    assert walk_lim >= 101.0
+
+    with patch.object(q_feed, "fetch_contract_quotes", return_value={}):
+        ent = broker.execute_entry(
+            symbol="NIFTY", direction="CE", contract="NIFTY26DEC25450CE", lots=1, lot_size=65,
+            exec_px=100.0, sl=80.0, target=140.0, thesis="1 lot partial & drift sync test",
+            clock={"now_ist": "2026-12-23T10:30:00+05:30", "expiry_regime": "NORMAL_DAY"},
+            max_risk=1300.0, ticket=6500.0,
+        )
+    assert ent["status"] == "OPENED_TRADE"
+    trade = ledger.get_open_trades()[0]
+
+    # 2. monitor_resting_sl_l detects drifted triggerPrice (80.0 vs DB 90.0) even without LPP floor breach
+    ledger.update_stop_loss(int(trade["trade_id"]), new_stop_loss=90.0)
+    sync_res = broker.monitor_resting_sl_l(ledger.get_open_trades()[0], current_mark=115.0, regime="NORMAL_DAY")
+    assert sync_res is not None and sync_res["status"] == "SL_L_LPP_SYNCED"
+    dhan.modify_order.assert_called_once()
+
+    # 3. PARTIAL_BOOK on 1-lot position routes through EXIT, cancels resting SL-L, and returns CLOSED
+    pb_full = broker.execute_exit(
+        trade=ledger.get_open_trades()[0], mark=120.0, action="PARTIAL_BOOK", reason="Book 1 lot", regime="NORMAL_DAY", exit_lots=1,
+    )
+    assert pb_full["status"] == "CLOSED"
+    dhan.cancel_order.assert_called_once_with("SL-1")
+    assert ledger.get_open_trades() == []
 
 

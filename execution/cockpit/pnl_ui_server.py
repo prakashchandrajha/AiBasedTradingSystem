@@ -153,7 +153,9 @@ class PnlUiBridge:
             with self._state_lock:
                 cached_fb = dict(self._last_known_marks)
             mark, short_mark = resolve_trade_mark_from_quotes(t, quotes, last_known_marks=cached_fb)
-            has_live_q = bool(quotes.get(sym)) and (not short_sym or bool(quotes.get(str(short_sym))))
+            lq_row = quotes.get(sym)
+            sq_row = quotes.get(str(short_sym)) if short_sym else None
+            has_live_q = _has_valid_quote(lq_row) and (not short_sym or _has_valid_quote(sq_row))
             if has_live_q:
                 with self._state_lock:
                     self._last_known_marks[tid] = (mark, short_mark)
@@ -250,14 +252,35 @@ class PnlUiBridge:
             res_state = str(res.get("status") or "").upper()
             ok = res_state in ("CLOSED", "PARTIAL_BOOKED")
             code = 200 if ok else 409
+            outcome = (
+                "partial_booked"
+                if res_state == "PARTIAL_BOOKED"
+                else ("closed" if ok else "failed")
+            )
             return code, {
                 "ok": ok,
-                "outcome": "closed" if ok else "failed",
+                "outcome": outcome,
                 "action": act,
                 "trade_id": tid,
                 "result": res,
                 "state": self.get_state(),
             }
+
+
+def _has_valid_quote(qrow: Any) -> bool:
+    if not isinstance(qrow, dict) or not qrow:
+        return False
+    return float(qrow.get("bid") or qrow.get("mark") or qrow.get("ltp") or 0.0) > 0.0
+
+
+def _is_localhost_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
 
 
 def _make_handler(bridge: PnlUiBridge, dist_dir: Optional[Path] = None):
@@ -267,13 +290,19 @@ def _make_handler(bridge: PnlUiBridge, dist_dir: Optional[Path] = None):
         def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover
             return
 
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin and _is_localhost_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+
         def _send_json(self, code: int, body: Dict[str, Any]) -> None:
             raw = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(raw)
 
@@ -296,8 +325,13 @@ def _make_handler(bridge: PnlUiBridge, dist_dir: Optional[Path] = None):
             return data if isinstance(data, dict) else {}
 
         def do_OPTIONS(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin and not _is_localhost_origin(origin):
+                self.send_response(403)
+                self.end_headers()
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
@@ -329,6 +363,11 @@ def _make_handler(bridge: PnlUiBridge, dist_dir: Optional[Path] = None):
             self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self) -> None:
+            origin = self.headers.get("Origin")
+            referer = self.headers.get("Referer")
+            if (origin and not _is_localhost_origin(origin)) or (referer and not _is_localhost_origin(referer)):
+                self._send_json(403, {"ok": False, "error": "Cross-origin action forbidden"})
+                return
             req_path = urllib.parse.urlparse(self.path).path.rstrip("/")
             if req_path != "/api/action":
                 self._send_json(404, {"ok": False, "error": "Not found"})
@@ -342,7 +381,11 @@ def _make_handler(bridge: PnlUiBridge, dist_dir: Optional[Path] = None):
 
             action = str(body.get("action") or "")
             raw_tid = body.get("trade_id")
-            tid = int(raw_tid) if raw_tid is not None else None
+            try:
+                tid = int(raw_tid) if raw_tid is not None else None
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": f"Invalid trade_id: {raw_tid!r}"})
+                return
             try:
                 code, payload = bridge.execute_action(action, trade_id=tid)
                 self._send_json(code, payload)

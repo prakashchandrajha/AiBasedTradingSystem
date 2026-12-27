@@ -49,6 +49,8 @@ class AIPaperLedger:
         return conn
 
     def _init_db(self) -> None:
+        if str(self.db_path) != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._get_conn() as conn:
             conn.execute(
                 """
@@ -392,30 +394,88 @@ class AIPaperLedger:
         trade_id: int,
         new_entry_price: float,
         new_stop_loss: Optional[float] = None,
+        actual_short_exit_price: Optional[float] = None,
     ) -> bool:
         """Converts an open spread row to single-leg long after short hedge leg was bought back separately."""
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT * FROM ai_paper_trades WHERE trade_id = ? AND status = 'OPEN'", (trade_id,)
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            row_dict = dict(row)
+            short_contract = row_dict.get("short_contract")
+            qty = int(row_dict.get("quantity") or 0)
+            short_entry = float(row_dict.get("short_entry_price") or 0.0)
+            long_only_entry_fric = (
+                self.compute_order_fees("BUY", qty, float(new_entry_price))["total_friction"]
+                if qty > 0 and float(new_entry_price) > 0
+                else 0.0
+            )
+            if actual_short_exit_price is not None and short_contract and qty > 0:
+                short_ex = float(actual_short_exit_price)
+                gross_short = round((short_entry - short_ex) * qty, 2)
+                short_entry_fee = self.compute_order_fees("SELL", qty, short_entry)["total_friction"] if short_entry > 0 else 0.0
+                short_exit_fee = self.compute_order_fees("BUY", qty, short_ex)["total_friction"] if short_ex > 0 else 0.0
+                short_fric = round(short_entry_fee + short_exit_fee, 2)
+                net_short = round(gross_short - short_fric, 2)
+                cursor.execute(
+                    """
+                    INSERT INTO ai_paper_trades (
+                        entry_timestamp, exit_timestamp, underlying, symbol, direction,
+                        entry_price, stop_loss, target, lots, quantity, status,
+                        exit_price, gross_pnl, statutory_friction, net_pnl, exit_reason,
+                        thesis, source_tag, short_contract, short_entry_price, short_exit_price, entry_friction
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    """,
+                    (
+                        row_dict["entry_timestamp"],
+                        now_iso,
+                        row_dict["underlying"],
+                        str(short_contract),
+                        row_dict["direction"],
+                        short_entry,
+                        0.0,
+                        0.0,
+                        int(row_dict.get("lots") or 1),
+                        qty,
+                        round(short_ex, 2),
+                        gross_short,
+                        short_fric,
+                        net_short,
+                        "SHORT_LEG_DETACHED_EXIT",
+                        row_dict.get("thesis") or "",
+                        row_dict.get("source_tag") or "MCP_AI_MASTER",
+                        short_entry,
+                        round(short_ex, 2),
+                        round(short_entry_fee, 2),
+                    ),
+                )
             if new_stop_loss is not None:
                 cursor.execute(
                     """
                     UPDATE ai_paper_trades
-                    SET short_contract = NULL, short_entry_price = NULL, entry_price = ?, stop_loss = ?
+                    SET short_contract = NULL, short_entry_price = NULL, entry_price = ?, stop_loss = ?, entry_friction = ?
                     WHERE trade_id = ? AND status = 'OPEN'
                     """,
-                    (new_entry_price, new_stop_loss, trade_id),
+                    (new_entry_price, new_stop_loss, long_only_entry_fric, trade_id),
                 )
             else:
                 cursor.execute(
                     """
                     UPDATE ai_paper_trades
-                    SET short_contract = NULL, short_entry_price = NULL, entry_price = ?
+                    SET short_contract = NULL, short_entry_price = NULL, entry_price = ?, entry_friction = ?
                     WHERE trade_id = ? AND status = 'OPEN'
                     """,
-                    (new_entry_price, trade_id),
+                    (new_entry_price, long_only_entry_fric, trade_id),
                 )
+            ok = cursor.rowcount > 0
             conn.commit()
-            return cursor.rowcount > 0
+            return ok
 
     @classmethod
     def estimate_open_trade_net_pnl(
@@ -467,6 +527,53 @@ class AIPaperLedger:
             "short_exit_price": recorded_short_exit,
         }
 
+    def _close_trade_on_cursor(
+        self,
+        cursor: sqlite3.Cursor,
+        row: sqlite3.Row,
+        exit_price: float,
+        exit_reason: str,
+        *,
+        short_exit_price: Optional[float] = None,
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        row_dict = dict(row)
+        trade_id = int(row_dict["trade_id"])
+        entry_price = float(row_dict["entry_price"])
+        short_contract = row_dict.get("short_contract")
+        calc = self.estimate_open_trade_net_pnl(
+            row_dict, float(exit_price), short_exit_price=short_exit_price
+        )
+        gross_pnl = calc["gross_pnl"]
+        friction = calc["friction"]
+        net_pnl = calc["net_pnl"]
+        recorded_short_exit = calc["short_exit_price"]
+
+        cursor.execute(
+            """
+            UPDATE ai_paper_trades
+            SET exit_timestamp = ?, exit_price = ?, gross_pnl = ?,
+                statutory_friction = ?, net_pnl = ?, exit_reason = ?, status = 'CLOSED',
+                short_exit_price = ?
+            WHERE trade_id = ? AND status = 'OPEN'
+            """,
+            (now_iso, exit_price, gross_pnl, friction, net_pnl, exit_reason, recorded_short_exit, trade_id),
+        )
+        if cursor.rowcount <= 0:
+            return {}
+        return {
+            "trade_id": trade_id,
+            "symbol": row_dict["symbol"],
+            "short_contract": short_contract,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "short_exit_price": recorded_short_exit,
+            "gross_pnl": gross_pnl,
+            "friction": friction,
+            "net_pnl": net_pnl,
+            "exit_reason": exit_reason,
+        }
+
     def close_trade(
         self,
         trade_id: int,
@@ -478,47 +585,26 @@ class AIPaperLedger:
         now_iso = exit_ts or datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM ai_paper_trades WHERE trade_id = ?", (trade_id,))
+            cursor.execute("SELECT * FROM ai_paper_trades WHERE trade_id = ? AND status = 'OPEN'", (trade_id,))
             row = cursor.fetchone()
-            if not row or row["status"] != "OPEN":
+            if not row:
+                conn.rollback()
                 return {}
-
-            row_dict = dict(row)
-            entry_price = float(row_dict["entry_price"])
-            short_contract = row_dict.get("short_contract")
-            calc = self.estimate_open_trade_net_pnl(
-                row_dict, float(exit_price), short_exit_price=short_exit_price
+            res = self._close_trade_on_cursor(
+                cursor,
+                row,
+                exit_price,
+                exit_reason,
+                short_exit_price=short_exit_price,
+                now_iso=now_iso,
             )
-            gross_pnl = calc["gross_pnl"]
-            friction = calc["friction"]
-            net_pnl = calc["net_pnl"]
-            recorded_short_exit = calc["short_exit_price"]
-
-            cursor.execute(
-                """
-                UPDATE ai_paper_trades
-                SET exit_timestamp = ?, exit_price = ?, gross_pnl = ?,
-                    statutory_friction = ?, net_pnl = ?, exit_reason = ?, status = 'CLOSED',
-                    short_exit_price = ?
-                WHERE trade_id = ?
-                """,
-                (now_iso, exit_price, gross_pnl, friction, net_pnl, exit_reason, recorded_short_exit, trade_id),
-            )
+            if not res:
+                conn.rollback()
+                return {}
             conn.commit()
-
-            return {
-                "trade_id": trade_id,
-                "symbol": row["symbol"],
-                "short_contract": short_contract,
-                "entry_price": entry_price,
-                "exit_price": exit_price,
-                "short_exit_price": recorded_short_exit,
-                "gross_pnl": gross_pnl,
-                "friction": friction,
-                "net_pnl": net_pnl,
-                "exit_reason": exit_reason,
-            }
+            return res
 
     def get_open_trades(self, underlying: Optional[str] = None) -> List[Dict]:
         with self._get_conn() as conn:
@@ -575,8 +661,13 @@ class AIPaperLedger:
                 "net_pnl": row["total_net_pnl"] or 0.0,
             }
 
-    def get_today_pnl(self, date_str: Optional[str] = None, source_tag: Optional[str] = None) -> float:
-        """Calculates total net realized PnL for today's trading session in IST."""
+    def get_today_pnl(
+        self,
+        date_str: Optional[str] = None,
+        source_tag: Optional[str] = None,
+        source_prefix: Optional[str] = None,
+    ) -> float:
+        """Calculates total net realized PnL for today's trading session in IST (attributed by exit time)."""
         from zoneinfo import ZoneInfo
         ist = ZoneInfo("Asia/Kolkata")
         target_date = date_str or datetime.datetime.now(ist).strftime("%Y-%m-%d")
@@ -585,17 +676,22 @@ class AIPaperLedger:
             cursor = conn.cursor()
             if source_tag:
                 cursor.execute(
-                    "SELECT entry_timestamp, net_pnl FROM ai_paper_trades WHERE status = 'CLOSED' AND source_tag = ?",
+                    "SELECT COALESCE(exit_timestamp, entry_timestamp) AS ref_ts, net_pnl FROM ai_paper_trades WHERE status = 'CLOSED' AND source_tag = ?",
                     (source_tag,),
+                )
+            elif source_prefix:
+                cursor.execute(
+                    "SELECT COALESCE(exit_timestamp, entry_timestamp) AS ref_ts, net_pnl FROM ai_paper_trades WHERE status = 'CLOSED' AND source_tag LIKE ?",
+                    (f"{source_prefix}%",),
                 )
             else:
                 cursor.execute(
-                    "SELECT entry_timestamp, net_pnl FROM ai_paper_trades WHERE status = 'CLOSED'"
+                    "SELECT COALESCE(exit_timestamp, entry_timestamp) AS ref_ts, net_pnl FROM ai_paper_trades WHERE status = 'CLOSED'"
                 )
             total = 0.0
             for row in cursor.fetchall():
                 try:
-                    dt = datetime.datetime.fromisoformat(row["entry_timestamp"])
+                    dt = datetime.datetime.fromisoformat(row["ref_ts"])
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=datetime.timezone.utc)
                     if dt.astimezone(ist).strftime("%Y-%m-%d") == target_date:
@@ -604,32 +700,61 @@ class AIPaperLedger:
                     continue
             return round(total, 2)
 
-    def get_recent_consecutive_losses(self, limit: int = 5, source_tag: Optional[str] = None) -> int:
-        """Returns the number of consecutive losses in the most recent closed trades."""
+    @staticmethod
+    def _parse_utc_dt(ts_str: Optional[str]) -> datetime.datetime:
+        if not ts_str:
+            return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        try:
+            parsed = datetime.datetime.fromisoformat(str(ts_str))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            return parsed.astimezone(datetime.timezone.utc)
+        except Exception:
+            return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+    def get_recent_consecutive_losses(
+        self,
+        limit: int = 5,
+        source_tag: Optional[str] = None,
+        source_prefix: Optional[str] = None,
+    ) -> int:
+        """Returns the number of consecutive losses in the most recent closed trades (ordered chronologically)."""
         with self._get_conn() as conn:
             cursor = conn.cursor()
             if source_tag:
                 cursor.execute(
                     """
-                    SELECT net_pnl FROM ai_paper_trades
+                    SELECT trade_id, entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
                     WHERE status = 'CLOSED' AND source_tag = ?
-                    ORDER BY trade_id DESC LIMIT ?
                     """,
-                    (source_tag, limit),
+                    (source_tag,),
+                )
+            elif source_prefix:
+                cursor.execute(
+                    """
+                    SELECT trade_id, entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
+                    WHERE status = 'CLOSED' AND source_tag LIKE ?
+                    """,
+                    (f"{source_prefix}%",),
                 )
             else:
                 cursor.execute(
                     """
-                    SELECT net_pnl FROM ai_paper_trades
+                    SELECT trade_id, entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
                     WHERE status = 'CLOSED'
-                    ORDER BY trade_id DESC LIMIT ?
-                    """,
-                    (limit,),
+                    """
                 )
-            rows = cursor.fetchall()
+            rows = list(cursor.fetchall())
+            rows.sort(
+                key=lambda r: (
+                    self._parse_utc_dt(r["exit_timestamp"] or r["entry_timestamp"]),
+                    int(r["trade_id"] or 0),
+                ),
+                reverse=True,
+            )
             consecutive = 0
-            for r in rows:
-                if r["net_pnl"] <= 0:
+            for r in rows[: max(0, int(limit))]:
+                if float(r["net_pnl"] or 0.0) <= 0:
                     consecutive += 1
                 else:
                     break
@@ -640,6 +765,7 @@ class AIPaperLedger:
         date_str: Optional[str] = None,
         now_dt: Optional[datetime.datetime] = None,
         cooldown_minutes: float = 30.0,
+        source_prefix: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Returns today's trailing consecutive loss count and 30-min cooldown telemetry in IST."""
         from zoneinfo import ZoneInfo
@@ -649,22 +775,39 @@ class AIPaperLedger:
         target_date = date_str or ref_dt.strftime("%Y-%m-%d")
 
         with self._get_conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
-                WHERE status = 'CLOSED'
-                ORDER BY trade_id DESC
-                """
-            ).fetchall()
+            if source_prefix:
+                rows = conn.execute(
+                    """
+                    SELECT trade_id, entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
+                    WHERE status = 'CLOSED' AND source_tag LIKE ?
+                    """,
+                    (f"{source_prefix}%",),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT trade_id, entry_timestamp, exit_timestamp, net_pnl FROM ai_paper_trades
+                    WHERE status = 'CLOSED'
+                    """
+                ).fetchall()
 
+        ordered = sorted(
+            rows,
+            key=lambda r: (
+                self._parse_utc_dt(r["exit_timestamp"] or r["entry_timestamp"]),
+                int(r["trade_id"] or 0),
+            ),
+            reverse=True,
+        )
         consecutive = 0
         last_loss_exit: Optional[datetime.datetime] = None
-        for r in rows:
+        for r in ordered:
             try:
-                entry_dt = datetime.datetime.fromisoformat(str(r["entry_timestamp"]))
-                if entry_dt.tzinfo is None:
-                    entry_dt = entry_dt.replace(tzinfo=datetime.timezone.utc)
-                if entry_dt.astimezone(ist).strftime("%Y-%m-%d") != target_date:
+                ref_ts_str = str(r["exit_timestamp"] or r["entry_timestamp"])
+                ref_ts = self._parse_utc_dt(ref_ts_str)
+                if ref_ts == datetime.datetime.min.replace(tzinfo=datetime.timezone.utc):
+                    continue
+                if ref_ts.astimezone(ist).strftime("%Y-%m-%d") != target_date:
                     continue
             except Exception:
                 continue
@@ -673,10 +816,7 @@ class AIPaperLedger:
                 consecutive += 1
                 if last_loss_exit is None and r["exit_timestamp"]:
                     try:
-                        ex = datetime.datetime.fromisoformat(str(r["exit_timestamp"]))
-                        if ex.tzinfo is None:
-                            ex = ex.replace(tzinfo=datetime.timezone.utc)
-                        last_loss_exit = ex.astimezone(ist)
+                        last_loss_exit = self._parse_utc_dt(str(r["exit_timestamp"])).astimezone(ist)
                     except Exception:
                         last_loss_exit = None
             else:
@@ -726,16 +866,21 @@ class AIPaperLedger:
         exit_price: float,
         exit_reason: str = "PARTIAL_PROFIT_BOOK_CIO",
         short_exit_price: Optional[float] = None,
+        exit_ts: Optional[str] = None,
     ) -> Dict:
         """
         Books profit/loss on `exit_lots` while leaving remaining runner lots OPEN.
         If `exit_lots >= open_lots`, performs full close.
         """
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_iso = exit_ts or datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            row = cursor.execute("SELECT * FROM ai_paper_trades WHERE trade_id = ?", (trade_id,)).fetchone()
-            if not row or row["status"] != "OPEN":
+            row = cursor.execute(
+                "SELECT * FROM ai_paper_trades WHERE trade_id = ? AND status = 'OPEN'",
+                (trade_id,),
+            ).fetchone()
+            if not row:
                 return {}
 
             open_lots = int(row["lots"])
@@ -743,7 +888,19 @@ class AIPaperLedger:
             if exit_lots <= 0 or open_lots <= 0:
                 return {}
             if exit_lots >= open_lots:
-                return self.close_trade(trade_id, exit_price, exit_reason, short_exit_price=short_exit_price)
+                res = self._close_trade_on_cursor(
+                    cursor,
+                    row,
+                    exit_price,
+                    exit_reason,
+                    short_exit_price=short_exit_price,
+                    now_iso=now_iso,
+                )
+                if not res:
+                    conn.rollback()
+                    return {}
+                conn.commit()
+                return res
 
             lot_size = max(1, open_qty // open_lots)
             close_qty = exit_lots * lot_size
@@ -793,14 +950,17 @@ class AIPaperLedger:
             # Reduce active open runner size in place
             if rem_entry_fric is not None and "entry_friction" in row_keys:
                 cursor.execute(
-                    "UPDATE ai_paper_trades SET lots = ?, quantity = ?, entry_friction = ? WHERE trade_id = ?",
+                    "UPDATE ai_paper_trades SET lots = ?, quantity = ?, entry_friction = ? WHERE trade_id = ? AND status = 'OPEN'",
                     (rem_lots, rem_qty, rem_entry_fric, trade_id),
                 )
             else:
                 cursor.execute(
-                    "UPDATE ai_paper_trades SET lots = ?, quantity = ? WHERE trade_id = ?",
+                    "UPDATE ai_paper_trades SET lots = ?, quantity = ? WHERE trade_id = ? AND status = 'OPEN'",
                     (rem_lots, rem_qty, trade_id),
                 )
+            if cursor.rowcount <= 0:
+                conn.rollback()
+                return {}
             # Record closed booked leg separately for exact accounting
             cursor.execute(
                 """

@@ -840,3 +840,196 @@ def test_stage1_prioritizes_coiled_bottom_accumulation_over_chase(tmp_path: Path
     assert [p["symbol"] for p in picked] == ["COILPRO", "MIDRUN", "LATECHASE"]
 
 
+def test_armed_exit_retries_transient_failure_and_warns_below_charges(tmp_path: Path) -> None:
+    import execution.trade.armed_exits as armed_exits
+    from execution.trade.paper_ledger import AIPaperLedger
+
+    ledger = AIPaperLedger(tmp_path / "exit_retry.db")
+    tid = ledger.open_trade(
+        underlying="NIFTY",
+        symbol="NIFTY26DEC25500CE",
+        direction="CE",
+        entry_price=100.0,
+        stop_loss=85.0,
+        target=130.0,
+        lots=1,
+        lot_size=65,
+        thesis="Transient retry and charge floor warning test",
+    )
+    armed_warn = armed_exits.arm_exit(
+        trade_id=tid,
+        action="EXIT",
+        reason="Charge floor warning check",
+        exit_path=tmp_path / "exits_warn.json",
+        ledger=ledger,
+        activate_profit_inr=200.0,
+        floor_profit_inr=20.0,
+    )
+    assert armed_warn["status"] == "ARMED_EXIT"
+    assert armed_warn.get("warning")
+
+    epath = tmp_path / "exits.json"
+    armed = armed_exits.arm_exit(
+        trade_id=tid,
+        action="EXIT",
+        reason="Target profit lock",
+        exit_path=epath,
+        ledger=ledger,
+        target_option=104.0,
+    )
+    assert armed["status"] == "ARMED_EXIT"
+
+    calls = {"n": 0}
+
+    def _flaky_exec(**_kw: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return {"status": "LIVE_EXIT_REJECTED", "error": "TRANSIENT_BROKER_TIMEOUT"}
+        return {"status": "CLOSED", "net_pnl": 100.0}
+
+    t1 = armed_exits.evaluate_exits_against_quotes(
+        open_trades=ledger.get_open_trades(),
+        spot_ltps={"NIFTY": 25500.0},
+        contract_quotes={"NIFTY26DEC25500CE": {"ltp": 105.0, "mark": 105.0}},
+        exit_executor=_flaky_exec,
+        exit_path=epath,
+    )
+    assert len(t1) == 1 and t1[0]["status"] == "ARMED" and t1[0]["rearmed"] is True
+
+    t2 = armed_exits.evaluate_exits_against_quotes(
+        open_trades=ledger.get_open_trades(),
+        spot_ltps={"NIFTY": 25500.0},
+        contract_quotes={"NIFTY26DEC25500CE": {"ltp": 105.0, "mark": 105.0}},
+        exit_executor=_flaky_exec,
+        exit_path=epath,
+    )
+    assert len(t2) == 1 and t2[0]["status"] == "ARMED" and t2[0]["rearmed"] is True
+
+    t3 = armed_exits.evaluate_exits_against_quotes(
+        open_trades=ledger.get_open_trades(),
+        spot_ltps={"NIFTY": 25500.0},
+        contract_quotes={"NIFTY26DEC25500CE": {"ltp": 105.0, "mark": 105.0}},
+        exit_executor=_flaky_exec,
+        exit_path=epath,
+    )
+    assert len(t3) == 1 and t3[0]["status"] == "EXECUTED" and t3[0]["event"] == "EXIT_RULE_EXECUTED"
+
+    # Non-retryable error marks REJECTED immediately on 1st attempt
+    epath2 = tmp_path / "exits_nonretry.json"
+    armed_exits.arm_exit(
+        trade_id=tid,
+        action="EXIT",
+        reason="Target exit",
+        exit_path=epath2,
+        ledger=ledger,
+        target_option=104.0,
+    )
+    t_nr = armed_exits.evaluate_exits_against_quotes(
+        open_trades=ledger.get_open_trades(),
+        spot_ltps={"NIFTY": 25500.0},
+        contract_quotes={"NIFTY26DEC25500CE": {"ltp": 105.0, "mark": 105.0}},
+        exit_executor=lambda **_kw: {"status": "OPEN_TRADE_NOT_FOUND", "reason": "OPEN_TRADE_NOT_FOUND"},
+        exit_path=epath2,
+    )
+    assert len(t_nr) == 1 and t_nr[0]["status"] == "REJECTED"
+
+
+def test_wave2_armed_exits_quote_outage_partial_fill_holiday_eod_and_daemon_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import fcntl
+    import execution.trade.armed_exits as armed_exits
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 23, 10, 30, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path / "ae", now_dt=market_dt)
+    epath = tmp_path / "w2_exits.json"
+
+    tid = cockpit.ledger.open_trade(
+        "NIFTY", "NIFTY26DEC25450CE", "CE", 100.0, 80.0, 160.0,
+        lots=2, lot_size=65, entry_ts=market_dt.isoformat(),
+    )
+    cockpit.feed.spot_ltps["NIFTY"] = 25450.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25450CE"] = {"bid": 120.0, "ask": 120.5, "ltp": 120.2}
+    r_gb = armed_exits.arm_exit(
+        tid, action="BOOK_PROFIT", activate_profit_inr=650.0, giveback_pct=0.40,
+        exit_path=epath, ledger=cockpit.ledger,
+    )
+    assert r_gb["status"] == "ARMED_EXIT"
+
+    # Arms giveback cleanly at +1,300 (+10 pts)
+    ev_arm = armed_exits.evaluate_exits_against_quotes(
+        cockpit.ledger.get_open_trades(), {"NIFTY": 25460.0},
+        {"NIFTY26DEC25450CE": {"bid": 120.0, "ask": 120.5, "ltp": 120.2}},
+        lambda **_k: {"status": "CLOSED"}, exit_path=epath, ledger=cockpit.ledger,
+    )
+    assert any(e["event"] == "EXIT_GIVEBACK_ARMED" for e in ev_arm)
+
+    # Empty contract_quotes + no last_known_marks must NOT trigger GIVEBACK_LOCK on entry_price fallback
+    closed_calls = {"n": 0}
+    ev_outage = armed_exits.evaluate_exits_against_quotes(
+        cockpit.ledger.get_open_trades(), {"NIFTY": 25460.0}, {},
+        lambda **_k: (closed_calls.__setitem__("n", closed_calls["n"] + 1) or {"status": "CLOSED"}),
+        exit_path=epath, ledger=cockpit.ledger,
+    )
+    assert closed_calls["n"] == 0 and ev_outage == []
+
+    # PARTIAL_EXIT_FILL on full EXIT/BOOK_PROFIT keeps rule ARMED for remaining lots
+    ev_part = armed_exits.evaluate_exits_against_quotes(
+        cockpit.ledger.get_open_trades(), {"NIFTY": 25452.0},
+        {"NIFTY26DEC25450CE": {"bid": 102.0, "ask": 102.5, "ltp": 102.2}},
+        lambda **_k: {"status": "PARTIAL_BOOKED", "reason": "PARTIAL_EXIT_FILL", "closed_lots": 1},
+        exit_path=epath, ledger=cockpit.ledger,
+    )
+    assert ev_part[0]["status"] == "ARMED" and ev_part[0]["rearmed"] is True
+    assert len(armed_exits.list_exits(active_only=True, exit_path=epath)) == 1
+
+    # Partial book + Trail same trade passes fresh runner lots into subsequent executor (ledger guard)
+    epath_stale = tmp_path / "stale_exits.json"
+    armed_exits.arm_exit(
+        tid, action="PARTIAL_BOOK", exit_lots=1, target_option=110.0,
+        exit_path=epath_stale, ledger=cockpit.ledger,
+    )
+    armed_exits.arm_exit(
+        tid, action="TRAIL_SL", new_sl=105.0, target_option=110.0,
+        exit_path=epath_stale, ledger=cockpit.ledger,
+    )
+    seen_lots: List[int] = []
+    def _dual_exec(**kw: Any) -> Dict[str, Any]:
+        t_arg = kw["trade"]
+        seen_lots.append(int(t_arg["lots"]))
+        if kw["action"] == "PARTIAL_BOOK":
+            cockpit.ledger.partial_close_trade(int(t_arg["trade_id"]), 1, float(kw["mark"]), "PART")
+            return {"status": "PARTIAL_BOOKED", "closed_lots": 1}
+        return {"status": "SL_UPDATED", "new_sl": kw["new_sl"]}
+    armed_exits.evaluate_exits_against_quotes(
+        cockpit.ledger.get_open_trades(), {"NIFTY": 25465.0},
+        {"NIFTY26DEC25450CE": {"bid": 122.0, "ask": 122.5, "ltp": 122.2}},
+        _dual_exec, exit_path=epath_stale, ledger=cockpit.ledger,
+    )
+    assert seen_lots == [2, 1]
+
+    # Holiday 2026-12-25 15:25 IST skips Guardian Step 1 EOD square-off & Jan stock isn't exited in Dec
+    hol_dt = datetime(2026, 12, 25, 15, 25, tzinfo=IST)
+    cp_hol = _make_test_cockpit(tmp_path / "hol", now_dt=hol_dt)
+    cp_hol.feed.spot_ltps["RELIANCE"] = 1300.0
+    cp_hol.feed.contract_quotes["RELIANCE27JAN1300CE"] = {"bid": 44.0, "ask": 44.5, "ltp": 44.2}
+    cp_hol.ledger.open_trade(
+        "RELIANCE", "RELIANCE27JAN1300CE", "CE", 42.0, 34.0, 60.0,
+        lots=1, lot_size=250, entry_ts="2026-12-24T10:00:00+05:30",
+    )
+    hol_res = guardian.run_guardian_cycle(cp_hol, now_ist=hol_dt)
+    assert hol_res["exits"] == [] and len(cp_hol.ledger.get_open_trades()) == 1
+
+    # Guardian daemon singleton lock blocks duplicate daemons cleanly
+    hb_path = tmp_path / "daemon_hb.json"
+    monkeypatch.setattr(guardian, "HEARTBEAT_PATH", hb_path)
+    lock_path = hb_path.with_name("guardian_daemon.lock")
+    with open(lock_path, "a+", encoding="utf-8") as hold_fh:
+        fcntl.flock(hold_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            monkeypatch.setattr(guardian.time, "sleep", lambda _s: None)
+            guardian.run_guardian_loop(once=False, enable_screener_server=False, enable_depth_stream=False)
+        finally:
+            fcntl.flock(hold_fh.fileno(), fcntl.LOCK_UN)
+    assert any("Duplicate Guardian daemon" in line for line in (tmp_path / "alerts.jsonl").read_text(encoding="utf-8").splitlines())

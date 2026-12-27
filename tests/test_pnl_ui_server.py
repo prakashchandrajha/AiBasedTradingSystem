@@ -169,3 +169,88 @@ def test_pnl_ui_http_server_routes_action_and_rejects_unsupported(tmp_path: Path
         assert cp.ledger.get_open_trades() == []
     finally:
         srv.stop()
+
+
+def test_pnl_ui_blocks_cross_origin_csrf_and_zero_bid_quote_live(tmp_path: Path) -> None:
+    cp, _ = _make_cockpit(
+        tmp_path,
+        {"NIFTY26DEC25500PE": {"ltp": 0.0, "bid": 0.0, "ask": 100.0, "mark": 0.0}},
+    )
+    tid = cp.ledger.open_trade(
+        underlying="NIFTY",
+        symbol="NIFTY26DEC25500PE",
+        direction="PE",
+        entry_price=105.0,
+        stop_loss=85.0,
+        target=150.0,
+        lots=1,
+        lot_size=65,
+        thesis="UI CSRF and quote_live regression test",
+        entry_ts="2026-12-28T10:15:00+05:30",
+    )
+
+    bridge = PnlUiBridge(cockpit=cp, quote_cache_ttl_s=0.0)
+    srv = PnlUiHttpServer(host="127.0.0.1", port=0, bridge=bridge, dist_dir=DEFAULT_DIST_DIR)
+    srv.start(blocking=False)
+    try:
+        base_url = f"http://127.0.0.1:{srv.actual_port}"
+        with urllib.request.urlopen(f"{base_url}/api/state", timeout=3) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["has_open_trade"] is True
+        assert st["quote_live"] is False
+
+        evil_origin_req = urllib.request.Request(
+            f"{base_url}/api/action",
+            data=json.dumps({"action": "EXIT", "trade_id": tid}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_origin:
+            urllib.request.urlopen(evil_origin_req, timeout=3)
+        assert exc_origin.value.code == 403
+
+        evil_referer_req = urllib.request.Request(
+            f"{base_url}/api/action",
+            data=json.dumps({"action": "EXIT", "trade_id": tid}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Referer": "https://evil.example/csrf.html"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_ref:
+            urllib.request.urlopen(evil_referer_req, timeout=3)
+        assert exc_ref.value.code == 403
+
+        ok_req = urllib.request.Request(
+            f"{base_url}/api/action",
+            data=json.dumps({"action": "EXIT", "trade_id": tid}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": f"http://localhost:{srv.actual_port}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ok_req, timeout=3) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        assert res["ok"] is True
+        assert cp.ledger.get_open_trades() == []
+
+        # Non-integer trade_id returns clean 400 JSON instead of unhandled 500
+        bad_tid_req = urllib.request.Request(
+            f"{base_url}/api/action",
+            data=json.dumps({"action": "EXIT", "trade_id": "abc"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": f"http://localhost:{srv.actual_port}"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            urllib.request.urlopen(bad_tid_req, timeout=3)
+        assert exc_bad.value.code == 400
+    finally:
+        srv.stop()
+
+    # PARTIAL_BOOKED action maps outcome='partial_booked' in execute_action
+    tid2 = cp.ledger.open_trade(
+        underlying="NIFTY", symbol="NIFTY26DEC25500CE", direction="BUY_CE",
+        entry_price=100.0, stop_loss=80.0, target=160.0, lots=2, lot_size=65,
+        thesis="Partial outcome test", source_tag="PAPER", entry_ts="2026-12-28T11:00:00+05:30",
+    )
+    cp.feed.quotes["NIFTY26DEC25500CE"] = {"ltp": 130.0, "bid": 129.5, "ask": 130.5, "mark": 129.5}
+    cp.manage_position_orig = cp.manage_position  # type: ignore[attr-defined]
+    cp.manage_position = lambda *_a, **_k: {"status": "PARTIAL_BOOKED", "closed_lots": 1}  # type: ignore[method-assign]
+    code_p, res_p = bridge.execute_action("EXIT", trade_id=tid2)
+    assert code_p == 200 and res_p["outcome"] == "partial_booked"

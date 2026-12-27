@@ -417,6 +417,56 @@ class AIPaperLedger:
             conn.commit()
             return cursor.rowcount > 0
 
+    @classmethod
+    def estimate_open_trade_net_pnl(
+        cls,
+        trade: Dict[str, Any],
+        exit_price: float,
+        short_exit_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Single source of truth for gross PnL, exact Indian F&O charges, and net PnL at a given exit mark."""
+        entry_price = float(trade["entry_price"])
+        quantity = int(trade["quantity"])
+        direction = str(trade.get("direction") or "BUY")
+        short_contract = trade.get("short_contract")
+        short_entry = float(trade.get("short_entry_price") or 0.0)
+        raw_entry_fric = trade.get("entry_friction")
+        has_entry_fric = raw_entry_fric is not None
+
+        gross_pnl = round((float(exit_price) - entry_price) * quantity, 2)
+        recorded_short_exit: Optional[float] = None
+        if short_contract:
+            short_ex = float(short_exit_price) if short_exit_price is not None else short_entry
+            long_entry = entry_price + short_entry
+            long_exit = float(exit_price) + short_ex
+            if has_entry_fric:
+                exit_long = cls.compute_order_fees("SELL", quantity, long_exit)["total_friction"]
+                exit_short = cls.compute_order_fees("BUY", quantity, short_ex)["total_friction"]
+                friction = round(exit_long + exit_short + float(raw_entry_fric), 2)
+            else:
+                friction = cls.calculate_vertical_spread_friction(
+                    long_entry=long_entry,
+                    long_exit=long_exit,
+                    short_entry=short_entry,
+                    short_exit=short_ex,
+                    quantity=quantity,
+                )
+            recorded_short_exit = round(short_ex, 2)
+        else:
+            exit_fees = cls.compute_order_fees("SELL", quantity, float(exit_price))
+            if has_entry_fric:
+                friction = round(exit_fees["total_friction"] + float(raw_entry_fric), 2)
+            else:
+                friction = cls.calculate_indian_friction(entry_price, float(exit_price), quantity, direction)
+
+        net_pnl = round(gross_pnl - friction, 2)
+        return {
+            "gross_pnl": gross_pnl,
+            "friction": friction,
+            "net_pnl": net_pnl,
+            "short_exit_price": recorded_short_exit,
+        }
+
     def close_trade(
         self,
         trade_id: int,
@@ -434,40 +484,16 @@ class AIPaperLedger:
             if not row or row["status"] != "OPEN":
                 return {}
 
-            entry_price = float(row["entry_price"])
-            quantity = int(row["quantity"])
-            direction = row["direction"]
-            row_keys = set(row.keys())
-            short_contract = row["short_contract"] if "short_contract" in row_keys else None
-            short_entry = float(row["short_entry_price"] or 0.0) if "short_entry_price" in row_keys else 0.0
-            has_entry_fric = ("entry_friction" in row_keys and row["entry_friction"] is not None)
-
-            gross_pnl = round((exit_price - entry_price) * quantity, 2)
-            recorded_short_exit = None
-            if short_contract:
-                short_ex = float(short_exit_price) if short_exit_price is not None else short_entry
-                long_entry = entry_price + short_entry
-                long_exit = exit_price + short_ex
-                if has_entry_fric:
-                    exit_long = self.compute_order_fees("SELL", quantity, long_exit)["total_friction"]
-                    exit_short = self.compute_order_fees("BUY", quantity, short_ex)["total_friction"]
-                    friction = round(exit_long + exit_short + float(row["entry_friction"]), 2)
-                else:
-                    friction = self.calculate_vertical_spread_friction(
-                        long_entry=long_entry,
-                        long_exit=long_exit,
-                        short_entry=short_entry,
-                        short_exit=short_ex,
-                        quantity=quantity,
-                    )
-                recorded_short_exit = round(short_ex, 2)
-            else:
-                exit_fees = self.compute_order_fees("SELL", quantity, exit_price)
-                if has_entry_fric:
-                    friction = round(exit_fees["total_friction"] + float(row["entry_friction"]), 2)
-                else:
-                    friction = self.calculate_indian_friction(entry_price, exit_price, quantity, direction)
-            net_pnl = round(gross_pnl - friction, 2)
+            row_dict = dict(row)
+            entry_price = float(row_dict["entry_price"])
+            short_contract = row_dict.get("short_contract")
+            calc = self.estimate_open_trade_net_pnl(
+                row_dict, float(exit_price), short_exit_price=short_exit_price
+            )
+            gross_pnl = calc["gross_pnl"]
+            friction = calc["friction"]
+            net_pnl = calc["net_pnl"]
+            recorded_short_exit = calc["short_exit_price"]
 
             cursor.execute(
                 """

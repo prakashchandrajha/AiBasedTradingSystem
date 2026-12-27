@@ -39,3 +39,4 @@ execution/runtime/
 !.env.example
 .kite_session
 .dhan_session
+frontend

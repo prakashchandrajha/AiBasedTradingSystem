@@ -187,6 +187,20 @@ PY
     "$PYTHON_BIN" -c 'import json; from execution.data.screener_bridge import is_bridge_running; print(json.dumps(is_bridge_running(), indent=2))'
     ;;
 
+  ui)
+    UI_DIR="$ROOT_DIR/frontend/my-trading-ui"
+    if [[ -d "$UI_DIR" ]] && command -v npm >/dev/null 2>&1; then
+      if [[ ! -f "$UI_DIR/dist/index.html" ]] || [[ -n "$(find "$UI_DIR/src" -type f -newer "$UI_DIR/dist/index.html" 2>/dev/null || true)" ]]; then
+        npm --prefix "$UI_DIR" run build
+      fi
+    fi
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/pnl_ui_server.py" ${1+"$@"}
+    ;;
+
+  ui-server)
+    exec "$PYTHON_BIN" "$ROOT_DIR/execution/cockpit/pnl_ui_server.py" ${1+"$@"}
+    ;;
+
   selftest)
     # One command that proves the base: tape harness, EV parity, doc drift, full suite.
     rc=0
@@ -226,7 +240,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {start|watchdog|stop|clear-safe-mode|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|selftest|tape-report|dhan-status|dhan-iv-backfill|screener-server|screener-status|clean}"
+    echo "Usage: $0 {start|watchdog|stop|clear-safe-mode|status|preflight|radar|pulse|sl-audit|eod-review|briefing|prep|ui|ui-server|selftest|tape-report|dhan-status|dhan-iv-backfill|screener-server|screener-status|clean}"
     exit 1
     ;;
 esac

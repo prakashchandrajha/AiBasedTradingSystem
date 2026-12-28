@@ -56,5 +56,4 @@ Book flat (`0` open, `0` triggers), EOD review + friction + hold times journaled
 Nothing runs until the next pre-market. Then `01_pre_market.md`.
 
 ## Related
-`execution/cockpit/cio_helper.py` (`run_eod_review`), `execution/trade/paper_ledger.py`
-(`ai_cio_decisions`, `ai_order_fees`), `ai-docs/LESSONS.md`.
+Operator router: `ai-docs/00_START_HERE.md`, `ai-docs/LESSONS.md` · Code paths (DEVELOPER mode only): `ARCHITECTURE.md`.

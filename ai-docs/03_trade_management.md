@@ -1,7 +1,7 @@
 # 03 — ACTIVE TRADE MANAGEMENT ("DEAL WITH TRADE")
 
 **Scope:** Read whenever **>= 1 position is OPEN** or **>= 1 trigger is ARMED**.  
-**Control Split:** AI Agent controls all discretionary `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position`, and the owner can also trigger `BOOK_PROFIT` / `EXIT` directly from the local Net P&L UI (`./run_trader.sh ui`, `127.0.0.1:8778`). Guardian polls ~4s for emergency exits (`HARD_OPTION_SL`, `HARD_SPOT_SL`, `E-5/E-4` delivery, `EOD`), and when `guardian_auto_trail.enabled: true` in `strategy.yaml` it deterministically ratchets protective SL **strictly upward** on breakeven unlock and `profit_lock_tiers` (`GUARDIAN_AUTO_TRAIL`). System **never** lowers an SL or books profit autonomously.
+**Control Split:** You control all discretionary `TRAIL_SL`, `PARTIAL_BOOK`, `BOOK_PROFIT`, and `EXIT` actions via `manage_position` (or pre-arm 4s targets/givebacks via `arm_exit`); the owner can also trigger `BOOK_PROFIT` / `EXIT` from `./run_trader.sh ui` (`127.0.0.1:8778`). Guardian runs every 4s for hard stops (`HARD_OPTION_SL`, `HARD_SPOT_SL`), delivery (`E-5`), `14:55` 0-DTE flat, `EOD` square-off, armed `arm_exit` rules, and upward-only auto-trail once `>= +15%` + ATR cushion clears. System never widens stops or books discretionary profits on its own.
 
 ---
 
@@ -10,7 +10,7 @@ Phase 03 · TRADE MANAGEMENT · 09:25 – 15:25 IST (15:20 expiry day, 14:55 for
 
 ## 2. Read first
 `AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
-`ai-docs/02_trade_selection.md`, `ai-docs/04_execution_failures.md`.
+`ai-docs/02_trade_selection.md`.
 
 ## 3. Objective
 Keep the risk the entry accepted, and let the position run only while the thesis holds.
@@ -24,10 +24,10 @@ Forbidden: `arm_trigger`; `authorize_entry` once the clock says no new entries.
 - **HARD** §2–§4 below are the rules; the stop is never widened, the thesis is re-validated.
 - **HARD** at 14:40 cancel every armed trigger; at 14:55 every 0-DTE position is flat.
 - **NEVER** hold an invalidated thesis waiting for the hard stop.
-- **HARD** on fast scalps (`ScalpTgt` goal from `audit_sl_sizing` / `inspect_symbol`) or 1-lot trades where `guardian_auto_trail` stays inactive below `+15%`, pre-arm a protective exit via `arm_exit` (or atomically at entry) with `target_option=scalp_target` and optional `activate_profit_inr` (`>= +18%` of ticket, never `< +15%`) instead of waiting on 3-minute chat polling or guessing exit vs hold.
+- **HARD** on fast scalps (`ScalpTgt` from `audit_sl_sizing` / `inspect_symbol`) or 1-lot trades, pre-arm a protective exit via `arm_exit` (or atomically at entry) with `target_option=<ScalpTgt>` and optional `activate_profit_inr` (`>= +18%` of ticket, never `< +15%`) instead of waiting blind between 1–2m polls.
 
 ## 6. Decision table
-The Scenario 1/2/3 and position-math tables in §2–§4 below are the decision table.
+The Scenario 1/2/3 and `position_math` tables in §2–§4 below are the decision table.
 
 ## 7. Output
 One verdict per cycle (`HOLD` / `TRAIL_SL` / `PARTIAL_BOOK` / `BOOK_PROFIT` / `EXIT`),
@@ -37,11 +37,11 @@ journaled with the position math it was based on.
 
 ## 1. MONITORING LOOP (4s PRE-ARMED EXITS + 1–2 MIN PULSE ON ACTIVE / 0-DTE)
 
-- **Arm 4s exit protection immediately after fill (`arm_exit`):** Guardian (`4s` loop) never invents a target on its own (`autonomous_management_enabled: false`), so pre-authorize your exact exit plan right away:
+- **Arm 4s exit protection immediately after fill (`arm_exit`):**
   - `arm_exit(trade_id=<ID>, action="BOOK_PROFIT", target_option=<ScalpTgt>, activate_profit_inr=<GB_INR>, giveback_pct=0.40, reason="Scalp target + giveback")` (`list_exits()` to verify; `cancel_exit(exit_id="...")` to replace).
-  - **Target / Spot-Barrier Book:** set `target_option` (`ScalpTgt` capped inside `85%` wall room for intraday scalps, or `RunnerTgt` on broad trends) and/or `spot_condition` + `spot_target` (next OI wall) -> executes `BOOK_PROFIT` (or `PARTIAL_BOOK` when `lots >= 2`) inside `<= 4s` without waiting for AI wakeups.
-  - **Post-Threshold Giveback Lock (zero early choking):** set `activate_profit_inr` (use `scalp_giveback_activate_inr` or `>= +18%` ticket, strictly respecting the `+15%` `LESSONS.md` noise floor) + `giveback_pct` (e.g. `0.40`, optional `floor_profit_inr`). It stays completely dormant through normal `-5%..+10%` opening noise, arms once peak PnL reaches `activate_profit_inr`, and closes in `<= 4s` if gain pulls back `giveback_pct` from peak.
-  - **Spot-Level Auto-Abort / Spot Trail:** e.g. `arm_exit(trade_id=<ID>, action="EXIT"|"TRAIL_SL", spot_condition="GTE"|"LTE", spot_target=<VWAP_RECLAIM>, confirm_polls=2, new_sl=...)`.
+  - **Target / Spot-Barrier Book:** set `target_option` (`ScalpTgt` inside `85%` wall room for scalps, or `RunnerTgt` on broad trends) and/or `spot_condition` + `spot_target` (next OI wall) -> executes `BOOK_PROFIT` (or `PARTIAL_BOOK` when `lots >= 2`) inside `<= 4s`.
+  - **Post-Threshold Giveback Lock:** set `activate_profit_inr` (`>= +18%` ticket, strictly respecting the `+15%` noise floor) + `giveback_pct` (e.g. `0.40`, optional `floor_profit_inr`). Stays dormant through normal `-5%..+10%` opening noise, arms once peak PnL hits `activate_profit_inr`, and closes in `<= 4s` if gain pulls back `giveback_pct` from peak.
+  - **Spot-Level Auto-Abort / Spot Trail:** `arm_exit(trade_id=<ID>, action="EXIT"|"TRAIL_SL", spot_condition="GTE"|"LTE", spot_target=<VWAP_RECLAIM>, confirm_polls=2, new_sl=...)`.
 - **Fast one-shot check (`1–2m` in-trade / `0-DTE`, `2–4m` calm runners):** Call **`get_trade_pulse(mark_read=True)`** (or `./run_trader.sh pulse --mark-read`; pass `force_refresh=True` only for a full rescan) — returns live `six_generals`, `ad_ratio`, `pulse_fresh`/`OFI_Z`, combined PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`**, `Hold:` position math, `ArmedTriggers`, **`ArmedExits`**, and latest alerts (`PROFIT_MILESTONE_REACHED`, `PROFIT_GIVEBACK_WARN`). Act via `manage_position(trade_id=<ID>, action="TRAIL_SL"|"PARTIAL_BOOK"|"BOOK_PROFIT"|"EXIT", new_sl=..., new_spot_sl=..., exit_lots=..., reason="...")`.
 
 Issue one clear verdict: **HOLD** | **TRAIL_SL** | **PARTIAL_BOOK** | **BOOK_PROFIT** | **EXIT** (plus `arm_exit` updates when structure shifts).
@@ -54,48 +54,40 @@ Never choke early momentum at `+5%` to `+10%`. Check `trailing_guidance` before 
 
 | Phase | Condition | AI Action |
 | :--- | :--- | :--- |
-| **0. Ignition Noise** | `mark - entry < atr_cushion`, spot holds VWAP/structure, Generals aligned. | **HOLD.** Do not touch Option SL (`ATR_BREAKEVEN_VETO` protects here). Arm `arm_exit` (`target_option` at OI wall and/or `activate_profit_inr` giveback lock) so fast spikes are captured at 4s speed without choking early noise. |
+| **0. Ignition Noise** | `mark - entry < atr_cushion`, spot holds VWAP/structure, Generals aligned. | **HOLD.** Do not touch Option SL (`ATR_BREAKEVEN_VETO` protects here). Arm `arm_exit` (`target_option` at OI wall and/or `activate_profit_inr` giveback lock) so fast spikes book at 4s speed. |
 | **1. Early Risk Cut** | Clean trend (`z_vwap` expanding, aligned flow) below `atr_cushion`, new swing formed. | Trail Option SL up to `trailing_guidance.safe_max_trail_sl` (**below** `entry_avoid_band[0]`); tighten `new_spot_sl` under VWAP / 20-EMA. |
 | **2. Breakeven Unlocked** | `breakeven_unlocked == true` (`mark >= entry + atr_cushion`). | Step up in 1–2 graduated calls (`<= 50%` of `mark - current_SL` per call). Once `max_trail_step` clears `entry_avoid_band[1]`, park `new_sl >= entry_avoid_band[1]` (net-green above spread bounce; **never** inside `[entry - buf, entry + buf)`). |
-| **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`) — can pass runner `new_sl` / `new_spot_sl` in the **same** call (`_apply_partial_runner_sl`, bypasses trail vetoes, so manually set `new_sl >= entry_avoid_band[1]`). Trail runner via `chandelier_max_sl` + `arm_exit` giveback lock.<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; pre-arm or call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
-| **4. Climax / Exhaustion** | Lens overextended (`|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2`), `< 0.4 atr_5m` to wall, opposing orderflow spike. (`2.2` is **not** an exhaustion level — it is `authorize_entry`'s default target fallback: `entry + 2.2 × risk_per_share` when no `target_option` is passed.) | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
+| **3. Target / Wall (`< 0.8 atr_5m`)** | **Multi-lot (`lots >= 2`):** +25%–35% or wall near.<br>**1-lot (`lots == 1`):** approaching Call/Put Wall. | **Multi-lot:** Call `PARTIAL_BOOK` (`exit_lots=lots//2`, passing runner `new_sl >= entry_avoid_band[1]` / `new_spot_sl` in the **same** call). Trail runner via `chandelier_max_sl` + `arm_exit` giveback lock.<br>**1-lot:** Tighten via `safe_max_trail_sl` + 9-EMA `new_spot_sl`; pre-arm or call `BOOK_PROFIT` immediately if wall stalls + flow flips. |
+| **4. Climax / Exhaustion** | Lens overextended (`|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2`), `< 0.4 atr_5m` to wall, opposing orderflow spike *(note: `2.2R` is only a default runner target, not an exhaustion signal)*. | Step SL tightly under last 5m/15m swing or execute full `BOOK_PROFIT`. |
 
-- **Automatic Upward SL Ratchet (`guardian_auto_trail.enabled: true`):** Guardian (`4s` loop) automatically locks breakeven + `friction_cushion_bps` once `breakeven_unlocked == true`, ratchets upward at `profit_lock_tiers` (`+15%->+4%`, `+22%->+10%`, `+30%->+18%`, `+40%->+28%`, `+55%->+42%`, `+75%->+60%`, `+100%->+80%`), and modifies Dhan's resting `SL-L` upwards in `LIVE` mode (`GUARDIAN_AUTO_TRAIL`). Guardian also caches `last_known_marks` so exit/EOD fills never silently fall back to stale entry price on a missing tick. Profit booking still **never** happens autonomously — it happens ONLY when CIO calls `manage_position` or explicitly pre-arms rules via `arm_exit` (directly or via `arm_trigger` exit plan).
-- **Exact BSM trail cushion & breakeven unlock:** `trailing_guidance.option_atr_15m` is exact BSM adverse repricing across one 15m ATR (`adverse_option_move_pts`, bounded by option price; `gamma_contribution_pts` shows the convexity offset vs linear delta). Guardian `auto_trail` waits until both `gain >= +15%` (`profit_lock_tiers[0]`) and `mark - entry >= atr_cushion` (`breakeven_unlocked == true`) so early `< +15%` noise is never choked prematurely.
+- **Automatic Upward SL Ratchet (`GUARDIAN_AUTO_TRAIL`):** Stays inactive below `+15%` and `atr_cushion` (never chokes opening noise). Once both clear, Guardian automatically ratchets SL upward (`+15%->+4%`, `+22%->+10%`, `+30%->+18%`, `+40%->+28%`, `+55%->+42%`, `+75%->+60%`, `+100%->+80%`) and syncs resting `SL-L` upward in `LIVE`. It **never** books profit on its own — book via `manage_position` or pre-arm `arm_exit`.
 - **4 Broker Guards on `TRAIL_SL`:** `ATR_BREAKEVEN_VETO`, `ATR_CHANDELIER_VETO`, `GRADUATED_TRAIL_VETO`, `MICROSTRUCTURE_ENTRY_VETO`.
 - **Overrides:** `new_sl <= current_sl` is **always** rejected (even with `FORCE`). `"FORCE"` in `reason` overrides the 4 trailing guards and spot-widening checks only; `EXIT` / `BOOK_PROFIT` / `PARTIAL_BOOK` have zero trail vetoes.
 
 ---
 
-## 2B. HOLD / BOOK / EXIT IS ARITHMETIC (`position_math`)
+## 2B. HOW TO READ `position_math` (HOLD VS BOOK VS EXIT)
 
-Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_math` block from `execution/analytics/position_math.py`. Read it **before** deciding. It is advisory telemetry, not an autonomous exit — the machine still never books profit or cuts a trade on its own.
+Every `get_portfolio()` / `get_trade_pulse()` position includes a `position_math` block. Read it **before** deciding. Note `position_math` assumes zero trend drift — if `p_first_target < p_first_required` or `ev_hold_inr < 0`, **hold only** when live Generals/OFI/structure explicitly support continuation; otherwise exit.
 
 | Field | Meaning | How to use it |
 | :--- | :--- | :--- |
-| `ev_hold_inr` | EV of holding to the two order levels, minus theta paid until the hard flat. **Driftless** (no trend assumed). Expressed from the current mark, so "exit now" is exactly 0. | `> 0` means the geometry alone pays you to stay. `< 0` means you are holding because you believe in a trend — say which evidence. |
-| `p_first_target` | P(target touched before stop) under the same driftless null. | Compare against `p_first_required`. |
-| `p_first_required` | The break-even probability of touching target that justifies holding (solves the EV for p, including theta). | `p_first_target > p_first_required` = hold is free. A gap below means **your directional conviction is the only thing paying** — if you cannot name it, exit. |
-| `theta_burn_inr_per_hour` | ₹ of premium decay per trading hour at the current mark. | The cost of "waiting one more candle". |
-| `theta_budget_minutes` | Minutes of patience the current open profit buys before theta eats it all. | If it is shorter than the time your thesis needs, book — do not donate the gain to decay. |
-| `one_sigma_option_move_pts` | One-sigma premium swing (delta + gamma) for a one-sigma spot move. | A stop closer than ~0.5× this is noise. Same number the entry gate uses. |
-| `stop_distance_in_noise_units` | Distance from mark to stop, in those sigma units. | `< 1.0` means the stop sits inside one normal swing — expect a stop-out that says nothing about the thesis. |
-| `target_spot_barrier` / `stop_spot_barrier` | The premium target/stop converted to **underlying levels** (inverse Black-Scholes; `spot_stop_loss` wins when supplied). | These are the levels to watch on the index, not the premium arithmetic. |
-| `distance_to_target_atr` | Spot distance to target in 15m ATRs. | `< 0.8` = wall-fight zone (see §2 phase 3); `> 3` = the target is a hope, not a plan. |
-| `r_multiple_open` | Open P&L in units of the trade's own initial risk. | `+1R` is where scaling decisions start; `-0.5R` with a broken thesis is where exits start. |
-| `giveback_from_peak_pct` | How far the mark has fallen from its best print (`max_mark_seen`). | A large giveback while spot stalls is the cleanest "the move is over" tell. |
+| `ev_hold_inr` | EV of holding to order levels minus theta until the hard flat (0 = exit now). | `> 0` means geometry pays to hold. `< 0` means only strong live flow justifies holding. |
+| `p_first_target` | P(target hit before stop) under driftless move. | Compare against `p_first_required`. |
+| `p_first_required` | Break-even probability needed to justify holding. | `p_first_target > p_first_required` = free hold; below means live trend must carry you. |
+| `theta_burn_inr_per_hour` | ₹/hr decay at current mark. | Cost of waiting one more candle. |
+| `theta_budget_minutes` | Minutes until theta eats open profit. | If shorter than time your setup needs, book now. |
+| `one_sigma_option_move_pts` | Expected 1σ 15m option swing. | Any stop `< 0.5×` this is noise. |
+| `stop_distance_in_noise_units` | Distance from mark to stop, in sigma units. | `< 1.0` = stop sits inside normal noise. |
+| `target_spot_barrier` / `stop_spot_barrier` | Spot levels matching option target/stop. | Watch these spot barriers directly on the underlying. |
+| `distance_to_target_atr` | Spot distance to target in 15m ATRs. | `< 0.8` = wall-fight zone; `> 3` = unrealistically far. |
+| `r_multiple_open` | Open P&L in units of initial risk. | `+1R` start scaling; `-0.5R` with broken thesis = exit. |
+| `giveback_from_peak_pct` | Drawdown from `max_mark_seen`. | Large giveback while spot stalls = move is likely over. |
 
-**Horizon rule:** `theta_cost_to_flat_inr`, `p_touch_*` and `ev_hold_inr` use **time remaining before the mandatory flat**, not the option's expiry — this book force-closes every day, so a barrier that "might be touched next week" is worthless today. `dte_days` still sets the greeks (decay/gamma/vega).
+### Book-level risk and greeks (`get_portfolio()`)
 
-**What is deliberately NOT modelled:** drift. There is no measured intraday edge yet (tape AUC ≈ 0.5 until ~20 sessions exist), so the module refuses to invent one. `p_first_target` is what the market gives you for free; the gap to `p_first_required` is exactly the conviction you must supply.
-
-### Book-level risk and greeks (the hidden single bet)
-
-`get_portfolio()` also returns:
-
-- **`book_risk.open_risk_inr`** — total loss if every stop fills at its current level; `remaining_risk_inr` is what is left of the daily limit (`daily_drawdown_hard_halt_pct` = `₹2,500.00` on `₹20,000` budget in `execution/strategy.yaml`). This is the number `BOOK_RISK_CAP_EXCEEDED` enforces at entry.
-- **`portfolio_greeks`** — `net_delta`, `net_delta_inr_per_1pct`, `net_vega_inr_per_vol_pt`, `net_theta_inr_per_day`, and a `bias` (`LONG_DELTA` / `SHORT_DELTA` / `FLAT`), short hedge legs netted off.
-  - Three "different" positions in the same direction are **one bet**. Check `net_delta_inr_per_1pct` before adding a fourth idea that is really the same idea; check `net_vega` before holding several long-premium positions into an IV-crush window; check `net_theta` to see the hourly rent the book pays for existing.
+- **`book_risk.open_risk_inr`** — total loss if all open stops fill; `remaining_risk_inr` is what remains of the `₹2,500.00` daily limit (`BOOK_RISK_CAP_EXCEEDED`).
+- **`portfolio_greeks`** — `net_delta_inr_per_1pct`, `net_vega_inr_per_vol_pt`, `net_theta_inr_per_day`, and `bias` (`LONG_DELTA` / `SHORT_DELTA` / `FLAT`). Three same-direction positions = one concentrated bet; check `net_delta` and `net_vega` before holding multiple long-premium legs (reported advisory only).
 
 ---
 
@@ -109,7 +101,7 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 | **Generals (8) & Breadth** | Aligned (`>= 5/8` above VWAP on CE / `<= 3/8` on PE); `ad_ratio` supportive. | Heavyweights break VWAP against you; `ad_ratio` flips neutral/opposing. |
 | **Orderflow** | Light passive pullback (`|nifty_fut_ofi_z| < 2.0`, or calm `spot_l1_imb` if the local pulse is unavailable). | Sustained aggressive sweep against trade (`|ofi_z| >= 2.0` or sharp `spot_l1_imb` reversal). |
 | **OI Walls / GEX** | Target wall still `>= 0.8 atr_5m` away; writers supportive. | Heavy opposing `SHORT_BUILDUP` wall forms `< 0.8 atr_5m` away or GEX flips `LONG_GAMMA_PINNING`. |
-| **Stagnation Clock** | `< 45 min` in active window (`< 25 min` on expiry). | `>= 45 min` elapsed (**`>= 25 min`** on `EXPIRY_DAY` — `cio_helper: stag_limit = 25 if is_expiry_day else 45`; Guardian also emits a one-time `STAGNATION_WARNING` alert) without reaching `+15%` / `+atr_cushion` -> exit early to stop theta bleed. |
+| **Stagnation Clock** | `< 45 min` in active window (`< 25 min` on expiry). | `>= 45 min` elapsed (**`>= 25 min`** on `EXPIRY_DAY`, triggers `STAGNATION_WARNING`) without reaching `+15%` / `+atr_cushion` -> exit early to stop theta bleed. |
 
 - **Verdict Rules:**
   - **All/4+ Green:** **HOLD PATIENCE** — let Guardian's initial `stop_loss_option` & `spot_stop_loss` guard silently.
@@ -119,14 +111,12 @@ Every `get_portfolio()` / `get_trade_pulse()` position now carries a `position_m
 
 ---
 
-## 3A. ENTRY THESIS INVALIDATION — EXIT BEFORE THE STOP (2026-12-03)
+## 3A. ENTRY THESIS INVALIDATION — EXIT BEFORE THE STOP
 
-Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=THESIS_INVALIDATED` the moment it breaks. Waiting for the hard SL instead is how a small loss becomes a maximum loss.
+Name the invalidation **when you enter**, then act on it as `EXIT(trade_id=<ID>, reason="THESIS_INVALIDATED: ...")` the moment it breaks. Waiting for the hard SL turns a small loss into a maximum loss.
 
-- **What counts as the reason being gone:** spot on the wrong side of VWAP, the `six_generals` VWAP count flipping through 50 % (CE needs `>= 4/8` above), `ad_ratio` crossing 1.0, the target wall walking further away in ATR, or `position_math.ev_hold_inr < 0` with `p_first_target < p_first_required` while the structure that justified the trade is broken.
-- **Worked record — `BAJFINANCE26DEC1120CE`, 2026-12-03:** entered ₹21.20 at 09:45 on a `FLOW_BREAKOUT`; by 09:51 spot was 1085.8 (below VWAP 1087.68), Generals `0/8` above VWAP, `AD 1.55 → 0.73`, hold EV −₹170, `R = −0.45`, `SL/σ = 0.61`. Cut on the invalidation rather than the stop.
-- **Mark-to-fill gap is real:** the displayed mark was ₹20.20, the exit filled **₹19.35** — 0.85 pt of lag on a 750-lot. Treat the `Px: mark(bid)` line as **optimistic**; expect ₹0.4–0.9 pt worse on the fill at this size. The trade closed **net −₹1,469.96** (gross −₹1,387.50 + ₹82.46 friction) against a ₹1,650 maximum.
-- **Reset is a boundary, not an eraser:** `python3 execution/core/reset_budget.py --capital <INR> --reset-ledger` archives the session's paper trades (`ARCHIVED`) and empties the day's PnL. Use it at a **new session boundary**; the archived rows stay queryable for the EOD review, so a red day cannot be hidden that way — only continued honestly.
+- **What counts as invalidation:** spot on the wrong side of VWAP, `six_generals` flipping across 50% (CE needs `>= 4/8` above), `ad_ratio` crossing `1.0`, target wall shifting closer than `0.80 ATR`, or `ev_hold_inr < 0` with `p_first_target < p_first_required` while your entry structure is broken.
+- **Mark-to-fill gap is real:** Treat `live_mark` (`bid`) as **optimistic** on size — expect `₹0.4–₹0.9` pt worse on an actual exit fill when liquidity is thin.
 
 ---
 
@@ -139,18 +129,18 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 | **GEX Flip to Pin** | `gex_nuvama.gex_regime == "LONG_GAMMA_PINNING"` near `max_pain`. | Take `BOOK_PROFIT` earlier at wall / straddle boundary instead of holding for home runs. |
 | **India VIX Spike (`> 22` or `+10%`)** | `india_vix` surges; spreads widen. | Scale out `>= 50%` of profitable naked longs into the IV pop (`PARTIAL_BOOK`/`BOOK_PROFIT`). New entries = Debit Spreads only. |
 | **IV Crush / Theta Bleed** | Spot flat/slow grind, yet option `live_mark` drops steadily. | `Spot SL` will **not** catch IV crush. If option drops `> 1.25× option_atr_15m` off peak while spot stalls, `PARTIAL_BOOK` or `EXIT`. |
-| **`14:40` & `14:55` Clocks** | `hhmm_ist >= "14:40"` or `EXPIRY_DAY` near `14:55`. | Cancel all remaining `ARMED` triggers at `14:40`. Guardian also forcibly squares off open `0-DTE` contracts at `14:55` (`EXPIRY_DAY_FLAT_1455` / `HARD_EOD_1455`); prefer booking cleanly before `14:55`. |
-| **Stock `E-5` Delivery** | Non-index `trading_days_to_expiry <= 5`. | Close manually before `15:05 IST` (ahead of Guardian's `15:10` `HARD_E5_DELIVERY_EXIT`). |
+| **`14:40` & `14:55` Clocks** | `hhmm_ist >= "14:40"` or `EXPIRY_DAY` near `14:55`. | Cancel all remaining `ARMED` triggers at `14:40` (`list_triggers` → `cancel_trigger`). Guardian closes open `0-DTE` contracts at `14:55` (`HARD_EOD_1455`); prefer booking cleanly before `14:55`. |
+| **Stock `E-5` Delivery** | Non-index `trading_days_to_expiry <= 5`. | Close manually before `15:05 IST` (ahead of Guardian's `15:10` auto-exit). |
 
-- **Manual Override Audit & `mark(bid)` Optimism:** Any manual exit/entry outside the desk (`corr=NA` on Dhan or forced exit) must be journaled with `who / why / counterfactual` (example: 24 Dec `10:00` manual scratch `+₹3.25` gross cost `~₹60–₹71` statutory/charge drag). Always treat `Px: mark(bid)` as optimistic on size — expect `₹0.4–₹0.9` pt worse on fills when thin.
+- **Manual Override Audit & `mark(bid)` Optimism:** If the owner manually exits/enters via UI or broker (`corr=NA`), journal `who / why / counterfactual` and expect `₹0.4–₹0.9` pt slippage on thin fills.
 
 ---
 
-## 4A. WHAT GUARDIAN PROTECTS EVERY 4s VS WHAT YOU MANAGE
+## 4A. WHAT GUARDIAN HANDLES EVERY 4s VS WHAT YOU MANAGE
 
-- **Guardian (`guardian.py --poll 4`) automatic safety net:** Checks open positions every **4s** for `HARD_OPTION_SL`, `HARD_SPOT_SL`, armed `arm_exit` target/giveback/spot-barrier rules, upward-only `guardian_auto_trail` ratchets (`+15/22/30/40%`), `E-5` delivery exit (`15:10`), `0-DTE` hard flat (`14:55`), and EOD square-off (`15:25` normal / `15:20` expiry).
-- **`LIVE` resting `SL-L` vs `PAPER`:** In `PAPER` mode stops fill on Guardian's 4s poll (`last_known_marks` prevents stale entry-price fills if a tick drops). In `LIVE` mode (`LiveDhanExecutionBroker`), single-leg entries rest a SEBI-compliant `SL-L` on Dhan synced upward on every trail.
-- **What Guardian NEVER does on its own:** It never reads macro flow flips, `position_math` edge collapse, or discretionary targets — **you** stay responsible for calling `get_trade_pulse(mark_read=true)` every 1–2m (`2–4m` calm runners) and executing `THESIS_INVALIDATED` / `BOOK_PROFIT` via `manage_position` or pre-arming `arm_exit`.
+- **Guardian auto-enforces every 4s:** hard option/spot stops, armed `arm_exit` target/giveback/spot-barrier rules, upward-only auto-trail once `>= +15%` + `atr_cushion` clears, `E-5` delivery exit (`15:10`), `0-DTE` hard flat (`14:55`), and EOD square-off (`15:25` normal / `15:20` expiry).
+- **`LIVE` vs `PAPER` stops:** In `LIVE`, single-leg stops rest as SEBI-compliant exchange `SL-L` orders synced upward on every trail; in `PAPER`, Guardian fills stops on its 4s quote poll.
+- **What Guardian NEVER decides on its own:** macro flow flips, `position_math` edge collapse, or discretionary targets — **you** stay responsible for calling `get_trade_pulse(mark_read=True)` every `1–2m` (`2–4m` calm runners) and executing `manage_position(...)` or updating `arm_exit(...)`.
 
 ## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
 
@@ -203,5 +193,4 @@ journaled.
 entries still allowed.
 
 ## 11. Related
-`execution/analytics/position_math.py`, `execution/trade/broker_execution.py` (`manage_position`),
-`execution/trade/guardian.py`, `execution/cockpit/cio_helper.py` (`run_pulse`).
+Operator router: `ai-docs/00_START_HERE.md` · Code paths (DEVELOPER mode only): `ARCHITECTURE.md`.

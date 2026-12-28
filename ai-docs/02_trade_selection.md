@@ -55,42 +55,35 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
 | **If `pulse_fresh == false`** | Ignore stale local `macro_regime`; lean on live `six_generals`, `ad_ratio`, `d5`/`d15`, Dhan Futures L2 `OFI`, `spot_l1_imb`, and NSE MCP. | Same — rely on Kite, Dhan Pro & NSE MCP. | — |
 | **`sector_heatmap` & `nse_sector_snapshot`** | Strong `% chg` + high `₹ Cr` turnover in leading sector (and Pro `marketmovers`) | Weak `% chg` + distribution turnover | Chop across sectors |
 
-- **Generals are 8, not 6:** `HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, SBIN, INFY, AXISBANK` with Nov 30, 2026 factsheet percent weights `11.09 / 9.99 / 7.65 / 5.40 / 4.07 / 3.98 / 3.46 / 3.31` = ≈ 48.95 % of NIFTY (the briefing label "6 Generals ~42 %" is a legacy string). The executed source is `trader_cockpit.generals_weights`; `strategy.yaml: macro_the_6_generals` now mirrors the same 8 names and weights, so either read agrees.
+- **Generals (8 names, ~48.95% NIFTY weight):** `HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, SBIN, INFY, AXISBANK` (`11.09 / 9.99 / 7.65 / 5.40 / 4.07 / 3.98 / 3.46 / 3.31%`).
 
 - **Candidate Filter:**
-  - Pick `COILED_READY` (`coiled.is_compressed and not coiled.is_overextended`), `FLOW_BREAKOUT`, or `EMA_PULLBACK` aligned with `six_generals` + leading sector.
-  - `FLOW_BREAKOUT` additionally requires `|z_vwap| <= 1.8` on the **σ scale** (`technical_lens.z_vwap`, i.e. `(spot - vwap) / max(6 × ATR_5m, 0.9 % × spot)` — *not* the coiled ATR-unit `Z_VWAP`), price on the trade side of VWAP, slope-fan open **or** `gamma_squeeze_score >= 55`, and (`bars < 12` **or** `efficiency_ratio >= 0.25` **or** `gamma_squeeze_score >= 60`).
-  - `EMA_PULLBACK` rescues clean afternoon trend continuations that are > `1.20 ATR` from `09:15` VWAP (`|chg_pct| < 3.2 %`, `vwap_aligned == true`, `ER >= 0.25`, stacked `9/20/40` EMAs with aligned `slope_20`, and spot hugging the `9/20` EMA within `1.25 ATR` of `ema_20` and `<= 0.85 ATR` beyond `ema_9`).
-  - **Reject `OVEREXTENDED` — three thresholds on two different scales; never compare them:**
-    - `Z_VWAP > 1.20` where `Z_VWAP = |spot - vwap| / max(ATR_5m, 0.001 × spot)` — **ATR units**; enforced by the Coiled EMA Gate 2 (`Climax Overextension Veto`, `modules/coiled_ema/engine.py`), overridden only when the setup qualifies as `EMA_PULLBACK` (pullback into `9/20` EMA, never a vertical blow-off).
-    - `|chg_pct| >= 3.2 %` — `authorize_entry`.
-    - `|vwap_distance_pct| > 2.5 %` or `|z_vwap| > 3.2` where `z_vwap = (spot - vwap) / max(6 × ATR_5m, 0.009 × spot)` — **σ units, ~6× finer than the ATR unit** (`technical_lens.py`); it is **reported only — `trader_cockpit`'s reject uses the coiled flag and `chg_pct`, not this one**.
-    - Also reject `telemetry_open_symbols`, `screener.risk_bucket == "BLOCKED"`, `delivery_blocked == true` (`E-4`).
-  - **Sizing Discipline (`₹20,000` Live Budget):** Use `max_affordable_lots` and `friction_pct` from `inspect_symbol` so the ticket stays within `tier_1_super_setup_budget_inr` (`₹20,000`) and risk stays within `max_single_trade_risk_inr` (`₹1,650`, `max_concurrent_positions: 1`). Note `spread_entry_enabled` is currently **`false`** in `execution/strategy.yaml` — only single-leg `CE`/`PE` entries are permitted until spread legging is verified; skip setups whose single-leg risk exceeds `₹1,650`. *(When `spread_entry_enabled` is enabled later in `LIVE`, entry is SEBI hedge-first: BUY long leg, then SELL short leg.)*
+  - Pick `COILED_READY` (tight EMA ribbon + not overextended), `FLOW_BREAKOUT` (aligned with VWAP, fan slopes open or strong gamma squeeze, `ER >= 0.25` when `bars >= 12`), or `EMA_PULLBACK` (afternoon trend hugging `9/20` EMA with `|chg_pct| < 3.2%`, `ER >= 0.25`, `vwap_aligned == true`).
+  - **Do not mix the two `OVEREXTENDED` scales returned by `inspect_symbol`:**
+    - `coiled_ema` `Z_VWAP > 1.20` (ATR units) = **hard overextension block** (bypassed only by `EMA_PULLBACK` or a pullback retest `arm_trigger`).
+    - `|chg_pct| >= 3.2%` = **hard day-move block** in `authorize_entry`.
+    - `technical_lens` `z_vwap` (`|z_vwap| > 3.2` / `|vwap_distance_pct| > 2.5%`) is ~6× finer **σ units** — use it as an exhaustion warning, not the hard gate.
+  - Also reject `telemetry_open_symbols`, `screener.risk_bucket == "BLOCKED"`, and `delivery_blocked == true` (`E-4`).
+  - **Sizing Discipline (`₹20,000` Live Budget):** Keep ticket `<= ₹20,000` and single-trade risk `<= ₹1,650` (`max_concurrent_positions: 1`, verified via `get_trading_authority()`). While `spread_entry_enabled: false`, only single-leg `CE`/`PE` entries are allowed — skip setups whose single-leg SL exceeds `₹1,650`. *(When spreads are enabled later, entry buys long leg first, then sells short leg.)*
 
-- **Entry Placement (where in the leg am I buying?) — `entry_placement.py`, LOG ONLY:**
-  - `analyze_symbol_setup` now returns `entry_placement` with `verdict` (`AT_EXTREME` / `LATE` / `UNKNOWN`), `d_atr` (distance from the 30-min leg extreme, in ATR units), `max_distance_atr`, `bars_since_extreme`, `premium_at_extreme` and `overpay_pct`.
-  - **Measured from the leg extreme, not from VWAP.** A put bottom is a spot HIGH, which is the opposite side of the `z_vwap` the `OVEREXTENDED` veto uses; that veto fires only at the END of a leg and cannot time an entry.
-  - The distance cap scales with the market shape (Kaufman `efficiency_ratio` of the same window): `ROTATING 0.5` / `BALANCED 0.8` / `TRENDING 1.2` ATR, so a trend day is not vetoed for the reason a rotating day is. `overpay_pct` is the premium paid above `premium_at_extreme` (delta-linear), capped at `8 %`.
-  - **Control implemented: `RANK_PENALTY_ONLY`.** A `LATE` verdict costs **15 score points** (`LATE_SCORE_PENALTY`), so it ranks below an `AT_EXTREME` setup. It does **not** block: `authorize_entry` does not read `verdict`. A hard block exists as `placement_veto_reason()` behind `VETO_ENABLED = False` and turns on only after a replay over stored sessions shows it moves the entry distribution closer to the extreme without cutting the trigger count to zero. `UNKNOWN` costs 0 — a cold window is not evidence of a late entry.
-  - The briefing bucket line and `inspect_symbol` show `Place=<verdict> dATR=<d>/<cap> overpay=<%>`, so the operator sees the placement before clicking.
-  - Evidence it is aimed at a real loss: desk trade 682 (2026-12-14, `NIFTY26D1525900PE`) entered ₹120.50 at spot 25,851.8, which is 56.1 pts (9.9 ATR) below the day high and `+40 %` over the contract's own low of ₹86.00.
+- **Entry Placement Check (`Place=<verdict> dATR=<d>/<cap> overpay=<%>` in `inspect_symbol`):**
+  - Shows how far spot/premium already ran from the 30-min swing extreme (`AT_EXTREME` = good timing; `LATE` = `-15` score penalty warning when `overpay > 8%` or far from swing; `UNKNOWN` = cold window, neutral).
+  - `LATE` is **not** auto-blocked by `authorize_entry` — use it as your cue to wait for a pullback and set `arm_trigger(...)` instead of chasing market ask.
 
 - **Low-Volatility / No-Payoff Regime Gate (applies BEFORE any candidate audit):**
-  - If `india_vix <= 12.5` OR every flow-aligned candidate repeatedly shows negative proxy MC EV with `p_win_target < 5%` across 2+ scan cycles, the session has **direction without velocity** *(CIO policy — no code branch reads VIX ≤ 12.5; the only VIX gate in code is the telemetry band `10.5 ≤ VIX ≤ 28.0`)* — naked long premium is structurally unprofitable in this regime (theta + friction dominate any realistic move).
-  - Required response: **stand aside** (`log_stand_aside`) or trade **Vertical Debit Spreads only** (defined risk, cheaper theta exposure). Do **not** keep re-scanning for a naked entry or loosen a pillar to force a trade.
-  - Regime exits the gate when VIX expands `> 12.5` or a candidate shows `expected_value_inr > 0` at realistic levels.
+  - If `india_vix <= 12.5` OR every flow-aligned candidate repeatedly shows negative proxy MC EV with `p_win_target < 5%` across 2+ scan cycles, the session has **direction without velocity** *(system only auto-blocks `VIX < 10.5` or `> 28.0`, so **you** must stand aside manually here)*.
+  - Required response: call `log_stand_aside` (or Debit Spreads only once enabled). Never force a naked buy or loosen a pillar.
+  - Resume when VIX expands `> 12.5` or a candidate shows `expected_value_inr > 0` at realistic levels.
 
 - **Intraday Flow-Flip Rule (regime transition, e.g. BEARISH -> BULLISH):**
-  - On a regime flip, the first positive-EV candidate is almost always the most **overextended** one (index/leader already several ATR beyond VWAP). **Never chase the breakout bar.**
-  - Wait for the first pullback / retest: at least one completed 5m bar holding the flipped side of VWAP, then `arm_trigger` at the retest barrier (e.g. `GTE` prior swing, or set `reclaim_from_spot=<support>` + `spot_trigger=<bounce>` to buy confirmed dip reclaims without catching a falling knife) instead of a market entry.
-  - An `OVEREXTENDED` rejection (coiled `Z_VWAP > 1.20 ATR`) on the flip bar is not a signal to relax — it means the payable entry is the retest, later.
-  - Cancel any `ARMED` triggers whose direction opposes the new regime.
+  - On a regime flip, the first positive-EV candidate is usually `OVEREXTENDED` (**never chase the breakout bar**).
+  - Wait for at least one completed 5m bar holding the flipped side of VWAP, then set `arm_trigger` at the retest barrier (e.g. `GTE` prior swing, or `reclaim_from_spot=<support>` + `spot_trigger=<bounce>`) instead of a market entry.
+  - Cancel any `ARMED` triggers whose direction opposes the new regime (`list_triggers` → `cancel_trigger`).
 
 - **Rangebound Chop, Breadth Floor & Pre-Open Transition Gate (learned `2026-12-28` `#22`/`#23`):**
-  - **`RegimeGate` (`RANGEBOUND_STAND_ASIDE`):** When `get_compact_radar` or `authorize_entry` detects flat 8 Generals (`|weighted_avg_chg_pct| <= 0.25%`) + neutral breadth (`0.80 <= AD <= 1.20`) + (`LONG_GAMMA_PINNING`, negative `realized_today`, or `AD in [0.85, 1.15]` with `ER < 0.25`), `authorize_entry` hard-rejects (`RANGEBOUND_STAND_ASIDE`). Do **not** force index entries; scan rolled next-expiry sector stocks (`spread <= 1.5%`, clean catalyst, `ScalpTgt` feasible) or `log_stand_aside`.
-  - **Index Breadth Floor:** Index `CE` requires `AD >= 1.25` and `Generals >= 5/8`; `PE` requires `AD <= 0.80` and `Generals <= 3/8`. After any red session trade (`today_realized_pnl < 0`), raise bar to `AD >= 1.35` / `<= 0.65`, `Generals >= 6/8` / `<= 2/8`, `ER >= 0.35`.
-  - **Transition Blackout (`12:15–12:30` Frankfurt, `13:15–13:30` Xetra/LSE):** Do not enter a midday box trade inside 15 minutes before these opens; wait for post-open 5m confirmation or arm a high-conviction retest trigger.
+  - **`RegimeGate` (`RANGEBOUND_STAND_ASIDE`):** When flat 8 Generals (`|weighted_avg_chg_pct| <= 0.25%`) + neutral breadth (`0.80 <= AD <= 1.20`) align with `LONG_GAMMA_PINNING`, red session P&L, or `ER < 0.25`, `authorize_entry` blocks index entries (`RANGEBOUND_STAND_ASIDE`). Inspect rolled next-expiry sector stocks (`spread <= 1.5%`, clean catalyst, `ScalpTgt` feasible) or call `log_stand_aside`.
+  - **Index Breadth Floor:** Index `CE` requires `AD >= 1.25` and `Generals >= 5/8`; `PE` requires `AD <= 0.80` and `Generals <= 3/8`. After any red session trade (`today_realized_pnl < 0`), tighten to `AD >= 1.35` / `<= 0.65`, `Generals >= 6/8` / `<= 2/8`, `ER >= 0.35`.
+  - **Transition Blackout (`12:15–12:30` Frankfurt, `13:15–13:30` Xetra/LSE):** Wait for post-open 5m confirmation or arm a high-conviction retest trigger instead of entering a midday box inside 15 min of these opens.
 
 ---
 
@@ -99,25 +92,26 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
 **Pillar hierarchy — two tiers:**
 
 - **HARD VETO pillars (cannot be outvoted; a fail here = no trade, regardless of the others):**
-  - **Liquidity (4):** long-leg spread `<= 2.5%` (hard-enforced default `max_spread_pct=2.5%` in `authorize_entry`).
-  - **OI Wall headroom (2):** directional wall `>= 0.80 ATR` away (`CallWall >= Spot`, `PutWall <= Spot`; `code` vetoes `< 0.80`).
+  - **Liquidity:** long-leg spread `<= 2.5%` (hard-enforced in `authorize_entry`).
+  - **OI Wall headroom:** directional wall `>= 0.80 ATR` away (`CallWall >= Spot`, `PutWall <= Spot`).
 - **EVIDENCE pillars (require >= 3 of 3 aligned):** Coiled EMA (`coiled_ema` + `ER >= 0.25` + Spot/VWAP alignment), GEX Regime (`gex_nuvama` + `RV/IV`), flow/momentum alignment (sector + NSE sectoral indices + Generals).
 
-A missing/stale data source (e.g. `pulse_fresh == false`, `screener.is_stale == true`) neutralizes that evidence pillar — it is not a fail, but then the remaining evidence pillars must **all** pass and sizing leans one notch smaller (or Vertical Debit Spread).
+A missing/stale data source (`pulse_fresh == false`, `screener.is_stale == true`) neutralizes that pillar — the remaining pillars must **all** pass cleanly.
 
-1. **Coiled EMA (`coiled_ema` / `technicals`):** Ribbon `ribbon_width_atr <= 0.35` (`MAX_RIBBON_WIDTH_ATR`; the lens field is named `ribbon_spread_atr`) and VWAP distance `Z_VWAP <= 1.20 ATR` (hard veto). `trader_cockpit`'s pillar gate is `|z_vwap| <= 1.8`, but it reads that field name from **either** `coiled_ema` (ATR units) **or** `technical_lens` (σ units) — so recompute VWAP distance in ATR yourself instead of trusting the mixed number. Or take a clean `FLOW_BREAKOUT` with `vwap_aligned == true`, `ER >= 0.25`, and aligned fan slopes. Check `spot_l1_imb`.
-2. **Sensibull OI Surface (`sensibull`):** Directional walls (`CallWall >= Spot`, `PutWall <= Spot`) normalized by **`atr_5m`** (`call_headroom_atr` / `put_headroom_atr`, prefer `>= 1.8`, code vetoes `< 0.80`). Remember `change_oi` is intraday vs session `oi_baseline_<date>.json` and deltas default to `±0.50` in Sensibull proxy.
-3. **GEX Regime (`gex_nuvama`):** `SHORT_GAMMA_VOLATILITY` favors breakouts; `LONG_GAMMA_PINNING` near `max_pain` favors stand-aside; `TRANSITIONAL_NEUTRAL` requires strong spot/Generals alignment. Check `rv_iv_ratio` (`> 1.0` supports long premium).
-4. **Contract & Liquidity (`contracts`):** Entry fills at `ask` (`long_ask - short_bid`), while MTM values at `bid` (`long_bid - short_ask`) — expect immediate `-spread_width - friction` drag at entry. Target `>= 3× hurdle_3x_pts` and check `friction_to_debit_pct` on 4-order spreads (avoid spreads where 4-leg fees exceed ~3% of net debit unless target room is wide).
-5. **CUDA Monte Carlo (`monte_carlo` — measure at the levels you will actually trade):**
-   - `inspect_symbol` runs a **fixed proxy** (`target=+35% / sl=-18%` per lot using live `effective_dte_days`, calibrated 110-day `calib.json`, and intraday realized daily vol) and reports both `mc_ev_0drift_inr` (driftless null) and live flow-adjusted EV. A negative **proxy** EV is a *screening* result, not a final verdict when all structural pillars pass.
-   - **Recalibrate before rejecting:** re-run the payoff at your **actual** intended levels — regime-scaled target (e.g. `target_option ≈ entry + 1.5–2.5 × option_atr_15m` rather than a fixed %, and `stop_loss_option` at the structural spot-barrier-implied level; use `audit_sl_sizing` to derive it).
-   - **Machine veto (MC & Regime D):** `authorize_entry` re-runs single-leg MC with your exact `target_option` / `stop_loss_option` (no arbitrary 30% minimum target clamp) using bounded flow drift and rejects when `expected_value_inr < -max(mc_max_negative_ev_inr, mc_max_negative_ev_risk_frac × max_risk)` (defaults `₹150` and `0.15 × max_risk` in `execution/strategy.yaml`; `SEVERELY_NEGATIVE_MONTE_CARLO_EV`). When `rangebound_pin_hard_block` is `true` and live briefing breadth/Generals + pin/post-loss/low-ER confirm Regime D chop, `authorize_entry` enforces `RANGEBOUND_STAND_ASIDE`. Vertical spreads skip MC entirely (`SKIPPED_VERTICAL_SPREAD`) because their payoff is capped — the machine has **no** EV opinion on a spread.
-   - **Machine veto (book risk) — `BOOK_RISK_CAP_EXCEEDED`:** the sum of every open trade's *remaining* loss at its **current** stop, plus this trade's risk, must fit inside `daily_loss_limit_inr` (currently `₹2,500.00` = `12.5%` of `₹20,000` budget in `execution/strategy.yaml`). A trailed stop reduces its own contribution automatically. If you hit this, trail an existing stop, cut lots, or use a debit spread — do **not** shrink the stop to sneak under the cap.
-   - **Machine veto (stop noise) — `STOP_INSIDE_OPTION_NOISE`:** on a single leg, a stop closer than **0.5 × one-sigma 15-minute option move** (computed from live IV with `delta + 0.5·gamma·dS²`, `position_math.one_sigma_option_move_pts`) is rejected. That risk distance is inside normal premium swing, so the trade is a coin-flip loss by construction. Fix it with a wider structural stop, a cheaper strike, or a vertical. The gate only arms when real 5m history exists (ATR known); with synthetic/absent history it is skipped, not guessed.
+1. **Coiled EMA (`coiled_ema` / `technicals`):** Check `ribbon_spread_atr <= 0.35`, `ER >= 0.25`, `spot_l1_imb`, and **ATR-based `Z_VWAP <= 1.20`** explicitly (do not confuse with σ-unit `z_vwap`). Or use a clean `FLOW_BREAKOUT` (`vwap_aligned == true`, `ER >= 0.25`, aligned fan slopes).
+2. **Sensibull OI Surface (`sensibull`):** Check `call_headroom_atr` / `put_headroom_atr` (prefer `>= 1.8`, minimum `0.80`). Treat `change_oi` cautiously if `preflight` warned session OI baseline was missing.
+3. **GEX Regime (`gex_nuvama`):** `SHORT_GAMMA_VOLATILITY` favors breakouts; `LONG_GAMMA_PINNING` near `max_pain` favors stand-aside; `TRANSITIONAL_NEUTRAL` needs strong spot/Generals alignment. Prefer `rv_iv_ratio > 1.0`.
+4. **Contract & Liquidity (`contracts`):** Entry pays `ask`, mark-to-market uses `bid` (instant `-spread - friction` drag). Ensure target `>= 3× hurdle_3x_pts` (and on 4-order spreads keep fees <= ~3% of debit).
+5. **CUDA Monte Carlo (`monte_carlo` — test at your actual levels):**
+   - `inspect_symbol` screens using a fixed proxy (`+35% / -18%`), so treat a negative proxy EV as a screening cue — re-audit with your **actual** structural `RecSL` and wall-aware `ScalpTgt` via `audit_sl_sizing(...)`.
+   - `authorize_entry` checks MC at your exact `target_option` / `stop_loss_option` and rejects if:
+     - EV `< -max(₹150, 15% × max_risk)` (`SEVERELY_NEGATIVE_MONTE_CARLO_EV`; vertical spreads skip MC EV check).
+     - Open stops + new risk exceed `₹2,500` daily limit (`BOOK_RISK_CAP_EXCEEDED` — trail an open trade or shrink size, never shrink the stop artificially).
+     - Single-leg stop is `< 0.5σ` of 15m option noise (`STOP_INSIDE_OPTION_NOISE` — use a wider structural stop or pick a strike that fits risk).
+     - Live Regime D chop (`RANGEBOUND_STAND_ASIDE`).
    - **CIO bar (two valid payoff regimes — never violate hard vetoes):**
-     - **Runner / Trend Target (`>= 2.2 × risk`):** require `expected_value_inr > 0`, `>= round-trip friction`, and `p_win_target >= 15 %`.
-     - **Intraday Momentum Scalp (`₹1,000–₹2,000` / `>= 1.25 × risk` and `>= 3× hurdle_3x_pts`):** in driftless mode (`mc_ev_0drift_inr`), OU pull toward VWAP, friction, and a 45m time-stop often leave modest negative zero-drift EV on active setups. When taking an intraday momentum scalp: (1) all hard vetoes must pass (`spread <= 2.5%`, wall headroom `>= 0.80 ATR`, no `OVEREXTENDED` chase unless `EMA_PULLBACK` / retest), (2) live Generals + sector flow + `ER >= 0.25` (or `COILED_READY`) + `Sensibull`/`GEX` align (`>= 2 of 3` evidence pillars, none opposing hard), (3) `authorize_entry` passes its policy MC gate (`expected_value_inr >= -max(mc_max_negative_ev_inr, mc_max_negative_ev_risk_frac * max_risk)`, default `₹150` / `15%`), and (4) book/trail profits promptly via `manage_position` (`BOOK_PROFIT` / `PARTIAL_BOOK` / `TRAIL_SL`) at `+₹1,000–₹2,000` instead of holding for `+40%`.
+     - **Runner / Trend Target (`>= 2.2 × risk`):** require `expected_value_inr > 0`, `>= round-trip friction`, and `p_win_target >= 15%`.
+     - **Intraday Momentum Scalp (`₹1,000–₹2,000` / `>= 1.25 × risk` and `>= 3× hurdle_3x_pts`):** (1) all hard vetoes pass, (2) Generals + sector flow + `ER >= 0.25` (or `COILED_READY`) + `Sensibull`/`GEX` align, (3) `authorize_entry` passes its MC gate (`EV >= -max(₹150, 15% × risk)`), and (4) attach `arm_target_exit=True` at `ScalpTgt` or manage via `manage_position` instead of holding for `+40%`.
 
 ---
 
@@ -166,8 +160,8 @@ An `ARMED` trigger is a **hypothesis with an expiry**, not a standing order. Its
 - **Re-audit any arm older than ~2 minutes** (`sl-audit` again) before you trust its stop. 2026-12-03 BAJFINANCE: audited 09:40 with option 15m ATR ₹2.05, fired 09:42:54 with ATR **₹6.04** — the ₹1.35 risk was inside the fresh ₹3.42 noise band, so the guardian rejected it (`STOP_INSIDE_OPTION_NOISE`). Two minutes were enough to invalidate the stop.
 - **Flow must be re-confirmed AT FILL, not inherited from arm time.** Same session: armed with Generals `8/8` above VWAP and `AD 1.55`; filled 7 minutes later with **`0/8`** and `AD 0.73`. The breakout was already over, and the position was −4.7% within minutes. A CE fill requires **current** spot above VWAP and current `above_vwap_count >= 4/8` (PE the mirror); otherwise **cancel the trigger instead of letting it fill**.
 - **First-trade timing discipline (`09:25–09:45` = observe & arm only):** In the real 20-trade ledger, `09:15–09:45` is **`0W/4L (−₹5,568.43)`** while `09:45–10:30` holds **all `3` wins** (`#10`, `#14`, `#21`). Let opening IV crush and dealer re-hedging settle; avoid market entries before `09:45` unless an A+ catalyst holds a completed `5m` retest.
-- **Radar = diagnosis, `arm_trigger` = timing (no chasing 60s-cached bars):** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, and Dhan L2 depth20 is a one-shot snapshot (`1.5s`) while Step 3 streaming WS / `IgnitionStateMachine` stay default-off until `2+` clean `PAPER` sessions. Also note `max_2m_rank` warms up **only after** arming (blind during the first ~2 minutes), and Guardian does **not** yet auto-veto `Generals`/`AD` flips at fill time — so re-audit triggers older than ~2 min yourself.
-- **Buy the delta you need, not the one you can afford.** A `Δ ≈ 0.38` 5-DTE strike needing 3–4 ATR to reach target cannot be fast — that is a lottery ticket with theta rent. When the `Δ >= 0.5` strike breaks `tier_1_super_setup_budget_inr`, the correct vehicle is the **vertical debit spread** (or no trade), never the cheap OTM leg that happens to fit the wallet.
+- **Radar = diagnosis, `arm_trigger` = timing (no chasing 60s-cached bars):** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, and Dhan L2 depth20 is a one-shot snapshot (`1.5s`). Also note `max_2m_rank` warms up **only after** arming (blind during the first ~2 minutes), so re-audit triggers older than ~2 min and cancel if `Generals`/`AD` flipped.
+- **Buy the delta you need, not the one you can afford.** A `Δ ≈ 0.38` 5-DTE strike needing 3–4 ATR to reach target cannot be fast — that is a lottery ticket with theta rent. When the `Δ >= 0.5` strike breaks the `₹20,000` ticket budget, the correct vehicle is a **vertical debit spread** (once enabled) or no trade — never a cheap low-delta OTM leg.
 - **Theta pace test:** ₹15,900 ticket at `theta ≈ ₹76/h` burns **1.8 %/hour** before the spot does anything. If the target needs more hours than `theta_budget_minutes` allows, the setup is slow by construction — skip it. Speed comes from **0-DTE index gamma** (`NIFTY`/`BANKNIFTY`); on a day both indices are `OVEREXTENDED`, there is no fast trade and standing aside is the answer.
 
 ---
@@ -246,5 +240,4 @@ An entry is accepted with its thesis, or `log_stand_aside` names the pillar that
 on any fault.
 
 ## 11. Related
-`execution/cockpit/trader_cockpit.py` (`authorize_entry`, `inspect_symbol`),
-`execution/trade/armed_triggers.py`, `execution/cockpit/cio_helper.py` (`run_sl_audit`).
+Operator router: `ai-docs/00_START_HERE.md` · Code paths (DEVELOPER mode only): `ARCHITECTURE.md`.

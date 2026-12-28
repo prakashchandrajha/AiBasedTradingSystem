@@ -81,7 +81,7 @@ community ideas, and 2-minute news scrolling *while holding an open trade* (caus
 1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
    This is the numbers half of the answer. **Never skip Steps 3–4 just because the radar already looks busy.**
-3. `nse_query` + `query_screener` — official NSE sector movers, live gainers/volume (`cm_get_live_gainers`), and live Screener fundamentals/catalysts (`query_screener`). Never rely on a prior-day `screener_intelligence.json` cache without checking today's Screener/extension data.
+3. `nse_query` + `query_screener` — official NSE sector movers, live gainers/volume (`cm_get_live_gainers`), and today's live Screener fundamentals/catalysts (`query_screener(mode="screen")` or `mode="company"`). Never trust yesterday's stale cache without refreshing today.
 4. `Obscura` + Web/feed check (**mandatory before first entry even on mid-day starts**) — Trendlyne (`/markets-today/` + FII/DII), StockEdge `/results`+`/deals` (`obscura`), `yfinance` macro, Forex Factory JSON RED folders, and NSE filings RSS. Record source name and `HH:MM IST` in the journal; re-check when a sector spike or stock catalyst breaks.
 5. **On `E4_BAN` days (stock F&O `<= 4` trading days to front expiry):** `authorize_entry` blocks front-month banned stock contracts, while `get_briefing` / `get_compact_radar` / `inspect_symbol` automatically roll single-stock scans to the next non-banned expiry when liquid quotes exist. Check **both** rolled next-month sector leaders (`spread <= 1.5%`, `ScalpTgt` feasible, risk `<= ₹1,650`) **and** `NIFTY` (#1) / `BANKNIFTY` (#2) when indices pin in chop. BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:
@@ -170,4 +170,4 @@ Write one line per flow call into today's journal:
 
 `ai-docs/00_START_HERE.md` (phase map, tools), `ai-docs/01_pre_market.md`
 (morning facts), `ai-docs/02_trade_selection.md` (candidate gates),
-`ai-docs/03_trade_management.md` (in trade), `mcp_server.py` (`nse_query`).
+`ai-docs/03_trade_management.md` (in trade).

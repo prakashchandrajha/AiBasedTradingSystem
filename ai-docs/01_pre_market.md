@@ -9,24 +9,23 @@
 Phase 01 · PRE-MARKET · 08:30 – 09:25 IST.
 
 ## 2. Read first
-`AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`,
-`ai-docs/00_START_HERE.md` (terms). Code: `execution/strategy.yaml`, `execution/trade/guardian.py`.
+`AGENTS.md`, `ai-docs/00_START_HERE.md`, `ai-docs/04_execution_failures.md`.
 
 ## 3. Objective
 Start the session clean and read the pre-market facts once, so the first decision rests on
 fresh data and enforced stops.
 
 ## 4. Inputs & tools
-Allowed: `get_session_context`, `get_trading_authority`, `get_morning_prep`, `get_compact_radar`, `query_screener`, `nse_query`, `preflight`, `cancel_trigger` (plus `obscura`, `read_url_content`, `search_web`, `yfinance` for §2.5 external intel).
+Allowed: `get_session_context`, `get_trading_authority`, `get_morning_prep`, `get_compact_radar`, `query_screener`, `nse_query`, `preflight`, `cancel_trigger` (plus `obscura`, `read_url_content`, `search_web`, `yfinance` for Step 4 external intel).
 Forbidden: `authorize_entry`, `arm_trigger`, `manage_position`.
 
 ## 5. Rules
-- **HARD** complete ALL 4 Runbook steps below (`§0 -> §1 -> §2 -> 09:20` post-open radar) before market selection opens — never skip external intel (`query_screener`, `nse_query`, `Obscura`, `yfinance`, Forex Factory) for speed.
+- **HARD** complete ALL Runbook steps below (`§0 -> §1 -> §2 -> 09:20` post-open radar) before market selection opens — never skip external intel (`query_screener`, `nse_query`, `obscura`, `yfinance`, Forex Factory) for speed.
 - **NEVER** place, arm, or manage a trade in `08:30–09:25 IST` (`PRE_MARKET` / `OPENING_QUARANTINE`), however good the pre-open looks.
 - **NEVER** invent news or rely on a prior-day Screener cache when live/fresh sources are available.
 
 ## 6. Decision table
-Follow the 4-step Pre-Market Runbook below (`§0` -> `§1` -> `§2`) and the `§3` Session Clock table.
+Follow the Pre-Market Runbook (`§0` -> `§1` -> `§2`) and the `§3` Session Clock table.
 
 ## 7. Output
 Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, Varuma leaders, FII/DII + global cues + Forex Factory RED events + StockEdge `/results` & `/deals` (with exact source + `HH:MM IST`), today's Screener risks, and watchlist.
@@ -35,12 +34,12 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 
 ## 0. BASE INTEGRITY & PRE-MARKET RUNBOOK (DO IN ORDER — ZERO SKIPS)
 
-1. **Base check (whenever code changed or base integrity is unverified):** Run `./run_trader.sh selftest` (`tape.py` + `ev_parity.py` + `doc_drift.py` + `doc_contract.py` + `pytest tests`). A failed stage means stop — do not trust or size on broken code.
-2. **System & Logins (`08:30–09:00 IST` — §1 below):**
+1. **Base check (whenever code changed or base integrity is unverified):** Run `./run_trader.sh selftest`. A failed stage means stop — do not trust or size on broken checks.
+2. **System & Logins (`08:30–09:00 IST`):**
    - Run `./run_trader.sh preflight`.
    - Renew Dhan if expired/invalid: `python3 scripts/dhan_login.py --check` or headless `python3 scripts/dhan_login.py --totp` (if `.env` is in sibling desk directory, pass its `--env-file` path). Refresh Kite via sibling desk login if `.kite_session` is stale.
    - If `niftyIVR` is stale -> `./run_trader.sh dhan-iv-backfill`.
-   - If `Guardian` or `Watchdog` stopped -> `./run_trader.sh start`, then prove with `./run_trader.sh status` and launch `python3 -u execution/core/session_clock.py --run --scan-every 15 --catch-up 15`.
+   - If `Guardian` or `Watchdog` stopped -> `./run_trader.sh start`, then verify with `./run_trader.sh status` and launch `python3 -u execution/core/session_clock.py --run --scan-every 15 --catch-up 15`.
    - Clear stale triggers: `list_triggers()` -> `cancel_trigger(trigger_id="...")`.
 3. **Project Intel (`09:00–09:14 IST`):**
    - `get_morning_prep(force_refresh_nse=True)` (Telemetry macro/VIX, Varuma gap/delivery pool, NSE open bell, Dhan news).
@@ -55,21 +54,20 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 
 ---
 
-## 1. PRE-FLIGHT SYSTEM NOTES (08:30 – 09:00 IST)
+## 1. WHAT PREFLIGHT & START CHECK
 
-- `./run_trader.sh preflight` verifies `.kite_session` (`valid=True`, `is_today=True`), `.dhan_session` (`valid=True`, `tokenVerified=True`, `fno_active=True`, `dataPlan=Active`, fundlimit balance, `niftyIVR`), Guardian & `:8776` Screener bridge, CUDA GPU, active `ARMED` triggers, `EXTERNAL_CIO_ONLY` authority, venue (`PAPER` or `LIVE`), budget limits, and `execution/market_calendar.yaml` (`as_of <= 30d`).
-- `./run_trader.sh start` starts Guardian + Watchdog detached; `execution/data/live_kite_feed.py` persists the session OI baseline (`oi_baseline` missing degrades `change_oi` to session-relative noise). Keep `execution/core/session_clock.py` alive per `AGENT_DO_THIS.md` §5; audit file is `execution/runtime/session_clock.log`.
+- **`./run_trader.sh preflight` verifies:** Kite & Dhan logins (`valid=True`, `fno_active=True`, `dataPlan=Active`, balance, `niftyIVR`), Guardian & `:8776` Screener bridge, CUDA GPU, active `ARMED` triggers, `EXTERNAL_CIO_ONLY` authority, venue (`PAPER`/`LIVE`), budget limits, and holiday calendar (`as_of <= 30d`).
+- **`./run_trader.sh start`:** Starts Guardian + Watchdog in background and locks in today's OI baseline. Keep `session_clock.py` running in background (audit log: `execution/runtime/session_clock.log`). If `preflight` warns OI baseline is missing, treat `change_oi` as session-relative only.
 
 ---
 
-## 2. PRE-MARKET SOURCE DETAILS (09:00 – 09:14 IST)
+## 2. HOW TO READ `get_morning_prep(force_refresh_nse=True)`
 
-- **`get_morning_prep(force_refresh_nse=True)` pulls:**
-  1. **Local Telemetry Macro (`telemetry`):** `macro_regime`, `india_vix` (viable band `10.5 – 28.0`), `daily_regime`, `open_symbols` (never duplicate).
-  2. **Varuma (`varuma`):** `bullish_hopper_pool`, `bearish_hopper_pool`, `candidates` (focus on T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%`, reject gaps `> 3.5%` exhaustion risk).
-  3. **NSE (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers` (async Guardian refreshes leave `allow_live_auction=False`; explicit radar/prep caches auction `90s`).
-  4. **Screener (`query_screener`) & Dhan News:** avoid `risk_bucket == "BLOCKED"` and read overnight Dhan `newsheadline`.
-  5. **Web / Obscura (`AGENT_DO_THIS.md` §2A):** record GIFT Nifty gap, 5-day FII/DII Cash & FII Index Fut/Opt Net, StockEdge `/results` (today + tomorrow) & `/deals`, `12:00–15:30` & `19:00–20:30` RED events, global cues (`^TNX`, `DX-Y.NYB`, `BZ=F`, `INR=X`), and Reg-30 filings in today's journal with `HH:MM IST`. Also verify `niftyIVR` `last=<date>` (`./run_trader.sh dhan-iv-backfill` if `STALE`).
+1. **Macro (`telemetry`):** Check `macro_regime`, `india_vix` (viable `10.5 – 28.0`), `daily_regime`, and `open_symbols` (never duplicate).
+2. **Varuma (`varuma`):** Check `bullish_hopper_pool`, `bearish_hopper_pool`, and `candidates` (prefer T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%`; skip gaps `> 3.5%` exhaustion).
+3. **NSE (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers` (auction call caches `90s`; pass `force_refresh_nse=True` once here).
+4. **Screener (`query_screener`) & Dhan News:** Skip `risk_bucket == "BLOCKED"` and note overnight Dhan `newsheadline`.
+5. **External Intel Summary:** Log GIFT Nifty gap, 5-day FII/DII Cash & Index Fut/Opt Net, StockEdge `/results` + `/deals`, `12:00–15:30` & `19:00–20:30` RED events, global cues, and Reg-30 filings in today's journal with `HH:MM IST`. If `niftyIVR` is `STALE`, run `./run_trader.sh dhan-iv-backfill`.
 
 ---
 
@@ -86,17 +84,17 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 | `13:30 – 14:40` | `EUROPEAN_CASH_EXPANSION` | YES | LSE/Xetra trend expansion up to cutoff. |
 | `14:40+` | `ENTRY_CUTOFF_MANAGEMENT` | NO | Hard entry halt. Cancel all remaining `ARMED` triggers (`cancel_trigger`). |
 | `14:55` (Expiry) | **0-DTE Rule (`EXPIRY_DAY`)** | NO | Hard Guardian flat (`EXPIRY_DAY_FLAT_1455` / `HARD_EOD_1455`) closes active 0-DTE positions at `14:55`. |
-| `15:10` (Stock E-5) | **Delivery Rule** | NO | AI closes stock trades with `trading_days_to_expiry <= 5` before Guardian `15:10` auto-exit. |
-| `eod_square_off` | `EOD_SQUARE_OFF` | NO | Guardian auto-squares all open trades (`15:15` pre-`2026-12-07`; `15:20` expiry / `15:25` normal from `2026-12-07`). |
+| `15:10` (Stock E-5) | **Delivery Rule** | NO | Close stock trades with `trading_days_to_expiry <= 5` before `15:10` auto-exit. |
+| `eod_square_off` | `EOD_SQUARE_OFF` | NO | Auto-squares all open trades (`15:15` pre-`2026-12-07`; `15:20` expiry / `15:25` normal from `2026-12-07`). |
 | `15:30+` | `POST_MARKET_CLOSED` | NO | Run MCP `get_eod_review()` or `./run_trader.sh eod-review` to audit PnL, friction, hold times & triggers. |
 
 ---
 
-## 4. STATUTORY FRICTION BASELINE (APRIL 2026 — `paper_ledger.py`)
+## 4. STATUTORY FRICTION BASELINE (APRIL 2026)
 
 - **Rates:** STT `0.15%` SELL turnover (rounded ₹1/sell leg) | NSE `0.03553%` both legs | Stamp `0.003%` BUY | Brokerage `₹20/order` | GST `18%` on brokerage + NSE + SEBI.
 - **Single-leg (`2` orders):** `₹40` brokerage (~`₹60–₹70` total / ~`1` option pt on 1 NIFTY lot).
-- **Vertical debit spread (`4` orders):** `₹80` brokerage + `0.15%` STT charged on **both** the short-entry sell leg and long-exit sell leg -> require larger net debit targets (`>= 3×` friction) on spreads.
+- **Vertical debit spread (`4` orders):** `₹80` brokerage + `0.15%` STT on **both** the short-entry sell leg and long-exit sell leg -> require larger net debit targets (`>= 3×` friction) on spreads.
 
 ## 8. Failure modes → reason codes
 | Code | Mandatory next step |
@@ -108,12 +106,11 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 | `GUARDIAN_HEARTBEAT_MISSING` / `GUARDIAN_HEARTBEAT_STALE` | `./run_trader.sh start`, then re-read `get_session_context`. |
 
 ## 9. Exit criteria
-09:25 IST reached, `preflight` green, Guardian + Watchdog + `session_clock.py` running, `get_morning_prep` + `query_screener` + `Obscura` (`Trendlyne` / `StockEdge`) + `nse_query` + macro sources verified & journaled, and post-open `get_compact_radar` checked (`09:20+`).
+09:25 IST reached, `preflight` green, Guardian + Watchdog + `session_clock.py` running, `get_morning_prep` + `query_screener` + `obscura` (`Trendlyne` / `StockEdge`) + `nse_query` + macro sources verified & journaled, and post-open `get_compact_radar` checked (`09:20+`).
 
 ## 10. Handover
 `02_trade_selection.md` when flat with entries allowed; `03_trade_management.md` if a
 position is already open; `08_safe_mode.md` on any fault.
 
 ## 11. Related
-`execution/cockpit/trader_cockpit.py` (`build_morning_prep`, `evaluate_session_clock`),
-`execution/trade/guardian.py`, `execution/core/session_clock.py`, `execution/core/reconciler.py`.
+Operator router: `ai-docs/00_START_HERE.md` · Code paths (DEVELOPER mode only): `ARCHITECTURE.md`.

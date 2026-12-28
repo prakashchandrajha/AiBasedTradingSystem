@@ -40,10 +40,10 @@ Either an accepted entry/trigger (`authorize_entry` / `arm_trigger` with thesis 
 
 ## 1. SELECTION WORKFLOW (STEPS 1 → 4) & LIVE MONEY FLOW
 
-1. **Scan market & tradability:** Call `get_compact_radar(force_refresh=true)` (`./run_trader.sh radar`). Check `RegimeGate` (`RANGEBOUND_STAND_ASIDE`), `eight_generals`, `AD`, `FlowNow` (`d5`/`d15`), Dhan `OFI`, and rolled next-expiry stocks under `E4_BAN`.
-2. **Confirm symbol catalyst:** Check `nse_query` (sector movers/gainers) + `query_screener` (fundamentals/blocks) + quick news on why the shortlisted sector/name is moving now and where money flows next.
-3. **Audit risk, wall room & EV:** Call `inspect_symbol` + `audit_sl_sizing` (`RecSL <= ₹1,650`, `ScalpTgt` net ₹ inside `85%` wall room, spread `<= 2.5%`, `>= 3` evidence pillars, CUDA MC EV).
-4. **Execute or skip:** Arm `arm_trigger` (`confirm_polls >= 2`, `max_2m_rank <= 0.85`) at the pivot/retest — or `authorize_entry` on confirmed breakouts — **attaching `arm_target_exit=True` (`target_option=ScalpTgt`, optional `exit_giveback_activate_inr >= +18%`)**, OR call `log_stand_aside`.
+1. **Scan market & tradability:** Call `get_compact_radar(force_refresh=True)` (or `./run_trader.sh radar`). Check `RegimeGate` (`RANGEBOUND_STAND_ASIDE`), `eight_generals`, `AD`, `FlowNow` (`d5`/`d15`), Dhan `OFI`, and rolled next-expiry stocks under `E4_BAN`.
+2. **Confirm symbol catalyst:** Run `nse_query(tool_name="cm_get_live_gainers")` / `nse_query(tool_name="cm_get_live_indices")`, `query_screener(mode="company", symbol="<SYM>")` (on stocks), and a quick `search_web` on why the shortlisted sector/name is moving now and where money flows next.
+3. **Audit risk, wall room & EV:** Call `inspect_symbol(symbol="<SYM>", query_screener_live=False, query_nse_mcp=True)` (pass `query_screener_live=True` on stocks to pull live Screener flags) + `audit_sl_sizing(symbol="<SYM>", direction="CE"|"PE", spot_sl=<LEVEL>, strike=<STRIKE>, lots=1)` (`RecSL <= ₹1,650`, `ScalpTgt` net ₹ inside `85%` wall room, spread `<= 2.5%`, `>= 3` evidence pillars, CUDA MC EV).
+4. **Execute or skip:** Arm `arm_trigger(...)` (`confirm_polls >= 2`, `max_2m_rank <= 0.85`) at the pivot/retest — or `authorize_entry(...)` on confirmed breakouts — **attaching `arm_target_exit=True` (`target_option=<ScalpTgt>`, optional `exit_giveback_activate_inr >= +18%`)**, OR call `log_stand_aside(symbol="<SYM>", reason="...")`.
 
 Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (~196 KB JSON). Verify freshness, then evaluate flow:
 
@@ -154,7 +154,7 @@ in the thesis TARGET line.
 ## 4. EXECUTION ACTION
 
 - **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, max_2m_rank=None, arm_target_exit=False, exit_giveback_activate_inr=None, exit_giveback_pct=0.40, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). Pass `max_2m_rank` (e.g. `0.85`) when you want the trigger to refuse chasing the top of a 2m spike, and attach `arm_target_exit=True` at `ScalpTgt` (`scalp_target`) + `exit_giveback_activate_inr` (`>= +18%` ticket from `audit_sl_sizing`, never `< +15%`) so any fill immediately books wall-room scalps at 4s speed (`arm_exit`). For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
-- **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(..., arm_target_exit=True, exit_giveback_activate_inr=..., exit_giveback_pct=0.40, exit_spot_condition=..., exit_spot_target=...)` — pass realistic `target_option` (`ScalpTgt` for intraday scalps or `RunnerTgt` only when `RV/IV >= 1.0` & broad trend clears `>= 2.2R` room) and arm 4s exit rules atomically on fill.
+- **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(symbol="<SYM>", direction="CE"|"PE", contract="<TSYM>", lots=1, stop_loss_option=<SL>, spot_stop_loss=<SPOT_SL>, target_option=<ScalpTgt>, short_contract=None, arm_target_exit=True, exit_giveback_activate_inr=<GB_INR>, exit_giveback_pct=0.40, exit_spot_condition="GTE"|"LTE", exit_spot_target=<SPOT_TGT>, thesis="...")` — pass realistic `target_option` (`ScalpTgt` for intraday scalps or `RunnerTgt` only when `RV/IV >= 1.0` & broad trend clears `>= 2.2R` room) and arm 4s exit rules atomically on fill (`exit_giveback_activate_inr` `>= +18%` ticket from `audit_sl_sizing`).
 - **No clean edge / `LONG_GAMMA_PINNING` / `wallBoxed` / Caution band:** `log_stand_aside(symbol=..., reason=...)`.
 
 ---

@@ -36,36 +36,40 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 ## 0. BASE INTEGRITY & PRE-MARKET RUNBOOK (DO IN ORDER — ZERO SKIPS)
 
 1. **Base check (whenever code changed or base integrity is unverified):** Run `./run_trader.sh selftest` (`tape.py` + `ev_parity.py` + `doc_drift.py` + `doc_contract.py` + `pytest tests`). A failed stage means stop — do not trust or size on broken code.
-2. **System & Logins (`08:30–09:00 IST` — §1 below):** Run `./run_trader.sh preflight`; if `niftyIVR` is stale run `./run_trader.sh dhan-iv-backfill`; start/verify Guardian + Watchdog (`./run_trader.sh start` -> `./run_trader.sh status`) and `session_clock.py` (`--run --scan-every 15 --catch-up 15`); clear stale triggers (`cancel_trigger`).
-3. **Project Intel (`09:00–09:14 IST` — §2.1–2.4 below):** Call `get_morning_prep(force_refresh_nse=true)` + `query_screener` (refresh live via `:8776` if stale) + `nse_query` (`open_bell`, `sector_movers`).
-4. **External Web & Obscura Sweep (`08:30–09:14 IST` — §2.5 below):** Check Trendlyne (`/markets-today/` + FII/DII), StockEdge (`obscura` `/results` + `/deals`), Forex Factory JSON (`RED` events), `yfinance` 8 macro tickers, and NSE Reg-30 RSS/news. Log sources + timestamps in today's journal.
-5. **Opening Quarantine (`09:15–09:25 IST`):** Do not trade. At `09:20–09:25` call `get_compact_radar(force_refresh=true)` to hand clean post-open breadth/flow into `02_trade_selection.md`.
+2. **System & Logins (`08:30–09:00 IST` — §1 below):**
+   - Run `./run_trader.sh preflight`.
+   - Renew Dhan if expired/invalid: `python3 scripts/dhan_login.py --check` or headless `python3 scripts/dhan_login.py --totp` (if `.env` is in sibling desk directory, pass its `--env-file` path). Refresh Kite via sibling desk login if `.kite_session` is stale.
+   - If `niftyIVR` is stale -> `./run_trader.sh dhan-iv-backfill`.
+   - If `Guardian` or `Watchdog` stopped -> `./run_trader.sh start`, then prove with `./run_trader.sh status` and launch `python3 -u execution/core/session_clock.py --run --scan-every 15 --catch-up 15`.
+   - Clear stale triggers: `list_triggers()` -> `cancel_trigger(trigger_id="...")`.
+3. **Project Intel (`09:00–09:14 IST`):**
+   - `get_morning_prep(force_refresh_nse=True)` (Telemetry macro/VIX, Varuma gap/delivery pool, NSE open bell, Dhan news).
+   - `query_screener(mode="screen")` (refreshes cache via `:8776` so Screener is fresh today).
+   - `nse_query(tool_name="cm_get_open_bell")` and `nse_query(tool_name="cm_get_live_indices")`.
+4. **External Web & Obscura Sweep (`08:30–09:14 IST`):**
+   - `obscura`: `browser_navigate` → `browser_wait_for(selector="body")` → `browser_markdown(max_chars=4000)` on `https://web.stockedge.com/results`, `https://web.stockedge.com/deals`, `https://trendlyne.com/markets-today/`, and `https://trendlyne.com/macro-data/fii-dii/latest/cash-pastmonth/`, then `browser_close()`.
+   - `read_url_content`: `https://nfs.faireconomy.media/ff_calendar_thisweek.json` (RED-folder High impact only) and `https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml`.
+   - `yfinance`: run 1-liner `python3 -c 'import yfinance as yf; [print(s, round(yf.Ticker(s).history(period="2d")["Close"].iloc[-1], 3)) for s in ["^TNX","DX-Y.NYB","BZ=F","INR=X","ES=F","NQ=F","^N225","^HSI"]]'`.
+   - `search_web`: morning *Stocks to Watch* / overnight catalysts; write sources + `HH:MM IST` to today's journal.
+5. **Opening Quarantine (`09:15–09:25 IST`):** Do not trade. At `09:20–09:25` call `get_compact_radar(force_refresh=True)` to hand clean post-open breadth/flow into `02_trade_selection.md`.
 
 ---
 
-## 1. PRE-FLIGHT SYSTEM CHECKS (08:30 – 09:00 IST)
+## 1. PRE-FLIGHT SYSTEM NOTES (08:30 – 09:00 IST)
 
-- **One-shot health check:** Run `./run_trader.sh preflight` (`execution/cockpit/cio_helper.py preflight`) -> verifies `.kite_session` (`valid=True`, `is_today=True`), `.dhan_session` (`valid=True`, `tokenVerified=True`, `fno_active=True`, `dataPlan=Active`, fundlimit balance, `niftyIVR`), Guardian & `:8776` Screener bridge, CUDA GPU, active `ARMED` triggers, `EXTERNAL_CIO_ONLY` authority, venue (`PAPER` or `LIVE`), budget limits, and the dated market calendar (`execution/market_calendar.yaml`, fails when `as_of` > 30 days). Refresh expired Dhan token via `python3 scripts/dhan_login.py` and refresh IV cache via `./run_trader.sh dhan-iv-backfill` if needed.
-- If Guardian or Watchdog is `STOPPED`: start both detached via **`./run_trader.sh start`** (uses `nohup` for Guardian + Watchdog — avoids the old 2026-12-03 foreground shell reap) and verify with `./run_trader.sh status` (`guardian.pid` + `guardian_watchdog.pid` running, `:8776` `status: ok`, `guardian_heartbeat.json` fresh with `extension_connected: true`). `oi_baseline_<date>.json` is persisted by `execution/data/live_kite_feed.py` — if missing, `change_oi` degrades to session-relative noise.
-- **Alarm clock, not a sleeping agent:** `python3 -u execution/core/session_clock.py --run --scan-every 30 --catch-up 15` wakes at `09:16` (open + 1 min), `09:25` (quarantine end), then every 30 min, plus the policy cutoff (`14:40`), flat-5 min, flat (`15:25` normal / `15:20` expiry CAS; `15:15` pre-CAS), and flat+20 min. It runs **read-only** commands only (`preflight`, `prep`, `radar`, `pulse --mark-read`, `eod-review`) — it never enters, arms, or manages a trade, so the CIO authority stays with the AI. `--catch-up 15` re-runs a checkpoint missed while the machine was off; `execution/runtime/session_clock.log` is the audit trail. Keep this clock and Guardian running all session; the full no-sleep rules are in `AGENT_DO_THIS.md` §5.
-- If stale triggers remain from an earlier session: clear them via MCP `cancel_trigger()`.
+- `./run_trader.sh preflight` verifies `.kite_session` (`valid=True`, `is_today=True`), `.dhan_session` (`valid=True`, `tokenVerified=True`, `fno_active=True`, `dataPlan=Active`, fundlimit balance, `niftyIVR`), Guardian & `:8776` Screener bridge, CUDA GPU, active `ARMED` triggers, `EXTERNAL_CIO_ONLY` authority, venue (`PAPER` or `LIVE`), budget limits, and `execution/market_calendar.yaml` (`as_of <= 30d`).
+- `./run_trader.sh start` starts Guardian + Watchdog detached; `execution/data/live_kite_feed.py` persists the session OI baseline (`oi_baseline` missing degrades `change_oi` to session-relative noise). Keep `execution/core/session_clock.py` alive per `AGENT_DO_THIS.md` §5; audit file is `execution/runtime/session_clock.log`.
 
 ---
 
-## 2. PRE-MARKET INSTITUTIONAL INTEL (09:00 – 09:14 IST)
+## 2. PRE-MARKET SOURCE DETAILS (09:00 – 09:14 IST)
 
-- Call `get_morning_prep(force_refresh_nse=true)` and extract:
-  1. **Local Telemetry Macro (`telemetry`):** `macro_regime`, `india_vix` (viable band `10.5 – 28.0`), `daily_regime`, `open_symbols` (collision mutex — never trade). *The pulse is built from Kite + Dhan Futures L2 depth (`OFI`) + paper ledger. Official NSE MCP (`mcp.nseindia.in`) remains independent.*
-  2. **Varuma (`varuma`):** `bullish_hopper_pool`, `bearish_hopper_pool`, `candidates`. Focus on T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%` + `ATO` imbalance (reject gaps `> 3.5%` exhaustion risk).
-  3. **NSE MCP (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers`.
-     - **NSE is the exception, not the heartbeat.** Live price / quote / VWAP / 5 m bars come from **Kite** (`live_kite_feed`, 60 s cache), while **Dhan Pro** supplies `marketmovers`, `newsheadline`, and 20-level depth/OFI (`dhan_feed`). NSE is used only where nothing else can supply the fact: pre-open call-auction `ATO`/`IEP` (`cmmkt`), delivery % / OI baseline (`bhavcopy`), and open bell / mood / sector movers (cached 60–120 s). The async guardian briefing refresh never forces a live auction call (`build_briefing(allow_live_auction=False)`); only an explicit `./run_trader.sh radar` or `get_morning_prep(force_refresh_nse=true)` may, and `get_call_auction` caches for **90 s**.
-  4. **Screener (`query_screener`) & Dhan News:** Never rely on stale prior-day Screener cache — verify `:8776` bridge health, call `query_screener` / live scan if cache is not from today (avoid `risk_bucket == "BLOCKED"`), and read overnight Dhan `newsheadline`.
-  5. **Your own web/Obscura/NSE check (mandatory before first trade — full table in `AGENT_DO_THIS.md` §2A):**
-     - **Trendlyne (`/markets-today/` + `/macro-data/fii-dii/latest/cash-pastmonth/`, via `read_url_content` or `obscura`):** **GIFT Nifty gap**, **5-day FII/DII Cash + FII Index Fut/Opt Net**, **"What's Happening" stock catalysts**, **Sector Heatmap**, + **Volume Shockers**. *(Pre-market/catalyst only — `1m` NSE delayed.)*
-     - **Macro + Calendar (`1s–7s`):** **Forex Factory JSON** (`ff_calendar_thisweek.json`) **RED-folder (`impact: High`)** events for both `12:00–15:30 IST` and tonight `19:00–20:30 IST`; **`yfinance` global cues** (`^TNX`, `DX-Y.NYB`, `BZ=F`, `INR=X`, `ES=F`, `NQ=F`, `^N225`, `^HSI`).
-     - **StockEdge (`obscura`):** `/results` (**today + tomorrow** earnings/ex-dates) + `/deals` (bulk/block/insider deals).
-     - **NSE Filings + News RSS (`nseindia.com` / `nse_query`):** `Online_announcements.xml` (Reg-30 filings), live `nse_query` gainers/sectors, **NSE F&O Ban List (MWPL)**, Livemint/ET RSS, and Moneycontrol (*Stocks to Watch* `08:00–08:45 IST`). Never guess if gated.
-     - Write every source + `HH:MM IST` in today's journal. Also verify `niftyIVR` `last=<date>` in preflight (if `STALE`, run `./run_trader.sh dhan-iv-backfill`).
+- **`get_morning_prep(force_refresh_nse=True)` pulls:**
+  1. **Local Telemetry Macro (`telemetry`):** `macro_regime`, `india_vix` (viable band `10.5 – 28.0`), `daily_regime`, `open_symbols` (never duplicate).
+  2. **Varuma (`varuma`):** `bullish_hopper_pool`, `bearish_hopper_pool`, `candidates` (focus on T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%`, reject gaps `> 3.5%` exhaustion risk).
+  3. **NSE (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers` (async Guardian refreshes leave `allow_live_auction=False`; explicit radar/prep caches auction `90s`).
+  4. **Screener (`query_screener`) & Dhan News:** avoid `risk_bucket == "BLOCKED"` and read overnight Dhan `newsheadline`.
+  5. **Web / Obscura (`AGENT_DO_THIS.md` §2A):** record GIFT Nifty gap, 5-day FII/DII Cash & FII Index Fut/Opt Net, StockEdge `/results` (today + tomorrow) & `/deals`, `12:00–15:30` & `19:00–20:30` RED events, global cues (`^TNX`, `DX-Y.NYB`, `BZ=F`, `INR=X`), and Reg-30 filings in today's journal with `HH:MM IST`. Also verify `niftyIVR` `last=<date>` (`./run_trader.sh dhan-iv-backfill` if `STALE`).
 
 ---
 

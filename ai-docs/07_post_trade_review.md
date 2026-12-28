@@ -17,8 +17,8 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open)
 ## Rules
 - **HARD** complete these 5 Post-Market Closeout steps in order once `eod_square_off` (`15:25` normal / `15:20` expiry CAS) passes:
   1. Call `get_portfolio()` and confirm `open_trades == 0` and `armed_triggers == 0`.
-  2. Call `get_eod_review()` (or `./run_trader.sh eod-review`) to audit net PnL, friction, hold times, MFE/MAE, and credited `STAND_ASIDE` skips.
-  3. Call `check_alerts(mark_read=true)` to confirm zero unhandled `ERROR` / `CRITICAL` alerts.
+  2. Call `get_eod_review(target_date="YYYY-MM-DD", as_json=True)` (or `./run_trader.sh eod-review`) to audit net PnL, friction, hold times, MFE/MAE, and credited `STAND_ASIDE` skips.
+  3. Call `check_alerts(limit=25, mark_read=True)` to confirm zero unhandled `ERROR` / `CRITICAL` alerts.
   4. Run `./run_trader.sh dhan-iv-backfill` (refresh daily rolling IV history for next morning) and confirm today's `execution/runtime/tape/` file recorded cleanly.
   5. Journal summary + next-day checklist in `ai-docs/journal/YYYY-MM-DD.md` (and one row in `ai-docs/LESSONS.md` if anything broke or lost discipline); after `15:45 IST` close, stop desk daemons cleanly via `./run_trader.sh stop`.
 - **HARD** include friction and hold time, not just gross P&L.

@@ -67,6 +67,13 @@ tab is gated, **say so and use the free fallback** — never guess.
 **Noise — DO NOT add or check:** X / Telegram retail tips, YouTube live streams, TradingView
 community ideas, and 2-minute news scrolling *while holding an open trade* (causes panic exits).
 
+### Exact copy-paste calls (zero schema lookup)
+- **Screener (`query_screener`):** `query_screener(mode="screen")` (refreshes cache via `:8776`) · `query_screener(mode="company", symbol="<SYM>")` (live risks/pledge/earnings) · `query_screener(mode="cached")`
+- **Obscura (`obscura` MCP — StockEdge & Trendlyne):** `browser_navigate(url=...)` → `browser_wait_for(selector="body")` → `browser_markdown(max_chars=4000)` → `browser_close()`
+- **NSE MCP (`nse_query`):** `nse_query(tool_name="cm_get_live_gainers")` · `nse_query(tool_name="cm_get_live_indices")` · `nse_query(tool_name="nse_get_market_movers")` · `nse_query(tool_name="get_market_mood")` · `nse_query(tool_name="cm_get_open_bell")`
+- **Global Macro (`yfinance`):** `python3 -c 'import yfinance as yf; [print(s, round(yf.Ticker(s).history(period="2d")["Close"].iloc[-1], 3)) for s in ["^TNX","DX-Y.NYB","BZ=F","INR=X","ES=F","NQ=F","^N225","^HSI"]]'`
+- **Calendar & Reg-30 (`read_url_content`):** `https://nfs.faireconomy.media/ff_calendar_thisweek.json` · `https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml`
+
 ## 3. How to make the call (separate diagnosis from timing)
 
 **Lag reality:** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, Dhan L2 depth20 is a one-shot snapshot (`1.5s`), and Trendlyne is explicitly `1m` NSE-delayed — plus LLM thinking adds `10–30s` (`30–90s` total). **Never use `get_compact_radar()` or web dashboards to market-chase an already-moving bar.** Use them for *side & instrument*, and use `arm_trigger()` for *timing*.

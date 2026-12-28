@@ -213,3 +213,79 @@ def test_guardian_async_briefing_never_blocks_loop_heartbeat(
     assert any(name == "guardian-briefing-refresh" for name in worker_threads)
     # Two cycles + startup must complete far faster than blocking on a slow briefing
     assert (cycle_times[-1] - t0) < 0.5
+
+
+def test_manage_position_exit_uses_persisted_guardian_mark_and_retries_transient_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reproduces Dec 28 #22 bug: transient Kite quote miss on manage_position(EXIT) must NOT fall back to entry_price."""
+    from execution.cockpit import session_context, trader_cockpit
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 28, 12, 25, tzinfo=IST)
+    cockpit_writer = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit_writer._mc_engine = None
+    cockpit_writer.feed.spot_ltps["NIFTY"] = 25270.75
+    cockpit_writer.feed.contract_quotes["NIFTY26DEC25250PE"] = {
+        "bid": 61.60, "ask": 61.80, "ltp": 61.75, "mark": 61.75,
+    }
+    ent = _authorize(
+        cockpit_writer, "NIFTY", "PE", "NIFTY26DEC25250PE",
+        lots=1, stop_loss_option=39.50, spot_stop_loss=25318.0, now_ist=market_dt,
+    )
+    assert ent["status"] == "OPENED_TRADE"
+    tid = int(ent["trade_id"])
+
+    # Simulate Guardian observing real dropped quote (₹50.25) across processes
+    cockpit_writer.feed.contract_quotes["NIFTY26DEC25250PE"] = {
+        "bid": 50.25, "ask": 50.55, "ltp": 50.40, "mark": 50.25,
+    }
+    guardian_marks: Dict[int, tuple[float, Optional[float]]] = {}
+    guardian.run_guardian_cycle(
+        cockpit_writer,
+        now_ist=market_dt + timedelta(minutes=5),
+        trigger_path=tmp_path / "armed_triggers.json",
+        last_known_marks=guardian_marks,
+    )
+    assert (tmp_path / "last_known_marks.json").exists()
+
+    # Fresh cockpit instance (simulating separate mcp_server process): collect_state_card sees ₹50.25
+    cockpit_mcp = _make_test_cockpit(tmp_path, now_dt=market_dt + timedelta(minutes=6), feed=cockpit_writer.feed)
+    cockpit_mcp._mc_engine = None
+    card = session_context.collect_state_card(cockpit=cockpit_mcp, now_ist=market_dt + timedelta(minutes=6))
+    assert len(card["open_trades"]) == 1
+    assert card["open_trades"][0]["last_mark"] == pytest.approx(50.25, abs=0.05)
+
+    # 1. If quote fails on BOTH initial & retry in MCP process, EXIT must book ₹50.25 (NOT entry ₹61.80) + emit alert
+    cockpit_mcp.feed.contract_quotes.pop("NIFTY26DEC25250PE", None)
+    ex = cockpit_mcp.manage_position(tid, "EXIT", reason="THESIS_INVALIDATED")
+    assert ex["status"] == "CLOSED"
+    assert float(ex["exit_price"]) == pytest.approx(50.25, abs=0.05)
+    assert float(ex["net_pnl"]) < -500.0
+    alerts = trader_cockpit.check_alerts(mark_read=False, limit=10, alerts_path=tmp_path / "alerts.jsonl")
+    assert any(a.get("code") == "MISSING_EXIT_QUOTE_FALLBACK" for a in alerts["alerts"])
+    # Closed trade mark is pruned cleanly once book goes flat
+    assert trader_cockpit._read_json_safe(tmp_path / "last_known_marks.json") == {}
+
+    # 2. If transient quote miss recovers on the 1-shot retry, _live_mark_for_trade uses the recovered live quote
+    cockpit_mcp.feed.spot_ltps["NIFTY"] = 25315.0
+    cockpit_mcp.feed.contract_quotes["NIFTY26DEC25300CE"] = {"bid": 98.40, "ask": 98.60, "ltp": 98.50, "mark": 98.40}
+    ent2 = _authorize(
+        cockpit_mcp, "NIFTY", "CE", "NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=82.00, spot_stop_loss=25285.0, now_ist=market_dt + timedelta(minutes=7),
+    )
+    assert ent2["status"] == "OPENED_TRADE", ent2
+    tid2 = int(ent2["trade_id"])
+
+    calls = {"n": 0}
+    def _flaky_quotes(syms: List[str]) -> Dict[str, Dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {}
+        return {"NIFTY26DEC25300CE": {"bid": 81.45, "ask": 81.80, "ltp": 81.60, "mark": 81.45}}
+
+    monkeypatch.setattr(cockpit_mcp.feed, "fetch_contract_quotes", _flaky_quotes)
+    ex2 = cockpit_mcp.manage_position(tid2, "EXIT", reason="THESIS_INVALIDATED")
+    assert ex2["status"] == "CLOSED"
+    assert calls["n"] == 2
+    assert float(ex2["exit_price"]) == pytest.approx(81.45, abs=0.05)

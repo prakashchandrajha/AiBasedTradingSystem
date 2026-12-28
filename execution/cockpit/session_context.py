@@ -362,8 +362,10 @@ def collect_state_card(
         raw_open = co.ledger.get_open_trades()
         marks = trader_cockpit._read_json_safe(trader_cockpit.RUNTIME_DIR / "last_known_marks.json") or {}
         for t in raw_open:
-            sym = str(t.get("symbol") or "")
+            sym = str(t.get("symbol") or "").upper()
             mk_raw = marks.get(sym)
+            if isinstance(mk_raw, dict) and mk_raw.get("trade_id") is not None and int(mk_raw.get("trade_id") or 0) != int(t.get("trade_id") or 0):
+                mk_raw = None
             mk = float(mk_raw.get("mark") if isinstance(mk_raw, dict) else (mk_raw or 0.0)) or None
             en = float(t.get("entry_price") or 0.0)
             qty = int(t.get("quantity") or 0)

@@ -69,6 +69,7 @@ from execution.cockpit.trader_cockpit import (  # noqa: E402
     get_cockpit,
     load_fresh_depth_stream_entry,
     publish_depth_stream_snapshot,
+    sync_last_known_marks_cache,
 )
 
 
@@ -487,19 +488,16 @@ def _cache_live_trade_marks(
     open_trades: List[Dict[str, Any]],
     quotes: Dict[str, Dict[str, Any]],
     last_known_marks: Optional[Dict[int, Tuple[float, Optional[float]]]],
+    path: Optional[Path] = None,
 ) -> None:
-    if last_known_marks is None or not quotes:
-        return
-    for t in open_trades:
-        sym = str(t.get("symbol") or "").upper()
-        if not sym or sym not in quotes:
-            continue
-        short_sym = str(t.get("short_contract") or "").upper()
-        if short_sym and short_sym not in quotes:
-            continue
-        m, sm = resolve_trade_mark_from_quotes(t, quotes)
-        if m > 0:
-            last_known_marks[int(t["trade_id"])] = (float(m), float(sm) if sm is not None else None)
+    target = path or ((HEARTBEAT_PATH.parent if HEARTBEAT_PATH is not None else RUNTIME_DIR) / "last_known_marks.json")
+    sync_last_known_marks_cache(
+        open_trades,
+        quotes,
+        mem_cache=last_known_marks,
+        path=target,
+        prune_closed=True,
+    )
 
 
 def _fill_missing_exit_quotes(
@@ -768,7 +766,8 @@ def run_guardian_cycle(
                 spot_syms.append(_idx)
     quotes = cockpit.feed.fetch_contract_quotes(opt_syms) if opt_syms else {}
     spot_ltps = cockpit.feed.fetch_spot_ltps(spot_syms) if spot_syms else {}
-    _cache_live_trade_marks(open_trades, quotes, last_known_marks)
+    _marks_path = cockpit._marks_cache_path() if hasattr(cockpit, "_marks_cache_path") else None
+    _cache_live_trade_marks(open_trades, quotes, last_known_marks, path=_marks_path)
     _record_tape(
         tape, open_trades, quotes, spot_ltps, ts, depth_stream_path=depth_stream_path
     )   # 4 s tape, fail-safe, no API cost

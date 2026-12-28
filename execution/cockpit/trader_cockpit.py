@@ -381,6 +381,138 @@ def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+_MARKS_CACHE_LOCK = threading.RLock()
+
+
+def _marks_cache_file(path: Optional[Path] = None) -> Path:
+    return path if path is not None else (RUNTIME_DIR / "last_known_marks.json")
+
+
+def load_last_known_marks_for_trades(
+    open_trades: List[Dict[str, Any]],
+    *,
+    mem_cache: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+    path: Optional[Path] = None,
+) -> Dict[int, Tuple[float, Optional[float]]]:
+    """Loads validated (mark, short_mark) fallback tuples keyed by trade_id across memory and disk."""
+    out: Dict[int, Tuple[float, Optional[float]]] = {}
+    if not open_trades:
+        return out
+    disk = _read_json_safe(_marks_cache_file(path)) or {}
+    for t in open_trades:
+        raw_tid = t.get("trade_id")
+        if raw_tid is None:
+            continue
+        tid = int(raw_tid)
+        sym = str(t.get("symbol") or "").upper()
+        ssym = str(t.get("short_contract") or "").upper()
+        rec = disk.get(sym) if isinstance(disk, dict) else None
+        if isinstance(rec, dict):
+            rec_tid = rec.get("trade_id")
+            rec_short = str(rec.get("short_contract") or "").upper()
+            try:
+                mk = float(rec.get("mark") or 0.0)
+            except (TypeError, ValueError):
+                mk = 0.0
+            if (rec_tid is None or int(rec_tid) == tid) and rec_short == ssym and mk > 0.0:
+                raw_sm = rec.get("short_mark")
+                try:
+                    sm_val = float(raw_sm) if raw_sm is not None else None
+                except (TypeError, ValueError):
+                    sm_val = None
+                out[tid] = (round(mk, 2), round(sm_val, 2) if (sm_val is not None and sm_val > 0.0) else None)
+        if mem_cache and tid in mem_cache:
+            m_val, sm_val = mem_cache[tid]
+            if m_val and float(m_val) > 0.0:
+                out[tid] = (
+                    round(float(m_val), 2),
+                    round(float(sm_val), 2) if (sm_val is not None and float(sm_val) > 0.0) else None,
+                )
+    return out
+
+
+def sync_last_known_marks_cache(
+    open_trades: List[Dict[str, Any]],
+    quotes: Optional[Dict[str, Dict[str, Any]]],
+    *,
+    mem_cache: Optional[Dict[int, Tuple[float, Optional[float]]]] = None,
+    path: Optional[Path] = None,
+    prune_closed: bool = True,
+) -> Dict[int, Tuple[float, Optional[float]]]:
+    """Updates in-memory + atomic on-disk last_known_marks.json with valid live quotes for open trades."""
+    target = _marks_cache_file(path)
+    q_map = quotes or {}
+    with _MARKS_CACHE_LOCK:
+        disk_raw = _read_json_safe(target) or {}
+        fb = load_last_known_marks_for_trades(open_trades, mem_cache=mem_cache, path=target)
+        open_ids = {int(t["trade_id"]) for t in open_trades if t.get("trade_id") is not None}
+        if mem_cache is not None and prune_closed:
+            for stale_tid in [k for k in mem_cache if k not in open_ids]:
+                mem_cache.pop(stale_tid, None)
+
+        next_disk: Dict[str, Any] = {} if prune_closed else {k: dict(v) if isinstance(v, dict) else v for k, v in disk_raw.items()}
+        now_ts = round(time.time(), 3)
+
+        for t in open_trades:
+            raw_tid = t.get("trade_id")
+            if raw_tid is None:
+                continue
+            tid = int(raw_tid)
+            sym = str(t.get("symbol") or "").upper()
+            ssym = str(t.get("short_contract") or "").upper()
+            lq = q_map.get(sym) or {}
+            sq = q_map.get(ssym) or {} if ssym else {}
+            try:
+                long_ok = bool(lq) and float(lq.get("mark") or lq.get("bid") or lq.get("ltp") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                long_ok = False
+            try:
+                short_ok = (not ssym) or (bool(sq) and float(sq.get("ask") or sq.get("mark") or sq.get("ltp") or 0.0) > 0.0)
+            except (TypeError, ValueError):
+                short_ok = False
+
+            if long_ok and short_ok:
+                m, sm = resolve_trade_mark_from_quotes(t, q_map)
+                if m > 0.0:
+                    entry = (round(float(m), 2), round(float(sm), 2) if (sm is not None and float(sm) > 0.0) else None)
+                    fb[tid] = entry
+                    if mem_cache is not None:
+                        mem_cache[tid] = entry
+                    prev_rec = disk_raw.get(sym) if isinstance(disk_raw.get(sym), dict) else {}
+                    next_disk[sym] = {
+                        "trade_id": tid,
+                        "symbol": sym,
+                        "short_contract": ssym or None,
+                        "mark": entry[0],
+                        "short_mark": entry[1],
+                        "ts": prev_rec.get("ts") if (
+                            prev_rec.get("trade_id") == tid and prev_rec.get("mark") == entry[0] and prev_rec.get("short_mark") == entry[1]
+                        ) else now_ts,
+                    }
+                    continue
+
+            if tid in fb:
+                m_fb, sm_fb = fb[tid]
+                if mem_cache is not None:
+                    mem_cache[tid] = (m_fb, sm_fb)
+                prev_rec = disk_raw.get(sym) if isinstance(disk_raw.get(sym), dict) else {}
+                next_disk[sym] = {
+                    "trade_id": tid,
+                    "symbol": sym,
+                    "short_contract": ssym or None,
+                    "mark": m_fb,
+                    "short_mark": sm_fb,
+                    "ts": prev_rec.get("ts") if prev_rec.get("trade_id") == tid else now_ts,
+                }
+
+        if next_disk != disk_raw and (next_disk or target.exists()):
+            try:
+                _atomic_write_json(target, next_disk)
+            except Exception:
+                pass
+        return fb
+
+
 SAFE_MODE_PATH = RUNTIME_DIR / "safe_mode.json"
 SAFE_MODE_CLEARED_PATH = RUNTIME_DIR / "safe_mode_cleared.json"
 RECONCILIATION_REQUIRED_PATH = RUNTIME_DIR / "reconciliation_required.json"
@@ -980,7 +1112,23 @@ class TraderCockpit:
         self._mc_lock = threading.RLock()
         self._entry_lock = threading.RLock()
         self._last_briefing_snapshots: Dict[str, LiveMarketSnapshot] = {}
+        self._last_known_marks: Dict[int, Tuple[float, Optional[float]]] = {}
         self.now_fn = now_fn
+
+    def _marks_cache_path(self) -> Optional[Path]:
+        default_rt = (EXECUTION_DIR / "runtime").resolve()
+        try:
+            if RUNTIME_DIR.resolve() != default_rt:
+                return RUNTIME_DIR / "last_known_marks.json"
+            raw_db = getattr(self.ledger, "db_path", None)
+            if not raw_db or str(raw_db) == ":memory:":
+                return None
+            db_p = Path(raw_db).resolve()
+            if str(db_p).startswith(str(PROJECT_ROOT.resolve())):
+                return RUNTIME_DIR / "last_known_marks.json"
+            return db_p.parent / "last_known_marks.json"
+        except Exception:
+            return RUNTIME_DIR / "last_known_marks.json"
 
     def _current_ist(self) -> Optional[datetime]:
         fn = getattr(self, "now_fn", None)
@@ -1397,13 +1545,24 @@ class TraderCockpit:
                     syms.append(str(t["short_contract"]))
             q_map = self.feed.fetch_contract_quotes(list(dict.fromkeys(syms))) if syms else {}
 
+        marks_path = self._marks_cache_path()
+        mem_cache = getattr(self, "_last_known_marks", None)
+        if mem_cache is None:
+            mem_cache = {}
+            self._last_known_marks = mem_cache
+        fb_marks = (
+            sync_last_known_marks_cache(open_trades, q_map, mem_cache=mem_cache, path=marks_path)
+            if marks_path is not None
+            else dict(mem_cache)
+        )
+
         total_unr = 0.0
         capital_used = 0.0
         marks_by_tid: Dict[int, float] = {}
         for t in open_trades:
             entry_p = float(t["entry_price"])
             qty = int(t["quantity"])
-            mark, _ = resolve_trade_mark_from_quotes(t, q_map)
+            mark, _ = resolve_trade_mark_from_quotes(t, q_map, last_known_marks=fb_marks)
             marks_by_tid[int(t["trade_id"])] = mark
             total_unr += round((mark - entry_p) * qty, 2)
             capital_used += entry_p * qty
@@ -4052,12 +4211,56 @@ class TraderCockpit:
             out["bias"] = "FLAT"
         return out
 
-    def _live_mark_for_trade(self, trade: Dict[str, Any]) -> Tuple[float, Optional[float]]:
-        long_sym = trade["symbol"]
-        short_sym = trade.get("short_contract")
+    def _live_mark_for_trade(
+        self,
+        trade: Dict[str, Any],
+        *,
+        open_trades: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[float, Optional[float]]:
+        long_sym = str(trade["symbol"]).upper()
+        short_sym = str(trade.get("short_contract") or "").upper() or None
         syms = [long_sym] + ([short_sym] if short_sym else [])
-        quotes = self.feed.fetch_contract_quotes(syms) or {}
-        return resolve_trade_mark_from_quotes(trade, quotes)
+        quotes: Dict[str, Any] = {}
+        try:
+            quotes = dict(self.feed.fetch_contract_quotes(syms) or {})
+        except Exception:
+            quotes = {}
+        missing = [s for s in syms if not quotes.get(s)]
+        if missing:
+            try:
+                retry_q = self.feed.fetch_contract_quotes(missing) or {}
+                quotes.update(retry_q)
+            except Exception:
+                pass
+
+        marks_path = self._marks_cache_path()
+        mem_cache = getattr(self, "_last_known_marks", None)
+        if mem_cache is None:
+            mem_cache = {}
+            self._last_known_marks = mem_cache
+        cur_open = open_trades if open_trades is not None else (self.ledger.get_open_trades() or [trade])
+        fb_marks = (
+            load_last_known_marks_for_trades(cur_open, mem_cache=mem_cache, path=marks_path)
+            if marks_path is not None
+            else dict(mem_cache)
+        )
+        mark, short_mark = resolve_trade_mark_from_quotes(trade, quotes, last_known_marks=fb_marks)
+        has_all_legs = bool(quotes.get(long_sym)) and (not short_sym or bool(quotes.get(short_sym)))
+        if has_all_legs:
+            if marks_path is not None:
+                sync_last_known_marks_cache(cur_open, quotes, mem_cache=mem_cache, path=marks_path)
+            elif trade.get("trade_id") is not None and mark > 0.0:
+                mem_cache[int(trade["trade_id"])] = (float(mark), float(short_mark) if short_mark is not None else None)
+        else:
+            tid = int(trade.get("trade_id") or 0)
+            src = "LAST_KNOWN_MARK" if tid in fb_marks else "ENTRY_FALLBACK"
+            append_alert(
+                "WARN",
+                "MISSING_EXIT_QUOTE_FALLBACK",
+                f"Live quote missing on manage_position for #{tid} {long_sym}; using {src} mark ₹{mark:.2f}",
+                {"trade_id": tid, "symbol": long_sym, "mark": mark, "source": src},
+            )
+        return mark, short_mark
 
     def manage_position(
         self,
@@ -4079,7 +4282,7 @@ class TraderCockpit:
             if not trade:
                 return {"status": "REJECTED", "reason": f"OPEN_TRADE_NOT_FOUND:{trade_id}"}
 
-            mark, short_mark = self._live_mark_for_trade(trade)
+            mark, short_mark = self._live_mark_for_trade(trade, open_trades=open_trades)
             clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
             exit_kw: Dict[str, Any] = dict(
                 trade=trade,
@@ -4101,6 +4304,16 @@ class TraderCockpit:
             except (TypeError, ValueError):
                 pass
             res = self.broker.execute_exit(**exit_kw)
+            if str(res.get("status") or "").upper() == "CLOSED":
+                marks_path = self._marks_cache_path()
+                if marks_path is not None:
+                    sync_last_known_marks_cache(
+                        self.ledger.get_open_trades(),
+                        {},
+                        mem_cache=getattr(self, "_last_known_marks", None),
+                        path=marks_path,
+                        prune_closed=True,
+                    )
             return res
 
     def log_stand_aside(

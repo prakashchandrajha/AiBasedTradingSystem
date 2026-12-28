@@ -47,7 +47,8 @@ report it, do not improvise. `./run_trader.sh selftest` fails on doc drift.
 3. Only if positions/triggers exist or alerts need detail: `get_portfolio` + `check_alerts`.
 4. Re-validate every open thesis with `inspect_symbol` and `get_trade_pulse`.
 5. Only then `manage_position`.
-6. New entries only through `02_trade_selection.md`.
+6. **Before any new entry (including mid-day takeovers):** if today's journal has not yet logged `Obscura` (`Trendlyne` + `StockEdge`), live `query_screener`, `nse_query`, `Forex Factory`, and `yfinance` macro for today, run that `AGENT_DO_THIS.md` §2A sweep first — never fly radar-only.
+7. New entries only through `02_trade_selection.md`.
 
 Write one line to today's journal: `HANDOVER: took over at HH:MM, N positions,
 thesis re-validated / invalidated per trade`.
@@ -110,7 +111,7 @@ exit it. If the router names `08_safe_mode.md`, stop; only the owner re-arms ent
 | **combined daily P&L** | Realised today + unrealised at the executable bid; the halt uses this. |
 | **cooldown** | 30-minute entry block after two losses, and after a SAFE MODE clear. |
 | **Local telemetry** | Macro regime, VIX and open symbols from our own Kite feed and ledger. |
-| **E-4 / E-5** | Physical-delivery protection for stock options: no entries inside 4 days, exit by 15:10 at 5. |
+| **E-4 / E-5** | Physical-delivery protection for stock options: `authorize_entry` blocks front-month stocks inside 4 trading days (`get_briefing` / `inspect_symbol` roll scans to next non-banned expiry); exit by `15:10` at `<= 5`. |
 | **friction** | STT + NSE + stamp + brokerage + GST for the round trip, in ₹. |
 | **generals (8)** | HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, SBIN, INFY, AXISBANK (48.95% NIFTY weight). |
 | **owner UI (`:8778`)** | `./run_trader.sh ui` (`frontend/my-trading-ui`, `execution/cockpit/pnl_ui_server.py`): shows live Net P&L after charges with one-click `BOOK_PROFIT` / `EXIT`. |

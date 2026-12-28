@@ -160,7 +160,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `PRE_MARKET` | Router label: pre-market or opening quarantine. | Follow `01_pre_market.md`; no entries. |
 | `PRICE_SOURCE_DISAGREEMENT` | Kite spot vs fresh secondary source (Telemetry/cross-check) differs by more than `price_source_max_skew_pct` (`0.05`%). | No order at a disputed price; re-check both feeds (Kite remains executable authority). |
 | `PROMOTER_PLEDGE` | Screener risk flag: promoter pledged a share of the holding. | Smaller size or stand aside. |
-| `RANGEBOUND_STAND_ASIDE` | Regime D: range-bound. | Stand aside; no naked premium. |
+| `RANGEBOUND_STAND_ASIDE` | Regime D range-bound chop (`rangebound_pin_hard_block`: flat `8 Generals`, neutral `AD 0.80–1.20`, plus `LONG_GAMMA_PINNING` / post-loss / `ER < 0.25`). | Stand aside on index; check rolled next-expiry sector stocks only if liquid & un-pinned. |
 | `RECLAIM_ARMED` | Two-stage trigger event: spot touched `reclaim_from_spot` without buying a falling knife; barrier check is now live. | Wait for `spot_trigger` + `confirm_polls` confirmation bounce/break. |
 | `RECLAIM_TOUCHED_WAIT_BOUNCE` | Armed trigger `status_reason` after `reclaim_from_spot` was touched, awaiting confirmation reclaim across `spot_trigger`. | Wait for buyers/sellers to reclaim `spot_trigger`. |
 | `RECONCILE_NO_LEDGER` | No ledger to reconcile against. | Fix the wiring; do not clear SAFE MODE. |
@@ -170,7 +170,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `SAFE_MODE_EXIT_COOLDOWN` | The 30-minute post-clear entry cooldown is running. | No entries; exits and `manage_position` stay open. |
 | `SCORE_DECAY` | The setup score decayed below its peak threshold. | Exit or stand aside; re-audit from scratch. |
 | `SELECTION_OPEN` | Router label: flat and the clock allows a new entry. | Run the full audit in `02_trade_selection.md`. |
-| `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Monte Carlo EV at the stop is below zero. | No entry; the payoff does not pay for the risk. |
+| `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Exact-SL/target Monte Carlo EV breached `-max(mc_max_negative_ev_inr, mc_max_negative_ev_risk_frac * max_risk)` (defaults `₹150` / `15%`). | No entry; inspect better strike/pivot or `log_stand_aside`. |
 | `SHORT_BID_VETO` | The hedge leg's bid is outside the allowed band. | No spread at that bid; re-arm later. |
 | `SKIPPED_VERTICAL_SPREAD` | Monte Carlo was skipped for a spread. | Expected: a spread's payoff is capped. |
 | `SL_L_CANCEL_NOT_CONFIRMED` | Rotation aborted because cancelling the prior Dhan `SL-L` left the order in an active status (`PENDING`/`TRANSIT`/`PART_TRADED`); replacement placement skipped to prevent double-SELL. | Verify resting `SL-L` status in portfolio before modifying/re-rotating. |

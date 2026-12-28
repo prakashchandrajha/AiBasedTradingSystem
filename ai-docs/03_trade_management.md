@@ -24,7 +24,7 @@ Forbidden: `arm_trigger`; `authorize_entry` once the clock says no new entries.
 - **HARD** §2–§4 below are the rules; the stop is never widened, the thesis is re-validated.
 - **HARD** at 14:40 cancel every armed trigger; at 14:55 every 0-DTE position is flat.
 - **NEVER** hold an invalidated thesis waiting for the hard stop.
-- **HARD** on fast scalps (`₹1,000–₹2,000` goal) or 1-lot trades where `guardian_auto_trail` stays inactive below `+15%`, arm a protective exit right after entry with `arm_exit` instead of relying on 3-minute chat polling to catch brief spikes.
+- **HARD** on fast scalps (`ScalpTgt` goal from `audit_sl_sizing` / `inspect_symbol`) or 1-lot trades where `guardian_auto_trail` stays inactive below `+15%`, pre-arm a protective exit via `arm_exit` (or atomically at entry) with `target_option=scalp_target` and optional `activate_profit_inr` (`>= +18%` of ticket, never `< +15%`) instead of waiting on 3-minute chat polling or guessing exit vs hold.
 
 ## 6. Decision table
 The Scenario 1/2/3 and position-math tables in §2–§4 below are the decision table.
@@ -38,8 +38,8 @@ journaled with the position math it was based on.
 ## 1. MONITORING LOOP (4s PRE-ARMED EXITS + 1–2 MIN PULSE ON ACTIVE / 0-DTE)
 
 - **Arm 4s exit protection immediately after fill (`arm_exit`):** Guardian (`4s` loop) never invents a target on its own (`autonomous_management_enabled: false`), so pre-authorize your exact exit plan via `arm_exit`:
-  - **Target / Spot-Barrier Book:** set `target_option` (e.g. `+₹1,050` spike price) and/or `spot_condition` + `spot_target` (next OI wall) -> executes `BOOK_PROFIT` (or `PARTIAL_BOOK` when `lots >= 2`) inside `<= 4s` without waiting for AI wakeups.
-  - **Post-Threshold Giveback Lock (zero early choking):** set `activate_profit_inr` (e.g. `900.0`) + `giveback_pct` (e.g. `0.40`, optional `floor_profit_inr`). It stays completely dormant through normal `-5%..+8%` opening noise, arms once peak PnL reaches `activate_profit_inr`, and closes in `<= 4s` if gain pulls back `giveback_pct` from peak.
+  - **Target / Spot-Barrier Book:** set `target_option` (`ScalpTgt` capped inside `85%` wall room for intraday scalps, or `RunnerTgt` on broad trends) and/or `spot_condition` + `spot_target` (next OI wall) -> executes `BOOK_PROFIT` (or `PARTIAL_BOOK` when `lots >= 2`) inside `<= 4s` without waiting for AI wakeups.
+  - **Post-Threshold Giveback Lock (zero early choking):** set `activate_profit_inr` (use `scalp_giveback_activate_inr` or `>= +18%` ticket, strictly respecting the `+15%` `LESSONS.md` noise floor) + `giveback_pct` (e.g. `0.40`, optional `floor_profit_inr`). It stays completely dormant through normal `-5%..+10%` opening noise, arms once peak PnL reaches `activate_profit_inr`, and closes in `<= 4s` if gain pulls back `giveback_pct` from peak.
   - **Spot-Level Auto-Abort / Spot Trail:** e.g. `spot_condition="GTE"|"LTE"`, `spot_target=<VWAP reclaim>`, `confirm_polls=2`, `action="EXIT"` or `"TRAIL_SL"`.
 - **Fast one-shot check (`1–2m` in-trade / `0-DTE`, `2–4m` calm runners):** Call hot MCP **`get_trade_pulse(mark_read=true)`** (preferred: live MTM + `<= 25s` Guardian flow cache; pass `force_refresh=true` only to force a full rescan) or run `./run_trader.sh pulse --mark-read` — returns live `six_generals`, `ad_ratio`, `pulse_fresh`/`OFI_Z`, combined `realized + unrealized` PnL, **`minutes_open` (`[STAGNATION_CHECK]`)**, `live_mark` (`bid`), **`trailing_guidance`**, `Hold:` position math, `ArmedTriggers`, **`ArmedExits`**, and latest alerts (including `PROFIT_MILESTONE_REACHED` at `+₹750/+₹1,500/+₹2,500` and `PROFIT_GIVEBACK_WARN`).
 

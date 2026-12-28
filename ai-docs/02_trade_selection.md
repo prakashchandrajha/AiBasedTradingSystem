@@ -25,7 +25,9 @@ Forbidden: nothing — but every entry call still needs a written thesis and a v
 
 ## 5. Rules
 - **HARD** §1–§5 below are the rules; the hard vetoes there outrank every other pillar.
-- **HARD** write the thesis using §5A before the call.
+- **HARD** before the first entry of any session (including mid-day starts), confirm `Obscura` (`Trendlyne` + `StockEdge`), live `query_screener`, `nse_query`, and macro cues are verified in today's journal per `AGENT_DO_THIS.md`.
+- **HARD** write the thesis using §5A before the call, and audit `ScalpTgt` + wall room (`wallBoxed` → `log_stand_aside`).
+- **NEVER** enter `NIFTY` / `BANKNIFTY` against neutral chop (`RegimeGate: RANGEBOUND_STAND_ASIDE`, or `AD < 1.25` on CE / `AD > 0.80` on PE with flat `8 Generals`), or force a box trade inside `15 min` before `12:30` Frankfurt / `13:30` LSE opens — wait for post-open confirmation or inspect rolled next-expiry sector stocks instead.
 - **NEVER** relax a pillar, widen a stop or raise a target to make the EV “work”.
 
 ## 6. Decision table
@@ -85,6 +87,11 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
   - Wait for the first pullback / retest: at least one completed 5m bar holding the flipped side of VWAP, then `arm_trigger` at the retest barrier (e.g. `GTE` prior swing, or set `reclaim_from_spot=<support>` + `spot_trigger=<bounce>` to buy confirmed dip reclaims without catching a falling knife) instead of a market entry.
   - An `OVEREXTENDED` rejection (coiled `Z_VWAP > 1.20 ATR`) on the flip bar is not a signal to relax — it means the payable entry is the retest, later.
   - Cancel any `ARMED` triggers whose direction opposes the new regime.
+
+- **Rangebound Chop, Breadth Floor & Pre-Open Transition Gate (learned `2026-12-28` `#22`/`#23`):**
+  - **`RegimeGate` (`RANGEBOUND_STAND_ASIDE`):** When `get_compact_radar` or `authorize_entry` detects flat 8 Generals (`|weighted_avg_chg_pct| <= 0.25%`) + neutral breadth (`0.80 <= AD <= 1.20`) + (`LONG_GAMMA_PINNING`, negative `realized_today`, or `AD in [0.85, 1.15]` with `ER < 0.25`), `authorize_entry` hard-rejects (`RANGEBOUND_STAND_ASIDE`). Do **not** force index entries; scan rolled next-expiry sector stocks (`spread <= 1.5%`, clean catalyst, `ScalpTgt` feasible) or `log_stand_aside`.
+  - **Index Breadth Floor:** Index `CE` requires `AD >= 1.25` and `Generals >= 5/8`; `PE` requires `AD <= 0.80` and `Generals <= 3/8`. After any red session trade (`today_realized_pnl < 0`), raise bar to `AD >= 1.35` / `<= 0.65`, `Generals >= 6/8` / `<= 2/8`, `ER >= 0.35`.
+  - **Transition Blackout (`12:15–12:30` Frankfurt, `13:15–13:30` Xetra/LSE):** Do not enter a midday box trade inside 15 minutes before these opens; wait for post-open 5m confirmation or arm a high-conviction retest trigger.
 
 ---
 
@@ -147,9 +154,9 @@ in the thesis TARGET line.
 
 ## 4. EXECUTION ACTION
 
-- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, max_2m_rank=None, arm_target_exit=False, exit_giveback_activate_inr=None, exit_giveback_pct=0.40, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). Pass `max_2m_rank` (e.g. `0.85`) when you want the trigger to refuse chasing the top of a 2m spike, and attach `arm_target_exit=True` / `exit_giveback_activate_inr` so any fill while away immediately inherits 4s target + giveback exit rules (`arm_exit`). On a `₹20k` book, fast scalp velocity target is typically `+₹1,500–₹2,000` into the next OI wall unless runner momentum holds. For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
-- **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(..., arm_target_exit=True, exit_giveback_activate_inr=..., exit_giveback_pct=0.40, exit_spot_condition=..., exit_spot_target=...)` — optionally auto-arms 4s Guardian target/giveback/spot-barrier exit rules immediately on fill without waiting for a second tool turn.
-- **No clean edge / `LONG_GAMMA_PINNING` / Caution band:** `log_stand_aside(symbol=..., reason=...)`.
+- **Spot waiting at barrier (`COILED_READY`):** `arm_trigger(symbol, direction, spot_condition="GTE"|"LTE", spot_trigger, contract, lots, max_ask_price, stop_loss_option, spot_stop_loss, target_option, ttl_minutes=45, confirm_polls=2, max_2m_rank=None, arm_target_exit=False, exit_giveback_activate_inr=None, exit_giveback_pct=0.40, thesis=...)`. **Always supply explicit `stop_loss_option`** (never omit; keep `confirm_polls >= 2` so 2 consecutive 4s confirmation polls filter single-tick wicks like Trade #19). Pass `max_2m_rank` (e.g. `0.85`) when you want the trigger to refuse chasing the top of a 2m spike, and attach `arm_target_exit=True` at `ScalpTgt` (`scalp_target`) + `exit_giveback_activate_inr` (`>= +18%` ticket from `audit_sl_sizing`, never `< +15%`) so any fill immediately books wall-room scalps at 4s speed (`arm_exit`). For spreads, `max_ask_price` checks `long_ask - short_bid` (plus optional `max_short_bid`).
+- **Live confirmed breakout (`spread <= 2.5%`):** `authorize_entry(..., arm_target_exit=True, exit_giveback_activate_inr=..., exit_giveback_pct=0.40, exit_spot_condition=..., exit_spot_target=...)` — pass realistic `target_option` (`ScalpTgt` for intraday scalps or `RunnerTgt` only when `RV/IV >= 1.0` & broad trend clears `>= 2.2R` room) and arm 4s exit rules atomically on fill.
+- **No clean edge / `LONG_GAMMA_PINNING` / `wallBoxed` / Caution band:** `log_stand_aside(symbol=..., reason=...)`.
 
 ---
 
@@ -228,7 +235,9 @@ Passed with `stop_loss_option=34.0, spot_stop_loss=1292.0`.
 | `SPREAD_ENTRIES_DISABLED` | Spreads stay off until the owner enables them (`04_execution_failures.md`). |
 | `ZERO_DTE_ENTRY_CUTOFF` | Past 14:30 on expiry day: no new 0-DTE entries; manage or stand aside. |
 | `DUPLICATE_OPEN_UNDERLYING` / `MAX_CONCURRENT_POSITIONS` / `TELEMETRY_COLLISION` | Another underlying, or manage the open book. |
-| `T_MINUS_<n>_PHYSICAL_DELIVERY_BAN` | Stock option too close to delivery: no entry. |
+| `T_MINUS_<n>_PHYSICAL_DELIVERY_BAN` | Front-month stock option too close to delivery: inspect rolled next-expiry chain or skip. |
+| `RANGEBOUND_STAND_ASIDE` | Regime D chop (`Generals` flat + neutral `AD` + pin/post-loss/`ER < 0.25`): do not force index entries. |
+| `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Exact SL/target EV below `-max(mc_max_negative_ev_inr, mc_max_negative_ev_risk_frac * max_risk)`: pass tighter strike/wall-aligned `ScalpTgt` or `log_stand_aside`. |
 
 ## 9. Exit criteria
 An entry is accepted with its thesis, or `log_stand_aside` names the pillar that failed.

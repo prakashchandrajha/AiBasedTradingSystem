@@ -73,16 +73,15 @@ community ideas, and 2-minute news scrolling *while holding an open trade* (caus
 
 1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
-   This is the numbers half of the answer.
-3. `nse_query` — official NSE sector movers, live indices, gainers, volume.
-   Use only for facts the radar does not carry.
-4. Web/feed check — the reason half: Trendlyne (`/markets-today/` + FII/DII), `yfinance` macro, Forex Factory JSON RED folders, StockEdge `/results`+`/deals` (`obscura`), and NSE filings RSS. Record source name and time.
-5. **On `E4_BAN` days (stock F&O `<= 4` trading days to expiry):** `Varuma`, `Screener`, and `nse_query` sector movers still guide the entry — they show which constituent leaders (`8 Generals` / Banks / IT) are pulling **`NIFTY`** (#1 liquid choice) or **`BANKNIFTY`** (#2 when Banks lead cleanly). BSE `SENSEX` is not in the book (`NSE-only`).
+   This is the numbers half of the answer. **Never skip Steps 3–4 just because the radar already looks busy.**
+3. `nse_query` + `query_screener` — official NSE sector movers, live gainers/volume (`cm_get_live_gainers`), and live Screener fundamentals/catalysts (`query_screener`). Never rely on a prior-day `screener_intelligence.json` cache without checking today's Screener/extension data.
+4. `Obscura` + Web/feed check (**mandatory before first entry even on mid-day starts**) — Trendlyne (`/markets-today/` + FII/DII), StockEdge `/results`+`/deals` (`obscura`), `yfinance` macro, Forex Factory JSON RED folders, and NSE filings RSS. Record source name and `HH:MM IST` in the journal; re-check when a sector spike or stock catalyst breaks.
+5. **On `E4_BAN` days (stock F&O `<= 4` trading days to front expiry):** `authorize_entry` blocks front-month banned stock contracts, while `get_briefing` / `get_compact_radar` / `inspect_symbol` automatically roll single-stock scans to the next non-banned expiry when liquid quotes exist. Check **both** rolled next-month sector leaders (`spread <= 1.5%`, `ScalpTgt` feasible, risk `<= ₹1,650`) **and** `NIFTY` (#1) / `BANKNIFTY` (#2) when indices pin in chop. BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:
    - **FLOW NOW:** sector + leader + numbers (the radar facts).
    - **FLOW NEXT:** sector + name + catalyst + time window (your judgement).
    - **INVALIDATION:** what fact or level kills this call.
-7. Then follow the phase doc. If `02_trade_selection.md` gates do not pass,
+7. Then follow the phase doc (`02_trade_selection.md`). If `RegimeGate` or any hard/quality gate fails,
    call `log_stand_aside` with the failed pillar.
 
 ## 3A. Reduce the time to find flow

@@ -60,13 +60,13 @@ leaders, the clock, the watchlist, and anything that failed.
   2. **Varuma (`varuma`):** `bullish_hopper_pool`, `bearish_hopper_pool`, `candidates`. Focus on T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%` + `ATO` imbalance (reject gaps `> 3.5%` exhaustion risk).
   3. **NSE MCP (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers`.
      - **NSE is the exception, not the heartbeat.** Live price / quote / VWAP / 5 m bars come from **Kite** (`live_kite_feed`, 60 s cache), while **Dhan Pro** supplies `marketmovers`, `newsheadline`, and 20-level depth/OFI (`dhan_feed`). NSE is used only where nothing else can supply the fact: pre-open call-auction `ATO`/`IEP` (`cmmkt`), delivery % / OI baseline (`bhavcopy`), and open bell / mood / sector movers (cached 60–120 s). The async guardian briefing refresh never forces a live auction call (`build_briefing(allow_live_auction=False)`); only an explicit `./run_trader.sh radar` or `get_morning_prep(force_refresh_nse=true)` may, and `get_call_auction` caches for **90 s**.
-  4. **Screener (`screener`) & Dhan News:** Cached `top_candidates` (avoid `risk_bucket == "BLOCKED"`) + overnight Dhan `newsheadline`.
-  5. **Your own web/feed check (do it yourself, no scrapers/extensions — full table in `AGENT_DO_THIS.md` §2A):**
-     - **Trendlyne (`/markets-today/` + `/macro-data/fii-dii/latest/cash-pastmonth/`):** **GIFT Nifty gap**, **5-day FII/DII Cash + FII Index Fut/Opt Net**, **"What's Happening" stock catalysts**, **Sector Heatmap**, + (`obscura`) **Volume Shockers**. *(Pre-market/catalyst only — `1m` NSE delayed.)*
+  4. **Screener (`query_screener`) & Dhan News:** Never rely on stale prior-day Screener cache — verify `:8776` bridge health, call `query_screener` / live scan if cache is not from today (avoid `risk_bucket == "BLOCKED"`), and read overnight Dhan `newsheadline`.
+  5. **Your own web/Obscura/NSE check (mandatory before first trade — full table in `AGENT_DO_THIS.md` §2A):**
+     - **Trendlyne (`/markets-today/` + `/macro-data/fii-dii/latest/cash-pastmonth/`, via `read_url_content` or `obscura`):** **GIFT Nifty gap**, **5-day FII/DII Cash + FII Index Fut/Opt Net**, **"What's Happening" stock catalysts**, **Sector Heatmap**, + **Volume Shockers**. *(Pre-market/catalyst only — `1m` NSE delayed.)*
      - **Macro + Calendar (`1s–7s`):** **Forex Factory JSON** (`ff_calendar_thisweek.json`) **RED-folder (`impact: High`)** events for both `12:00–15:30 IST` and tonight `19:00–20:30 IST`; **`yfinance` global cues** (`^TNX`, `DX-Y.NYB`, `BZ=F`, `INR=X`, `ES=F`, `NQ=F`, `^N225`, `^HSI`).
      - **StockEdge (`obscura`):** `/results` (**today + tomorrow** earnings/ex-dates) + `/deals` (bulk/block/insider deals).
-     - **NSE Filings + News RSS (`nseindia.com` / `nse_query`):** `Online_announcements.xml` (Reg-30 filings), **NSE F&O Ban List (MWPL)**, Livemint/ET RSS, and Moneycontrol (*Stocks to Watch* `08:00–08:45 IST`). Never guess if gated.
-     - Write source + time in today's journal. Also verify `niftyIVR` `last=<date>` in preflight (if `STALE`, run `./run_trader.sh dhan-iv-backfill`).
+     - **NSE Filings + News RSS (`nseindia.com` / `nse_query`):** `Online_announcements.xml` (Reg-30 filings), live `nse_query` gainers/sectors, **NSE F&O Ban List (MWPL)**, Livemint/ET RSS, and Moneycontrol (*Stocks to Watch* `08:00–08:45 IST`). Never guess if gated.
+     - Write every source + `HH:MM IST` in today's journal. Also verify `niftyIVR` `last=<date>` in preflight (if `STALE`, run `./run_trader.sh dhan-iv-backfill`).
 
 ---
 
@@ -105,7 +105,7 @@ leaders, the clock, the watchlist, and anything that failed.
 | `GUARDIAN_HEARTBEAT_MISSING` / `GUARDIAN_HEARTBEAT_STALE` | `./run_trader.sh start`, then re-read `get_session_context`. |
 
 ## 9. Exit criteria
-09:25 IST reached (or an explicit open), preflight green, prep read, watchlist journaled.
+09:25 IST reached (or an explicit open), preflight green, Guardian/Watchdog/clock running on latest commit, Screener + Obscura (Trendlyne/StockEdge) + NSE + macro sources verified for today, and watchlist journaled.
 
 ## 10. Handover
 `02_trade_selection.md` when flat with entries allowed; `03_trade_management.md` if a

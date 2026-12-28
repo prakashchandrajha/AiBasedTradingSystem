@@ -68,6 +68,7 @@ from execution.analytics.position_math import (  # noqa: E402
     SESSION_MINUTES,
     adverse_option_move_pts,
     analyze_position,
+    estimate_scalp_target_plan,
     estimate_spread_margin_inr,
     leg_exposure,
     one_sigma_option_move_pts,
@@ -2532,6 +2533,62 @@ class TraderCockpit:
         except Exception:
             flow_shadow = None
 
+        wall_room_real: Optional[float] = None
+        if sensi:
+            wall_px = sensi.call_wall_strike if bias == "CE" else sensi.put_wall_strike
+            if wall_px is not None:
+                wall_room_real = max(
+                    0.0,
+                    (float(wall_px) - float(snap.spot_price)) if bias == "CE" else (float(snap.spot_price) - float(wall_px)),
+                )
+
+        scalp_plan: Optional[Dict[str, Any]] = None
+        if primary_list:
+            top_p = primary_list[0]
+            top_ask = float(top_p.get("premium") or 0.0)
+            top_delta = max(0.15, abs(float(top_p.get("delta") or 0.5)))
+            top_iv = float(top_p.get("iv") or atm_iv or 0.14)
+            top_spread = float(top_p.get("spread_pts") or 0.0)
+            top_strike = float(top_p.get("strike") or snap.spot_price)
+            opt_atr_top = (
+                adverse_option_move_pts(
+                    spot=float(snap.spot_price),
+                    strike=top_strike,
+                    t_years=max(0.02, float(eff_dte)) / 365.0,
+                    iv=top_iv,
+                    spot_move_pts=atr_15m,
+                    option_type=bias,
+                    delta_fallback=top_delta,
+                )
+                if atr_15m > 0
+                else max(top_spread, top_ask * 0.05)
+            )
+            opt_atr_top = max(top_spread, opt_atr_top)
+            atr_mult_p = float(getattr(self.policy, "atr_trail_multiple", 1.25))
+            spread_mult_p = float(getattr(self.policy, "microstructure_spread_multiple", 2.0))
+            risk_top = max(
+                atr_mult_p * opt_atr_top,
+                spread_mult_p * top_spread,
+                top_delta * abs(float(snap.spot_price) - float(spot_sl_hint)),
+                0.05,
+            )
+            top_qty = max(1, int(top_p.get("lot_size") or snap.lot_size or 1))
+            if top_ask > 0:
+                scalp_plan = estimate_scalp_target_plan(
+                    entry_px=top_ask,
+                    risk_per_share=risk_top,
+                    option_atr_15m=opt_atr_top,
+                    hurdle_3x_pts=float(top_p.get("hurdle_3x_pts") or 0.0),
+                    spot=float(snap.spot_price),
+                    strike=top_strike,
+                    dte_days=eff_dte,
+                    iv=top_iv,
+                    direction=bias,
+                    wall_room_pts=wall_room_real,
+                    quantity=top_qty,
+                    delta_fallback=top_delta,
+                )
+
         entry_timing_shadow: Optional[Dict[str, Any]] = None
         remaining_edge_out: Optional[Dict[str, Any]] = None
         strike_grid_shadow: List[Dict[str, Any]] = []
@@ -2540,16 +2597,7 @@ class TraderCockpit:
             from execution.analytics.offline_edge import remaining_edge_shadow, score_strike_grid
 
             exp_move = max(atr_5m * 1.5, atr_15m)
-            wall_room = float(
-                sensi.call_wall_strike - snap.spot_price
-                if (sensi and bias == "CE" and sensi.call_wall_strike)
-                else (
-                    snap.spot_price - sensi.put_wall_strike
-                    if (sensi and bias == "PE" and sensi.put_wall_strike)
-                    else exp_move * 2.0
-                )
-            )
-            wall_room = max(0.0, wall_room)
+            wall_room = wall_room_real if wall_room_real is not None else max(0.0, exp_move * 2.0)
             entry_timing_shadow = evaluate_entry_timing_shadow(
                 spot=float(snap.spot_price),
                 prices_midquote=snap.price_history,
@@ -2700,6 +2748,7 @@ class TraderCockpit:
                 "pe_spread_hint": pe_spread_hint,
             },
             "monte_carlo": mc_summary,
+            "scalp_plan": scalp_plan,
             "flow_predictor_shadow": flow_shadow,
             "entry_timing_shadow": entry_timing_shadow,
             "remaining_edge_shadow": remaining_edge_out,
@@ -4858,6 +4907,14 @@ class TraderCockpit:
                 for g in sg_sh[:2]
             )
             lines.append(f"StrikeGrid(shadow): {top_g}")
+        sc_plan = st.get("scalp_plan") or {}
+        if isinstance(sc_plan, dict) and sc_plan.get("scalp_target") is not None:
+            w_tag = " [WALL_BOXED]" if sc_plan.get("scalp_wall_boxed") else (" [WALL_CAPPED]" if sc_plan.get("scalp_wall_capped") else "")
+            gb_tag = f" | AutoExit(giveback@+₹{sc_plan['scalp_giveback_activate_inr']:.0f})" if sc_plan.get("scalp_giveback_activate_inr") else ""
+            lines.append(
+                f"ScalpPlan: Tgt=₹{sc_plan['scalp_target']} (+₹{sc_plan['scalp_net_profit_inr']:.0f} net, {sc_plan['scalp_r_multiple']}R, +{sc_plan['scalp_gain_pct']}%{w_tag}) "
+                f"| RunnerTgt=₹{sc_plan['runner_target']} (+₹{sc_plan['runner_net_profit_inr']:.0f}){gb_tag}"
+            )
         for c in (st.get("contracts", {}).get("recommended") or [])[:2]:
             lines.append(
                 f"  Opt {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['premium']} spread={c['spread_pct']}% IV={c['iv']} Δ={c['delta']} 1Lot=₹{c['ticket_1lot_inr']} 3xHurdle={c['hurdle_3x_pts']}pts"

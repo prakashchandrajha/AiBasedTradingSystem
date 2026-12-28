@@ -32,6 +32,7 @@ Conventions that match the rest of the repo
 from __future__ import annotations
 
 import math
+from decimal import Decimal as D, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 R_RATE = 0.053
@@ -1113,3 +1114,138 @@ def summarize_book_risk(trades: List[Dict[str, Any]]) -> Dict[str, float]:
     """Total open risk at current stops, plus how much of the daily loss limit it consumes."""
     total = round(sum(open_risk_inr(t) for t in trades), 2)
     return {"open_risk_inr": total, "open_positions": len(trades)}
+
+
+RATES_FO_SCHEDULE_2026 = {
+    "stt_sell": D("0.0015"),
+    "nse_txn": D("0.0003553"),
+    "stamp_buy": D("0.00003"),
+    "sebi": D("0.000001"),
+    "brokerage": D("20.00"),
+    "gst": D("0.18"),
+}
+
+
+def compute_statutory_fees_2026(
+    buy_turnover: float,
+    sell_turnover: float,
+    order_count: int = 2,
+) -> float:
+    """Single source of truth for April 2026 NSE NFO option fees & taxes."""
+    t_buy = D(str(max(0.0, float(buy_turnover or 0.0))))
+    t_sell = D(str(max(0.0, float(sell_turnover or 0.0))))
+    total_turnover = t_buy + t_sell
+    r = RATES_FO_SCHEDULE_2026
+    stt = (t_sell * r["stt_sell"]).quantize(D("1"), rounding=ROUND_HALF_UP)
+    exch_turnover_fee = total_turnover * r["nse_txn"]
+    stamp_duty = t_buy * r["stamp_buy"]
+    sebi_fee = total_turnover * r["sebi"]
+    brokerage = r["brokerage"] * D(str(max(1, int(order_count))))
+    gst = r["gst"] * (brokerage + exch_turnover_fee + sebi_fee)
+    total = stt + exch_turnover_fee + stamp_duty + sebi_fee + brokerage + gst
+    return float(total.quantize(D("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _round_tick_05(price: float, tick: float = 0.05) -> float:
+    val = max(tick, float(price or 0.0))
+    return round(round(val / tick) * tick, 2)
+
+
+def estimate_scalp_target_plan(
+    *,
+    entry_px: float,
+    risk_per_share: float,
+    option_atr_15m: float,
+    hurdle_3x_pts: float = 0.0,
+    spot: float = 0.0,
+    strike: float = 0.0,
+    dte_days: float = 1.0,
+    iv: float = 0.14,
+    direction: str = "CE",
+    wall_room_pts: Optional[float] = None,
+    quantity: int = 1,
+    delta_fallback: float = 0.50,
+    wall_harvest_frac: float = 0.85,
+) -> Dict[str, Any]:
+    """Computes a wall-room and ATR-scaled intraday scalp target with exact net profit after 2026 charges."""
+    entry_v = max(0.05, float(entry_px or 0.05))
+    risk_u = max(0.05, float(risk_per_share or 0.05))
+    opt_atr = max(0.05, float(option_atr_15m or 0.05))
+    hurdle = max(0.0, float(hurdle_3x_pts or 0.0))
+    qty = max(1, int(quantity or 1))
+    is_ce = str(direction or "CE").upper().startswith("C")
+    opt_t = "CE" if is_ce else "PE"
+
+    min_scalp_pts = max(1.25 * risk_u, 1.5 * opt_atr, hurdle, 0.05)
+    runner_pts = max(2.2 * risk_u, hurdle, 0.05)
+
+    wall_cap_pts: Optional[float] = None
+    w_room: Optional[float] = None
+    if wall_room_pts is not None:
+        w_room = round(max(0.0, float(wall_room_pts)), 2)
+        if w_room <= 0.0:
+            wall_cap_pts = 0.0
+        else:
+            ds_wall = w_room * max(0.25, min(1.0, float(wall_harvest_frac)))
+            eff_dte = max(0.02, float(dte_days or 1.0))
+            t_yrs = eff_dte / 365.0
+            eff_iv = float(iv or 0.0)
+            if spot > 0.0 and strike > 0.0 and eff_iv > 0.0:
+                cur_bs = bs_price(spot, strike, t_yrs, eff_iv, opt_t)
+                wall_spot = (spot + ds_wall) if is_ce else max(1e-6, spot - ds_wall)
+                wall_bs = bs_price(wall_spot, strike, t_yrs, eff_iv, opt_t)
+                if cur_bs > 0.0 and wall_bs >= cur_bs:
+                    wall_cap_pts = round(wall_bs - cur_bs, 2)
+            if wall_cap_pts is None:
+                wall_cap_pts = round(ds_wall * max(0.05, min(0.95, abs(float(delta_fallback or 0.5)))), 2)
+
+    if wall_cap_pts is not None:
+        wall_capped = bool(wall_cap_pts < min_scalp_pts)
+        if wall_cap_pts <= 0.05:
+            chosen_pts = min_scalp_pts
+            scalp_feasible = False
+            wall_boxed = True
+        else:
+            chosen_pts = min(min_scalp_pts, wall_cap_pts)
+            scalp_feasible = bool(wall_cap_pts >= max(hurdle, risk_u, 0.10))
+            wall_boxed = not scalp_feasible
+    else:
+        wall_capped = False
+        wall_boxed = False
+        scalp_feasible = True
+        chosen_pts = min_scalp_pts
+
+    scalp_target = _round_tick_05(entry_v + max(0.05, chosen_pts))
+    scalp_pts = round(max(0.05, scalp_target - entry_v), 2)
+    scalp_fric = compute_statutory_fees_2026(entry_v * qty, scalp_target * qty, order_count=2)
+    scalp_net = round((scalp_pts * qty) - scalp_fric, 2)
+    scalp_r = round(scalp_pts / risk_u, 2)
+    scalp_gain_pct = round((scalp_pts / entry_v) * 100.0, 1)
+
+    runner_target = _round_tick_05(entry_v + runner_pts)
+    runner_fric = compute_statutory_fees_2026(entry_v * qty, runner_target * qty, order_count=2)
+    runner_net = round(((runner_target - entry_v) * qty) - runner_fric, 2)
+
+    # Preserve LESSONS.md rule: never suggest auto-giveback activation inside <=+15% option noise.
+    giveback_activate_inr: Optional[float] = None
+    if scalp_feasible and scalp_net >= 600.0:
+        cand_gb = max(600.0, 0.18 * entry_v * qty, 0.55 * scalp_net)
+        if cand_gb <= (0.85 * scalp_net):
+            giveback_activate_inr = float(round(cand_gb, 0))
+
+    return {
+        "scalp_target": scalp_target,
+        "scalp_pts": scalp_pts,
+        "scalp_gain_pct": scalp_gain_pct,
+        "scalp_r_multiple": scalp_r,
+        "scalp_friction_inr": scalp_fric,
+        "scalp_net_profit_inr": scalp_net,
+        "scalp_wall_room_pts": w_room,
+        "scalp_wall_cap_pts": wall_cap_pts,
+        "scalp_wall_capped": wall_capped,
+        "scalp_wall_boxed": wall_boxed,
+        "scalp_feasible": scalp_feasible,
+        "scalp_giveback_activate_inr": giveback_activate_inr,
+        "runner_target": runner_target,
+        "runner_net_profit_inr": runner_net,
+    }

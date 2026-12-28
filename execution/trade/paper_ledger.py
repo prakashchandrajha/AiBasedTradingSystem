@@ -17,6 +17,11 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from execution.analytics.position_math import (
+    RATES_FO_SCHEDULE_2026,
+    compute_statutory_fees_2026,
+)
+
 
 DB_PATH = Path(__file__).resolve().parents[2] / "execution" / "ai_paper_trades.db"
 
@@ -27,14 +32,7 @@ JOURNAL_DIR = Path(__file__).resolve().parents[2] / "ai-docs" / "journal"
 JOURNAL_REASON_MAX_CHARS = 120
 
 # Statutory & Broker Rate Schedule (Effective 1 April 2026 post-budget Indian derivatives schedule)
-RATES_FO_SCHEDULE = {
-    "stt_sell": D("0.0015"),
-    "nse_txn": D("0.0003553"),
-    "stamp_buy": D("0.00003"),
-    "sebi": D("0.000001"),
-    "brokerage": D("20.00"),
-    "gst": D("0.18"),
-}
+RATES_FO_SCHEDULE = RATES_FO_SCHEDULE_2026
 
 
 class AIPaperLedger:
@@ -176,20 +174,11 @@ class AIPaperLedger:
         order_count: int = 2,
     ) -> float:
         """Single source of truth for Indian NSE NFO option fees & taxes (Brokerage + Statutory)."""
-        t_buy = D(str(max(0.0, buy_turnover)))
-        t_sell = D(str(max(0.0, sell_turnover)))
-        total_turnover = t_buy + t_sell
-        r = RATES_FO_SCHEDULE
-
-        # STT on sell turnover, rounded to nearest whole rupee per executed sell leg
-        stt = (t_sell * r["stt_sell"]).quantize(D("1"), rounding=ROUND_HALF_UP)
-        exch_turnover_fee = total_turnover * r["nse_txn"]
-        stamp_duty = t_buy * r["stamp_buy"]
-        sebi_fee = total_turnover * r["sebi"]
-        brokerage = r["brokerage"] * D(str(max(1, order_count)))
-        gst = r["gst"] * (brokerage + exch_turnover_fee + sebi_fee)
-        total = stt + exch_turnover_fee + stamp_duty + sebi_fee + brokerage + gst
-        return float(total.quantize(D("0.01"), rounding=ROUND_HALF_UP))
+        return compute_statutory_fees_2026(
+            buy_turnover=buy_turnover,
+            sell_turnover=sell_turnover,
+            order_count=order_count,
+        )
 
     @staticmethod
     def calculate_indian_friction(

@@ -36,6 +36,7 @@ import execution.data.screener_bridge as screener_bridge  # noqa: E402
 import execution.core.trading_calendar as trading_calendar  # noqa: E402
 from execution.analytics.position_math import (  # noqa: E402
     adverse_option_move_pts,
+    estimate_scalp_target_plan,
     estimate_spread_margin_inr,
     one_sigma_option_move_pts,
     spot_sigma_15m_from_atr,
@@ -450,6 +451,7 @@ def _calibrate_contract(
     dte_days: float,
     lots: int,
     policy: Any,
+    wall_room_pts: Optional[float] = None,
 ) -> Dict[str, Any]:
     entry_ask = float(contract.get("premium") or 0.0)
     spread_w = float(contract.get("spread_pts") or 0.0)
@@ -517,6 +519,20 @@ def _calibrate_contract(
             spot_sigma_pts=spot_sigma_15m_from_atr(atr_15m),
             option_type=direction,
         )["one_sigma_pts"]
+    scalp = estimate_scalp_target_plan(
+        entry_px=entry_ask,
+        risk_per_share=m["risk_per_share"],
+        option_atr_15m=m["option_atr_15m"],
+        hurdle_3x_pts=float(contract.get("hurdle_3x_pts") or 0.0),
+        spot=spot,
+        strike=strike_val,
+        dte_days=eff_dte,
+        iv=solved_iv,
+        direction=direction,
+        wall_room_pts=wall_room_pts,
+        quantity=int(lots) * int(lot_sz),
+        delta_fallback=delta_abs,
+    )
     return {
         "tradingsymbol": contract.get("tradingsymbol"),
         "strike": contract.get("strike"),
@@ -534,7 +550,17 @@ def _calibrate_contract(
         "spot_sl_valid": m["spot_sl_valid"],
         "recommended_option_sl": m["recommended_sl"],
         "sl_viable": m["sl_viable"],
-        "recommended_target": round_nse_tick(entry_ask + max(2.2 * m["risk_per_share"], float(contract.get("hurdle_3x_pts") or 0.0))),
+        "recommended_target": scalp["runner_target"],
+        "runner_net_profit_inr": scalp["runner_net_profit_inr"],
+        "scalp_target": scalp["scalp_target"],
+        "scalp_net_profit_inr": scalp["scalp_net_profit_inr"],
+        "scalp_gain_pct": scalp["scalp_gain_pct"],
+        "scalp_r_multiple": scalp["scalp_r_multiple"],
+        "scalp_wall_room_pts": scalp["scalp_wall_room_pts"],
+        "scalp_wall_capped": scalp["scalp_wall_capped"],
+        "scalp_wall_boxed": scalp["scalp_wall_boxed"],
+        "scalp_feasible": scalp["scalp_feasible"],
+        "scalp_giveback_activate_inr": scalp["scalp_giveback_activate_inr"],
         "lots": lots,
         "lot_size": lot_sz,
         "ticket_inr": m["ticket_inr"],
@@ -720,8 +746,24 @@ def run_sl_audit(
         if filtered:
             cands = filtered
 
+    sens = setup.get("sensibull") or {}
+    wall_strike = sens.get("call_wall") if d_upper == "CE" else sens.get("put_wall")
+    wall_room_pts: Optional[float] = None
+    if wall_strike is not None and spot > 0:
+        w_val = float(wall_strike)
+        wall_room_pts = round(max(0.0, (w_val - spot) if d_upper == "CE" else (spot - w_val)), 2)
+
     calibrated = [
-        _calibrate_contract(c, spot=spot, spot_sl=eff_spot_sl, atr_15m=atr_15m, dte_days=dte_days, lots=lots, policy=cp.policy)
+        _calibrate_contract(
+            c,
+            spot=spot,
+            spot_sl=eff_spot_sl,
+            atr_15m=atr_15m,
+            dte_days=dte_days,
+            lots=lots,
+            policy=cp.policy,
+            wall_room_pts=wall_room_pts,
+        )
         for c in cands
     ]
 
@@ -755,6 +797,7 @@ def run_sl_audit(
         "atr_15m": atr_15m,
         "spot_sl": eff_spot_sl,
         "spot_sl_valid": spot_sl_valid,
+        "wall_room_pts": wall_room_pts,
         "delivery_blocked": bool(setup.get("delivery_blocked")),
         "gex_regime": (setup.get("gex_nuvama") or {}).get("gex_regime"),
         "candidates": calibrated,
@@ -778,8 +821,15 @@ def _format_sl_audit_text(rep: Dict[str, Any]) -> str:
             cap_tag = "EXCEEDS_RISK_CAP"
         else:
             cap_tag = "OK"
+        w_tag = " wallBoxed" if c.get("scalp_wall_boxed") else (" wallCapped" if c.get("scalp_wall_capped") else "")
+        gb_tag = f" gb@+₹{c['scalp_giveback_activate_inr']:.0f}" if c.get("scalp_giveback_activate_inr") else ""
+        scalp_s = (
+            f" ScalpTgt=₹{c['scalp_target']}(+₹{c['scalp_net_profit_inr']:.0f}net,{c['scalp_r_multiple']}R{w_tag}{gb_tag})"
+            if c.get("scalp_target") is not None
+            else ""
+        )
         lines.append(
-            f"  Naked {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['ask']} spread={c['spread_pct']}% Δ={c['delta_abs']} | OptATR15m=₹{c['option_atr_15m']} Cushion=₹{c['atr_cushion']} SpotΔ=₹{c['spot_sl_delta_pts']} 1σ=₹{c['one_sigma_move_pts']} | RecSL=₹{c['recommended_option_sl']} Tgt=₹{c['recommended_target']} | Ticket=₹{c['ticket_inr']:.0f} Risk=₹{c['max_risk_inr']:.0f} [{cap_tag}] 3xHurdle={c['hurdle_3x_pts']}pts"
+            f"  Naked {c['tradingsymbol']} ({c['moneyness']}): ask=₹{c['ask']} spread={c['spread_pct']}% Δ={c['delta_abs']} | OptATR15m=₹{c['option_atr_15m']} Cushion=₹{c['atr_cushion']} SpotΔ=₹{c['spot_sl_delta_pts']} 1σ=₹{c['one_sigma_move_pts']} | RecSL=₹{c['recommended_option_sl']}{scalp_s} Tgt=₹{c['recommended_target']} | Ticket=₹{c['ticket_inr']:.0f} Risk=₹{c['max_risk_inr']:.0f} [{cap_tag}] 3xHurdle={c['hurdle_3x_pts']}pts"
         )
     vs = rep.get("vertical_spread")
     if vs:
@@ -816,6 +866,7 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
     tm_sh = st.get("entry_timing_shadow") or {}
     fp_sh = st.get("flow_predictor_shadow") or {}
     sg_sh = st.get("score_strike_grid_shadow") or []
+    sc_plan = st.get("scalp_plan") or {}
     rec = ((st.get("contracts") or {}).get("recommended") or [{}])[0]
     return {
         "symbol": st.get("symbol"),
@@ -851,6 +902,12 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "mc_ev_inr": mc.get("expected_value_inr"),
         "mc_ev_0drift_inr": mc.get("ev_0drift_inr"),
         "mc_p_win_pct": mc.get("p_win_target"),
+        "scalp_target": sc_plan.get("scalp_target"),
+        "scalp_net_profit_inr": sc_plan.get("scalp_net_profit_inr"),
+        "scalp_r_multiple": sc_plan.get("scalp_r_multiple"),
+        "scalp_wall_capped": sc_plan.get("scalp_wall_capped"),
+        "scalp_wall_boxed": sc_plan.get("scalp_wall_boxed"),
+        "scalp_feasible": sc_plan.get("scalp_feasible"),
         "placement_verdict": place.get("verdict"),
         "placement_d_atr": place.get("d_atr"),
         "overpay_pct": place.get("overpay_pct"),
@@ -879,13 +936,23 @@ def run_radar(
     )
     all_setups = briefing.get("all_finalists") or []
 
-    # Prioritize actionable COILED_READY / FLOW_BREAKOUT / EMA_PULLBACK + NIFTY / BANKNIFTY
-    priority = [
-        _compact_setup_row(s)
-        for s in all_setups
-        if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
-        or s.get("symbol") in ("NIFTY", "BANKNIFTY")
-    ]
+    # Prioritize actionable non-LATE COILED_READY / FLOW_BREAKOUT / EMA_PULLBACK + NIFTY / BANKNIFTY
+    def _radar_priority_key(r: Dict[str, Any]) -> Tuple[int, int, float]:
+        actionable = r.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
+        late_or_over = (r.get("setup_type") == "OVEREXTENDED") or (str(r.get("placement_verdict") or "").upper() == "LATE")
+        tier = 0 if (actionable and not late_or_over) else (1 if actionable else 2)
+        boxed_pen = 1 if r.get("scalp_wall_boxed") else 0
+        return (tier, boxed_pen, -float(r.get("score") or 0.0))
+
+    priority = sorted(
+        [
+            _compact_setup_row(s)
+            for s in all_setups
+            if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
+            or s.get("symbol") in ("NIFTY", "BANKNIFTY")
+        ],
+        key=_radar_priority_key,
+    )
     others = [
         _compact_setup_row(s)
         for s in all_setups
@@ -975,8 +1042,12 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
             place_str = f" Place={r['placement_verdict']}(d={r.get('placement_d_atr')}{inr_p})"
         re_str = f" RE=₹{r['remaining_edge_inr']}" if r.get("remaining_edge_inr") is not None else ""
         tm_str = f" Timing={r['timing_hint']}" if r.get("timing_hint") else ""
+        scalp_str = ""
+        if r.get("scalp_target") is not None and r.get("scalp_net_profit_inr") is not None:
+            w_s = "(box)" if r.get("scalp_wall_boxed") else ("(cap)" if r.get("scalp_wall_capped") else "")
+            scalp_str = f" Scalp=₹{r['scalp_target']}(+₹{r['scalp_net_profit_inr']:.0f},{r.get('scalp_r_multiple')}R{w_s})"
         lines.append(
-            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{place_str}{re_str}{tm_str}{ban_tag}"
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{scalp_str}{place_str}{re_str}{tm_str}{ban_tag}"
         )
     return "\n".join(lines)
 

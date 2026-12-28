@@ -3478,3 +3478,139 @@ def test_regime_d_rangebound_and_mc_ev_floor_gates(
         lots=1, stop_loss_option=82.0, spot_stop_loss=25285.0, now_ist=market_dt,
     )
     assert ok_ent["status"] == "OPENED_TRADE", ok_ent
+
+
+def test_scalp_target_wall_room_and_radar_pivot_ranking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import execution.cockpit.cio_helper as cio_helper
+    from execution.analytics.position_math import (
+        compute_statutory_fees_2026,
+        estimate_scalp_target_plan,
+    )
+    from execution.trade.paper_ledger import AIPaperLedger
+
+    # 1. Exact statutory friction parity with AIPaperLedger
+    assert compute_statutory_fees_2026(100.0 * 65, 125.0 * 65, order_count=2) == (
+        AIPaperLedger.calculate_indian_friction(100.0, 125.0, 65, "BUY")
+    )
+
+    # 2. Ample wall room -> uses max(1.25*risk, 1.5*OptATR, hurdle_3x) & respects +15% LESSONS.md trail floor
+    p_ok = estimate_scalp_target_plan(
+        entry_px=100.0,
+        risk_per_share=20.0,
+        option_atr_15m=16.0,
+        hurdle_3x_pts=3.0,
+        spot=25300.0,
+        strike=25300.0,
+        dte_days=2.0,
+        iv=0.14,
+        direction="CE",
+        wall_room_pts=250.0,
+        quantity=65,
+        delta_fallback=0.52,
+    )
+    assert p_ok["scalp_feasible"] is True
+    assert p_ok["scalp_wall_capped"] is False
+    assert p_ok["scalp_wall_boxed"] is False
+    assert p_ok["scalp_target"] == 125.0
+    assert p_ok["scalp_r_multiple"] == 1.25
+    assert p_ok["scalp_net_profit_inr"] > 1500.0
+    assert p_ok["scalp_giveback_activate_inr"] is not None
+    assert p_ok["scalp_giveback_activate_inr"] >= 0.18 * 100.0 * 65
+
+    # 3. Close wall trims target inside 85% wall room (>= 1R -> still feasible, wall_capped=True)
+    p_cap = estimate_scalp_target_plan(
+        entry_px=100.0,
+        risk_per_share=15.0,
+        option_atr_15m=14.0,
+        hurdle_3x_pts=3.0,
+        spot=25300.0,
+        strike=25300.0,
+        dte_days=2.0,
+        iv=0.14,
+        direction="CE",
+        wall_room_pts=45.0,
+        quantity=65,
+        delta_fallback=0.52,
+    )
+    assert p_cap["scalp_wall_capped"] is True
+    assert p_cap["scalp_feasible"] is True
+    assert 115.0 <= p_cap["scalp_target"] < 121.0
+
+    # 4. Zero / boxed wall headroom flags wall_boxed & infeasible without fake giveback hint
+    p_box = estimate_scalp_target_plan(
+        entry_px=100.0,
+        risk_per_share=18.0,
+        option_atr_15m=14.0,
+        hurdle_3x_pts=3.0,
+        spot=25300.0,
+        strike=25300.0,
+        dte_days=2.0,
+        iv=0.14,
+        direction="CE",
+        wall_room_pts=10.0,
+        quantity=65,
+        delta_fallback=0.52,
+    )
+    assert p_box["scalp_wall_boxed"] is True
+    assert p_box["scalp_feasible"] is False
+    assert p_box["scalp_giveback_activate_inr"] is None
+
+    # 5. run_sl_audit & inspect_symbol expose wall-aware scalp plan; run_radar puts non-LATE pivots before LATE/OVEREXTENDED
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 11, 30, 11, 0, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+
+    audit = cio_helper.run_sl_audit("NIFTY", "CE", spot_sl=24450.0, lots=1, cockpit=cockpit)
+    assert audit["status"] == "OK"
+    c0 = audit["candidates"][0]
+    assert c0["scalp_target"] > c0["ask"]
+    assert "ScalpTgt=₹" in audit["formatted_text"]
+
+    insp = cockpit.inspect_symbol("NIFTY", query_nse_mcp=False, include_dhan_depth=False)
+    assert isinstance(insp.get("scalp_plan"), dict)
+    assert "ScalpPlan:" in insp["formatted_text"]
+
+    # Mock briefing cache to verify radar priority prefers non-LATE COILED_READY over higher-scored OVEREXTENDED/LATE
+    monkeypatch.setattr(
+        cockpit,
+        "build_briefing",
+        lambda **_k: {
+            "status": "OK",
+            "generated_at_ist": market_dt.isoformat(),
+            "cache_hit": True,
+            "session": {"hhmm_ist": "11:00", "phase": "MORNING_FLOW", "expiry_regime": "NORMAL_DAY"},
+            "telemetry_macro": {"nifty_ltp": 24500.0, "banknifty_ltp": 52000.0, "india_vix": 14.0, "pulse_fresh": True},
+            "six_generals": {"regime": "MILD_BULLISH_BIAS", "weighted_avg_chg_pct": 0.4, "above_vwap_count": "6/8"},
+            "market_breadth": {"ad_ratio": 1.6, "advances": 130, "declines": 80},
+            "money_flowing_now": {},
+            "sector_heatmap": {},
+            "dhan_movers": {},
+            "all_finalists": [
+                {
+                    "symbol": "BANKNIFTY", "setup_type": "OVEREXTENDED", "bias": "CE", "score": 92.0,
+                    "spot": 52000.0, "chg_pct": 0.8, "vwap": 51700.0, "atr_5m": 40.0, "atr_15m": 90.0,
+                    "contracts": {"recommended": [{"tradingsymbol": "BANKNIFTY26DEC52000CE", "premium": 220.0, "spread_pct": 0.3, "hurdle_3x_pts": 5.0}]},
+                    "entry_placement": {"verdict": "LATE", "d_atr": 1.8},
+                },
+                {
+                    "symbol": "LT", "setup_type": "FLOW_BREAKOUT", "bias": "CE", "score": 90.0,
+                    "spot": 4200.0, "chg_pct": 0.9, "vwap": 4180.0, "atr_5m": 5.0, "atr_15m": 10.0,
+                    "contracts": {"recommended": [{"tradingsymbol": "LT26DEC4200CE", "premium": 60.0, "spread_pct": 0.4, "hurdle_3x_pts": 1.5}]},
+                    "entry_placement": {"verdict": "LATE", "d_atr": 1.4},
+                },
+                {
+                    "symbol": "NIFTY", "setup_type": "COILED_READY", "bias": "CE", "score": 78.0,
+                    "spot": 24500.0, "chg_pct": 0.3, "vwap": 24485.0, "atr_5m": 15.0, "atr_15m": 30.0,
+                    "contracts": {"recommended": [{"tradingsymbol": "NIFTY26DEC24500CE", "premium": 110.0, "spread_pct": 0.3, "hurdle_3x_pts": 2.5}]},
+                    "scalp_plan": {"scalp_target": 132.0, "scalp_net_profit_inr": 1360.0, "scalp_r_multiple": 1.25, "scalp_wall_capped": False, "scalp_wall_boxed": False, "scalp_feasible": True},
+                    "entry_placement": {"verdict": "EARLY", "d_atr": 0.25},
+                },
+            ],
+        },
+    )
+    radar = cio_helper.run_radar(cockpit=cockpit, force_briefing=False)
+    assert [c["symbol"] for c in radar["candidates"]][:3] == ["NIFTY", "LT", "BANKNIFTY"]
+    assert "Scalp=₹132.0(+₹1360,1.25R)" in radar["formatted_text"]

@@ -299,7 +299,9 @@ def _patch_runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(armed_triggers, "DEFAULT_TRIGGERS_PATH", tmp_path / "armed_triggers.json")
     monkeypatch.setattr(armed_exits, "DEFAULT_EXITS_PATH", tmp_path / "armed_exits.json")
     monkeypatch.setattr(screener_bridge, "DEFAULT_INTEL_PATH", tmp_path / "screener_intelligence.json")
+    monkeypatch.setattr(guardian, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(guardian, "HEARTBEAT_PATH", tmp_path / "guardian_heartbeat.json")
+    monkeypatch.setattr(guardian, "SAFE_MODE_PATH", tmp_path / "safe_mode.json")
     monkeypatch.setattr(trader_cockpit, "SAFE_MODE_PATH", tmp_path / "safe_mode.json")
     monkeypatch.setattr(trader_cockpit, "SAFE_MODE_CLEARED_PATH", tmp_path / "safe_mode_cleared.json")
     monkeypatch.setattr(

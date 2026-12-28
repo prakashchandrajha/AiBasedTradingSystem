@@ -1258,7 +1258,8 @@ def run_guardian_loop(
         try:
             from execution.data.tape import TapeRecorder
 
-            tape = TapeRecorder(RUNTIME_DIR / "tape", flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
+            tape_root = (HEARTBEAT_PATH.parent if HEARTBEAT_PATH is not None else RUNTIME_DIR) / "tape"
+            tape = TapeRecorder(tape_root, flush_every=max(15, int(60.0 / max(1.0, poll_seconds))))
         except Exception:
             tape = None
 
@@ -1267,7 +1268,7 @@ def run_guardian_loop(
         depth_prev_books: Dict[str, Tuple[List[Tuple[float, int]], List[Tuple[float, int]], float]] = {}
         if enable_depth_stream and not once and cockpit.dhan_feed is not None:
             try:
-                init_clock = evaluate_session_clock(cockpit.policy)
+                init_clock = evaluate_session_clock(cockpit.policy, now_ist=cockpit._current_ist())
                 if (
                     init_clock.get("phase") not in ("POST_MARKET_CLOSED", "WEEKEND_CLOSED", "HOLIDAY_CLOSED")
                     and hasattr(cockpit.dhan_feed, "is_configured")

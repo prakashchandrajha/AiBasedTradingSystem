@@ -20,33 +20,32 @@ stop outside the noise, and write the thesis — or stand aside. Do the internet
 
 ## 4. Inputs & tools
 Allowed: `get_session_context`, `get_compact_radar`, `inspect_symbol`, `audit_sl_sizing`,
-`get_portfolio`, `arm_trigger`, `authorize_entry`, `log_stand_aside`.
-Forbidden: nothing — but every entry call still needs a written thesis and a valid stop.
+`nse_query`, `query_screener`, `get_portfolio`, `arm_trigger`, `authorize_entry`, `log_stand_aside`.
+Forbidden: placing orders during `09:15–09:25` quarantine or without a written §5A thesis and structural stop.
 
 ## 5. Rules
-- **HARD** §1–§5 below are the rules; the hard vetoes there outrank every other pillar.
-- **HARD** before the first entry of any session (including mid-day starts), confirm `Obscura` (`Trendlyne` + `StockEdge`), live `query_screener`, `nse_query`, and macro cues are verified in today's journal per `AGENT_DO_THIS.md`.
-- **HARD** write the thesis using §5A before the call, and audit `ScalpTgt` + wall room (`wallBoxed` → `log_stand_aside`).
-- **NEVER** enter `NIFTY` / `BANKNIFTY` against neutral chop (`RegimeGate: RANGEBOUND_STAND_ASIDE`, or `AD < 1.25` on CE / `AD > 0.80` on PE with flat `8 Generals`), or force a box trade inside `15 min` before `12:30` Frankfurt / `13:30` LSE opens — wait for post-open confirmation or inspect rolled next-expiry sector stocks instead.
-- **NEVER** relax a pillar, widen a stop or raise a target to make the EV “work”.
+- **HARD** Step 1 → Step 4 below run in order for every candidate; never skip an audit step for speed.
+- **HARD** Pre-Market / Handover intel must already be in today's journal (otherwise finish `01_pre_market.md` steps 3–4 via `00_START_HERE.md` Handover step 6 first).
+- **HARD** write the thesis using §5A before any entry call, and verify `RecSL` + `ScalpTgt` + wall room (`wallBoxed` → `log_stand_aside`).
+- **NEVER** enter `NIFTY` / `BANKNIFTY` against chop (`RegimeGate: RANGEBOUND_STAND_ASIDE`, or `AD < 1.25` on CE / `AD > 0.80` on PE with flat `8 Generals`), or force a box trade within `15 min` before `12:30` Frankfurt / `13:30` LSE opens — inspect rolled next-expiry sector stocks or wait.
+- **NEVER** relax a pillar, widen a stop, or raise a target to make EV look positive.
 
 ## 6. Decision table
-The flow, veto and candidate tables in §1–§2 below are the decision table.
+Follow the 4-step Selection Workflow immediately below plus the flow, veto, and failure tables in §1–§8.
 
 ## 7. Output
-Either an accepted entry (thesis journaled with the trade) or `log_stand_aside` naming the
-pillar that failed.
+Either an accepted entry/trigger (`authorize_entry` / `arm_trigger` with thesis journaled) or `log_stand_aside` naming the pillar that failed.
 
 ---
 
-## 1. IDENTIFY LIVE MONEY FLOW (`get_compact_radar()` or `./run_trader.sh radar`)
+## 1. SELECTION WORKFLOW (STEPS 1 → 4) & LIVE MONEY FLOW
 
-**The one goal:** where is money flowing now, and where will it flow in the next seconds
-or minutes — which sector, which name. The radar gives the numbers. You supply the reason
-with your own web search and `nse_query` per `AGENT_DO_THIS.md`; never wait for code to
-classify a sector or read news.
+1. **Scan market & tradability:** Call `get_compact_radar(force_refresh=true)` (`./run_trader.sh radar`). Check `RegimeGate` (`RANGEBOUND_STAND_ASIDE`), `eight_generals`, `AD`, `FlowNow` (`d5`/`d15`), Dhan `OFI`, and rolled next-expiry stocks under `E4_BAN`.
+2. **Confirm symbol catalyst:** Check `nse_query` (sector movers/gainers) + `query_screener` (fundamentals/blocks) + quick news on why the shortlisted sector/name is moving now and where money flows next.
+3. **Audit risk, wall room & EV:** Call `inspect_symbol` + `audit_sl_sizing` (`RecSL <= ₹1,650`, `ScalpTgt` net ₹ inside `85%` wall room, spread `<= 2.5%`, `>= 3` evidence pillars, CUDA MC EV).
+4. **Execute or skip:** Arm `arm_trigger` (`confirm_polls >= 2`, `max_2m_rank <= 0.85`) at the pivot/retest — or `authorize_entry` on confirmed breakouts — **attaching `arm_target_exit=True` (`target_option=ScalpTgt`, optional `exit_giveback_activate_inr >= +18%`)**, OR call `log_stand_aside`.
 
-Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (~196 KB JSON). Verify freshness, then check flow (`FlowNow`, `5m`/`15m` flow deltas `d5`/`d15`, `OFI`/`Imb`, Pro `marketmovers`, `mc_ev_0drift_inr`):
+Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (~196 KB JSON). Verify freshness, then evaluate flow:
 
 | Signal Field | Bullish (`CE`) | Bearish (`PE`) | Neutral / Skip |
 | :--- | :--- | :--- | :--- |

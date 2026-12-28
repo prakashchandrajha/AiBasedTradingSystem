@@ -77,9 +77,9 @@ A doc missing a section is a doc bug: fix the doc, do not silently work around i
 ## 6. Hard rules (never negotiated)
 
 - Stay in `PAPER` unless `execution/strategy.yaml: target_venue` is explicitly switched to `LIVE` by the owner after `08:45 IST` preflight passes (and only after `2+` clean awake `PAPER` days with funded margin). Never read raw `.env` credentials or run unauthorized logins.
-- **Never trade radar-only (no speed shortcuts):** Before the first entry of any session — including mid-day handovers — complete the `ai-docs/AGENT_DO_THIS.md` external intel sweep (`query_screener`, `nse_query`, `Obscura` Trendlyne + StockEdge, Forex Factory JSON, `yfinance` macro, news/filings) and log source + time in the journal.
-- `authorize_entry` is the only entry path. `arm_trigger` is the only waiting path. Check `ScalpTgt` + wall room (`audit_sl_sizing` / `inspect_symbol`) before entry and pre-arm `arm_exit` for fast scalps.
-- Never widen or lower a stop. Never add to a losing position. Never move risk numbers. Never force an index entry when `RegimeGate` signals `RANGEBOUND_STAND_ASIDE` or broad `AD` disagrees.
+- **Follow every step of the active phase doc (no speed shortcuts):** Complete `01_pre_market.md` external intel (or `00_START_HERE.md` mid-day handover sweep) before entering `02_trade_selection.md`, and honor every gate in the active phase doc.
+- `authorize_entry` is the only entry path. `arm_trigger` is the only waiting path.
+- Never widen or lower a stop. Never add to a losing position. Never move risk numbers.
 - **A reason code the code emits must exist in `ai-docs/04_execution_failures.md`.**
   `./run_trader.sh selftest` fails when they drift (`execution/tools/doc_drift.py`).
 - **Never clear SAFE MODE except** `./run_trader.sh clear-safe-mode "<why>"`. It runs the

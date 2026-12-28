@@ -15,7 +15,12 @@ Allowed: `get_eod_review`, `get_portfolio`, `check_alerts`, `get_session_context
 Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open).
 
 ## Rules
-- **HARD** run this after `eod_square_off` (`15:25` normal / `15:20` expiry CAS), never mid-session.
+- **HARD** complete these 5 Post-Market Closeout steps in order once `eod_square_off` (`15:25` normal / `15:20` expiry CAS) passes:
+  1. Call `get_portfolio()` and confirm `open_trades == 0` and `armed_triggers == 0`.
+  2. Call `get_eod_review()` (or `./run_trader.sh eod-review`) to audit net PnL, friction, hold times, MFE/MAE, and credited `STAND_ASIDE` skips.
+  3. Call `check_alerts(mark_read=true)` to confirm zero unhandled `ERROR` / `CRITICAL` alerts.
+  4. Run `./run_trader.sh dhan-iv-backfill` (refresh daily rolling IV history for next morning) and confirm today's `execution/runtime/tape/` file recorded cleanly.
+  5. Journal summary + next-day checklist in `ai-docs/journal/YYYY-MM-DD.md` (and one row in `ai-docs/LESSONS.md` if anything broke or lost discipline); after `15:45 IST` close, stop desk daemons cleanly via `./run_trader.sh stop`.
 - **HARD** include friction and hold time, not just gross P&L.
 - **NEVER** rewrite history: archived trades and decisions stay queryable. A red day is
   reported, not hidden.
@@ -33,7 +38,7 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open)
 | Did two decisions contradict? | decisions timeline | One rule, written into `LESSONS.md` |
 
 ## Output
-1. `ai-docs/journal/YYYY-MM-DD.md`: trades, decisions (including credited no-trades), manual-override counterfactuals, friction, hold times, and `CONFIDENCE` outcomes.
+1. `ai-docs/journal/YYYY-MM-DD.md`: trades, decisions (including credited no-trades), manual-override counterfactuals, friction, hold times, `dhan-iv-backfill` status, and next-day checklist.
 2. One row in `ai-docs/LESSONS.md` if anything went wrong today.
 3. An `OPEN_QUESTIONS.md` row if a rule is still unclear.
 
@@ -45,7 +50,7 @@ Forbidden: `authorize_entry`, `arm_trigger`, `manage_position` (nothing is open)
 | Closed trades missing from the review | Report it as a data bug; do not reconstruct numbers by hand. |
 
 ## Exit criteria
-Journal written, friction and hold times recorded, and at most one new lesson row.
+Book flat (`0` open, `0` triggers), EOD review + friction + hold times journaled, at most one new lesson row added, `dhan-iv-backfill` checked, and background daemons cleanly stopped via `./run_trader.sh stop` after `15:45 IST` close.
 
 ## Handover
 Nothing runs until the next pre-market. Then `01_pre_market.md`.

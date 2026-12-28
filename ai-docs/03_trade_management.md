@@ -145,13 +145,11 @@ Name the invalidation **when you enter**, then act on it as `EXIT` with `reason=
 
 ---
 
-## 4A. STOP FILLS ARE AN EXECUTOR PROPERTY, NOT A MARKET PROPERTY
+## 4A. WHAT GUARDIAN PROTECTS EVERY 4s VS WHAT YOU MANAGE
 
-- `guardian.py` polls every `--poll` seconds (**default 4 s**) and sends a **market/marketable** exit order when triggered. In `PAPER` mode it does not rest an exchange order; in `LIVE` mode (`LiveDhanExecutionBroker`), single-leg entries immediately rest a SEBI-compliant protective `SL-L` on Dhan and `TRAIL_SL` / `GUARDIAN_AUTO_TRAIL` modifies that resting trigger upward while spot-stop and EOD exits remain Guardian-polled at 4 s. A 5-minute candle contains ~75 decision points, not one.
-- The MC prices the stop fill for that executor: overshoot past the trigger scales with `sqrt(poll/bar)` (`executor_poll_seconds` in `strategy.yaml`), not with the whole bar's range. Setting it to `300` reproduces the old adversarial fill (stop priced halfway to the bar low) and overstates the loss.
-- **Consequence:** `P(stop)` is nearly identical under both conventions (≈38.9% vs 38.7% on 0-DTE) but EV differs by ~₹240 per 2-lot trade. Detection was always right; only the **fill price** was wrong. Never diagnose an EV problem from probability shifts alone — check the exit price.
-- Run `python execution/analytics/ev_parity.py --poll 4` after changing anything in the lifecycle. It reconciles the production engine against a fine-grid reference on the same trade: `AGREE` = gap inside one round-trip friction, `DIVERGENT` = the EV is a modelling artefact and must not be sized. `--poll` must equal the guardian `--poll` actually in service (and `strategy.yaml: executor_poll_seconds`); parity proves the *model*, not that the running daemon uses it.
-- **Tape — the part parity cannot prove:** guardian appends every poll to `execution/runtime/tape/tape_<date>.db`. `./run_trader.sh tape-report` scores the setup detector and the lifecycle outcome per session (mean AUC ± spread; under 20 sessions it is advisory only). AUC ≈ 0.5 means the whole pipeline has no *measured* edge yet — every rupee of EV you size in that state is a ranking heuristic, not a validated edge. `./run_trader.sh selftest` is the fast gate (tape harness + EV parity + suite).
+- **Guardian (`guardian.py --poll 4`) automatic safety net:** Checks open positions every **4s** for `HARD_OPTION_SL`, `HARD_SPOT_SL`, armed `arm_exit` target/giveback/spot-barrier rules, upward-only `guardian_auto_trail` ratchets (`+15/22/30/40%`), `E-5` delivery exit (`15:10`), `0-DTE` hard flat (`14:55`), and EOD square-off (`15:25` normal / `15:20` expiry).
+- **`LIVE` resting `SL-L` vs `PAPER`:** In `PAPER` mode stops fill on Guardian's 4s poll (`last_known_marks` prevents stale entry-price fills if a tick drops). In `LIVE` mode (`LiveDhanExecutionBroker`), single-leg entries rest a SEBI-compliant `SL-L` on Dhan synced upward on every trail.
+- **What Guardian NEVER does on its own:** It never reads macro flow flips, `position_math` edge collapse, or discretionary targets — **you** stay responsible for calling `get_trade_pulse(mark_read=true)` every 1–2m (`2–4m` calm runners) and executing `THESIS_INVALIDATED` / `BOOK_PROFIT` via `manage_position` or pre-arming `arm_exit`.
 
 ## 5. TRUE INTRADAY DRAWDOWN & COOLDOWN
 

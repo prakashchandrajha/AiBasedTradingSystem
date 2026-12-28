@@ -47,7 +47,7 @@ report it, do not improvise. `./run_trader.sh selftest` fails on doc drift.
 3. Only if positions/triggers exist or alerts need detail: `get_portfolio` + `check_alerts`.
 4. Re-validate every open thesis with `inspect_symbol` and `get_trade_pulse`.
 5. Only then `manage_position`.
-6. **Before any new entry (including mid-day takeovers):** if today's journal has not yet logged `Obscura` (`Trendlyne` + `StockEdge`), live `query_screener`, `nse_query`, `Forex Factory`, and `yfinance` macro for today, run that `AGENT_DO_THIS.md` §2A sweep first — never fly radar-only.
+6. **Before entering `02_trade_selection.md` on a mid-day handover:** if today's journal lacks `01_pre_market.md` external intel (`query_screener`, `nse_query`, `Obscura` Trendlyne/StockEdge, Forex Factory, `yfinance`), complete `01_pre_market.md` steps 2–3 and log them first — never skip straight into radar-only entries.
 7. New entries only through `02_trade_selection.md`.
 
 Write one line to today's journal: `HANDOVER: took over at HH:MM, N positions,

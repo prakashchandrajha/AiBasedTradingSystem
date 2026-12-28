@@ -2109,6 +2109,81 @@ class TraderCockpit:
             )
         return False
 
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _snapshot_has_option_quotes(snap: Optional[LiveMarketSnapshot]) -> bool:
+        if snap is None or not getattr(snap, "chain", None):
+            return False
+        return any(
+            float(getattr(c, "call_ltp", 0.0) or 0.0) > 0.0
+            or float(getattr(c, "put_ltp", 0.0) or 0.0) > 0.0
+            for c in snap.chain
+        )
+
+    def _resolve_actionable_stock_expiry(self, symbol: str, ref_date: date) -> Optional[str]:
+        """Returns next non-delivery-restricted expiry for single stocks when front month is in E-4 ban."""
+        sym = str(symbol or "").upper().strip()
+        if not sym or sym in INDEX_UNDERLYINGS or not hasattr(self.feed, "get_symbol_meta"):
+            return None
+        meta = self.feed.get_symbol_meta(sym) or {}
+        exp0 = str(meta.get("expiry") or "") or None
+        blocked, _ = is_delivery_restricted_stock(sym, exp0, today=ref_date)
+        if not blocked:
+            return None
+        candidates: List[str] = []
+        raw_cands = list(meta.get("all_expiries") or [])
+        if meta.get("next_expiry"):
+            raw_cands.append(meta.get("next_expiry"))
+        for cand in raw_cands:
+            s_cand = str(cand or "").strip()
+            if s_cand and s_cand != exp0 and s_cand not in candidates:
+                candidates.append(s_cand)
+        for cand in candidates:
+            c_blocked, _ = is_delivery_restricted_stock(sym, cand, today=ref_date)
+            if not c_blocked:
+                return cand
+        return None
+
+    def _get_symbol_meta_for_expiry(self, symbol: str, expiry_str: Optional[str]) -> Dict[str, Any]:
+        if not hasattr(self.feed, "get_symbol_meta"):
+            return {}
+        if expiry_str and self._callable_accepts_kwarg(self.feed.get_symbol_meta, "target_expiry"):
+            try:
+                meta = self.feed.get_symbol_meta(symbol, target_expiry=expiry_str)
+                if isinstance(meta, dict):
+                    return meta
+            except Exception:
+                pass
+        return self.feed.get_symbol_meta(symbol) or {}
+
+    def _fetch_actionable_snapshot(
+        self,
+        symbol: str,
+        num_strikes: int = 6,
+        ref_date: Optional[date] = None,
+    ) -> Optional[LiveMarketSnapshot]:
+        """Fetches next non-banned stock expiry chain cleanly during E-4 week when liquid, else nearest expiry."""
+        sym = str(symbol or "").upper().strip()
+        today_d = ref_date or (self._current_ist() or datetime.now(IST)).date()
+        roll_exp = self._resolve_actionable_stock_expiry(sym, today_d)
+        if roll_exp and self._callable_accepts_kwarg(self.feed.fetch_spot_and_option_chain, "target_expiry"):
+            try:
+                rolled = self.feed.fetch_spot_and_option_chain(sym, num_strikes=num_strikes, target_expiry=roll_exp)
+                if self._snapshot_has_option_quotes(rolled):
+                    return rolled
+            except Exception:
+                pass
+        return self.feed.fetch_spot_and_option_chain(sym, num_strikes=num_strikes)
+
     def analyze_symbol_setup(
         self,
         symbol: str,
@@ -2122,15 +2197,15 @@ class TraderCockpit:
     ) -> Optional[Dict[str, Any]]:
         """Runs Coiled EMA + TechnicalLens + Sensibull + Nuvama/GEX + Telemetry selection on a single symbol."""
         sym = str(symbol or "").upper().strip()
-        snap = snapshot or self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
+        now_ist = self._current_ist() or datetime.now(IST)
+        snap = snapshot or self._fetch_actionable_snapshot(sym, num_strikes=6, ref_date=now_ist.date())
         if snap is None or snap.spot_price <= 0:
             return None
         if _snapshot_out is not None:
             _snapshot_out[sym] = snap
 
-        meta = self.feed.get_symbol_meta(sym) or {}
+        meta = self._get_symbol_meta_for_expiry(sym, getattr(snap, "expiry", None))
         expiry = snap.expiry or meta.get("expiry")
-        now_ist = self._current_ist() or datetime.now(IST)
         t_days = compute_trading_days_to_expiry(expiry, today=now_ist.date())
         raw_dte = t_days if t_days is not None else meta.get("dte_days")
         sess_minutes = self.policy.get_session_minutes(now_ist.date())
@@ -2933,9 +3008,11 @@ class TraderCockpit:
         }
         prefetched_snaps: Dict[str, Optional[LiveMarketSnapshot]] = {}
         if len(symbols_to_inspect) > 1 and hasattr(self.feed, "fetch_spot_and_option_chain"):
+            brief_ref_date = (self._current_ist() or datetime.now(IST)).date()
+
             def _fetch_snap(s: str) -> Optional[LiveMarketSnapshot]:
                 try:
-                    return self.feed.fetch_spot_and_option_chain(s, num_strikes=6)
+                    return self._fetch_actionable_snapshot(s, num_strikes=6, ref_date=brief_ref_date)
                 except Exception:
                     return None
 
@@ -3151,8 +3228,9 @@ class TraderCockpit:
                 "fut_depth_imb": float(b_dm.get("dhan_fut_depth_imb") or 0.0),
                 "ofi_status": b_dm.get("dhan_ofi_status") or ("OK" if b_dm.get("dhan_fut_depth_imb") is not None else "OFI_OFFLINE"),
             }
+            today_d = (self._current_ist() or datetime.now(IST)).date()
             if dhan_ready and self.dhan_feed is not None:
-                snap = self.feed.fetch_spot_and_option_chain(sym, num_strikes=6)
+                snap = self._fetch_actionable_snapshot(sym, num_strikes=6, ref_date=today_d)
                 if snap is not None:
                     try:
                         dhan_meta = self.dhan_feed.enrich_snapshot(snap)
@@ -3160,7 +3238,25 @@ class TraderCockpit:
                         dhan_meta = None
                 else:
                     try:
-                        snap = self.dhan_feed.fetch_spot_and_option_chain_readonly(sym, num_strikes=6)
+                        d_exp = self._resolve_actionable_stock_expiry(sym, today_d)
+                        if (
+                            not d_exp
+                            and sym not in INDEX_UNDERLYINGS
+                            and hasattr(self.dhan_feed, "fetch_expiry_list")
+                        ):
+                            exps = [str(e) for e in (self.dhan_feed.fetch_expiry_list(sym) or []) if e]
+                            if exps and is_delivery_restricted_stock(sym, exps[0], today=today_d)[0]:
+                                d_exp = next(
+                                    (e for e in exps[1:] if not is_delivery_restricted_stock(sym, e, today=today_d)[0]),
+                                    None,
+                                )
+                        snap = (
+                            self.dhan_feed.fetch_spot_and_option_chain_readonly(sym, num_strikes=6, target_expiry=d_exp)
+                            if d_exp and self._callable_accepts_kwarg(
+                                self.dhan_feed.fetch_spot_and_option_chain_readonly, "target_expiry"
+                            )
+                            else self.dhan_feed.fetch_spot_and_option_chain_readonly(sym, num_strikes=6)
+                        )
                         if snap is not None:
                             data_source = "dhan_readonly"
                             if not hist_bars:

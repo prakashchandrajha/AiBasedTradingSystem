@@ -3295,3 +3295,80 @@ def test_wave2_ledger_guardian_caps_and_mc_crn_regressions(
     assert mc_out["status"] == "OK"
     assert len(seen_seeds) == 2
     assert seen_seeds[0][1] is not None and seen_seeds[0][1] == seen_seeds[1][1]
+
+
+def test_single_stock_scan_and_inspect_roll_to_next_expiry_under_e4_ban(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When front-month single-stock expiry is inside E-4 ban, briefing/inspect roll to next expiry cleanly."""
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    t1_dt = datetime(2026, 12, 28, 12, 30, tzinfo=IST)  # 1 trading day to 2026-12-29
+
+    class _MultiExpiryStockFeed(_FakeFeed):
+        def get_symbol_meta(self, symbol: str, target_expiry: Optional[str] = None) -> Dict[str, Any]:
+            sym = symbol.upper()
+            exp = target_expiry or "2026-12-29"
+            lot = 75 if sym == "NIFTY" else (30 if sym == "BANKNIFTY" else 500)
+            return {
+                "symbol": sym,
+                "spot_symbol": f"NSE:{sym}",
+                "spot_token": 1001,
+                "expiry": exp,
+                "next_expiry": "2027-01-27",
+                "all_expiries": ["2026-12-29", "2027-01-27"],
+                "dte_days": 1 if exp == "2026-12-29" else 30,
+                "lot_size": lot,
+                "strike_step": 50.0 if sym == "NIFTY" else 20.0,
+            }
+
+        def fetch_spot_and_option_chain(
+            self, symbol: str, num_strikes: int = 6, target_expiry: Optional[str] = None
+        ) -> Optional[LiveMarketSnapshot]:
+            snap = super().fetch_spot_and_option_chain(symbol, num_strikes=num_strikes)
+            if snap is None:
+                return None
+            exp = target_expiry or "2026-12-29"
+            tag = "26DEC" if exp == "2026-12-29" else "27JAN"
+            snap.expiry = exp
+            snap.lot_size = 75 if snap.symbol == "NIFTY" else (30 if snap.symbol == "BANKNIFTY" else 500)
+            snap.contract_map = {
+                k_dir: f"{snap.symbol}{tag}{int(k_dir[0])}{k_dir[1]}"
+                for k_dir in snap.contract_map
+            }
+            return snap
+
+    fd = _MultiExpiryStockFeed(universe=["RELIANCE"], expiry="2026-12-29")
+    fd.contract_quotes["RELIANCE26DEC1300CE"] = {"ltp": 18.0, "bid": 17.8, "ask": 18.2, "mark": 18.0, "oi": 500000, "volume": 12000}
+    fd.contract_quotes["RELIANCE27JAN1300CE"] = {"ltp": 42.0, "bid": 41.8, "ask": 42.2, "mark": 42.0, "oi": 450000, "volume": 9000}
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=60000.0,
+        max_position_deployment_inr=60000.0,
+        max_single_trade_risk_inr=5000.0,
+        daily_loss_limit_inr=6000.0,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=t1_dt, feed=fd, policy=pol)
+    cockpit._mc_engine = None
+
+    briefing = cockpit.build_briefing(top_n=4, force_refresh=True)
+    rel_setup = next((s for s in briefing["all_finalists"] if s["symbol"] == "RELIANCE"), None)
+    assert rel_setup is not None
+    assert rel_setup["expiry"] == "2027-01-27"
+    assert rel_setup["delivery_blocked"] is False
+    assert rel_setup["contracts"]["recommended"][0]["tradingsymbol"].startswith("RELIANCE27JAN")
+
+    insp = cockpit.inspect_symbol("RELIANCE", query_nse_mcp=False)
+    assert insp["expiry"] == "2027-01-27"
+    assert insp["delivery_blocked"] is False
+    assert insp["contracts"]["recommended"][0]["tradingsymbol"].startswith("RELIANCE27JAN")
+
+    # Index NIFTY keeps front expiry (cash-settled)
+    nif_insp = cockpit.inspect_symbol("NIFTY", query_nse_mcp=False)
+    assert nif_insp["expiry"] == "2026-12-29"
+    assert nif_insp["delivery_blocked"] is False
+
+    # Direct authorization on Dec stock contract still rejects E-4, while rolled Jan contract opens
+    rej_dec = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE26DEC1300CE", lots=1, stop_loss_option=15.0, now_ist=t1_dt)
+    assert rej_dec["status"] == "REJECTED" and "PHYSICAL_DELIVERY_BAN" in rej_dec["reason"]
+    ok_jan = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE27JAN1300CE", lots=1, stop_loss_option=34.0, now_ist=t1_dt)
+    assert ok_jan["status"] == "OPENED_TRADE", ok_jan

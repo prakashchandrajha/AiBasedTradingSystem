@@ -900,6 +900,7 @@ def run_radar(
         "session": briefing.get("session") or {},
         "telemetry_macro": briefing.get("telemetry_macro") or {},
         "six_generals": briefing.get("six_generals") or {},
+        "regime_route": briefing.get("regime_route"),
         "market_breadth": briefing.get("market_breadth") or {},
         "money_flowing_now": briefing.get("money_flowing_now") or {},
         "sector_heatmap": briefing.get("sector_heatmap") or {},
@@ -935,6 +936,9 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         f"=== COMPACT RADAR ({sess.get('hhmm_ist')} IST | {sess.get('phase')} | {sess.get('expiry_regime')} | cache={rep.get('cache_hit')}) ===",
         f"Macro: Nifty={dm.get('nifty_ltp')} BNF={dm.get('banknifty_ltp')} VIX={dm.get('india_vix')} | Generals={gen.get('regime')} ({gen.get('weighted_avg_chg_pct')}% VWAP:{gen.get('above_vwap_count')}{gen_turn_s}) | AD={mb.get('ad_ratio')} ({mb.get('advances', 0)}/{mb.get('declines', 0)}) | PulseFresh={dm.get('pulse_fresh')} OFI={ofi}",
     ]
+    rr = rep.get("regime_route") or {}
+    if isinstance(rr, dict) and rr.get("stand_aside"):
+        lines.append(f"RegimeGate: {rr.get('reason_code')} ({rr.get('detail')})")
     if mfn.get("flowing_in") or mfn.get("flowing_out"):
         in_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_in") or []))
         out_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_out") or []))

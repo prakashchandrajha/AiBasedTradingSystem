@@ -99,6 +99,9 @@ class TradingPolicy:
     low_premium_index_floor_inr: float = 25.0
     low_premium_stock_floor_inr: float = 30.0
     max_stagnation_minutes: float = 45.0
+    mc_max_negative_ev_inr: float = 150.0
+    mc_max_negative_ev_risk_frac: float = 0.15
+    rangebound_pin_hard_block: bool = True
 
     @property
     def external_cio_only(self) -> bool:
@@ -303,6 +306,12 @@ def get_trading_policy() -> TradingPolicy:
     if not (5.0 <= max_stag_min <= 240.0):
         raise PolicyError("max_stagnation_minutes must be within 5..240")
 
+    mc_max_neg_ev = float(risk.get("mc_max_negative_ev_inr", 150.0))
+    mc_max_neg_frac = float(risk.get("mc_max_negative_ev_risk_frac", 0.15))
+    if mc_max_neg_ev < 0.0 or not (0.0 <= mc_max_neg_frac <= 1.0):
+        raise PolicyError("mc_max_negative_ev_inr must be >= 0 and risk frac in [0, 1]")
+    rangebound_block = str(risk.get("rangebound_pin_hard_block", True)).strip().lower() not in ("false", "0", "no", "off")
+
     return TradingPolicy(
         execution_mode="EXTERNAL_CIO_ONLY",
         authorized_decision_makers=authorized,
@@ -345,4 +354,7 @@ def get_trading_policy() -> TradingPolicy:
         low_premium_index_floor_inr=max(0.0, float(risk.get("low_premium_index_floor_inr", 25.0))),
         low_premium_stock_floor_inr=max(0.0, float(risk.get("low_premium_stock_floor_inr", 30.0))),
         max_stagnation_minutes=max_stag_min,
+        mc_max_negative_ev_inr=mc_max_neg_ev,
+        mc_max_negative_ev_risk_frac=mc_max_neg_frac,
+        rangebound_pin_hard_block=rangebound_block,
     )

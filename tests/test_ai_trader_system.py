@@ -3372,3 +3372,109 @@ def test_single_stock_scan_and_inspect_roll_to_next_expiry_under_e4_ban(
     assert rej_dec["status"] == "REJECTED" and "PHYSICAL_DELIVERY_BAN" in rej_dec["reason"]
     ok_jan = _authorize(cockpit, "RELIANCE", "CE", "RELIANCE27JAN1300CE", lots=1, stop_loss_option=34.0, now_ist=t1_dt)
     assert ok_jan["status"] == "OPENED_TRADE", ok_jan
+
+
+def test_regime_d_rangebound_and_mc_ev_floor_gates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Midday flat-Generals/neutral-AD chop triggers RANGEBOUND_STAND_ASIDE; EV worse than floor rejects."""
+    import json as _json
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 28, 13, 14, tzinfo=IST)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt)
+    cockpit._mc_engine = None
+    cockpit._mc_engine_attempted = True
+    cockpit.feed.spot_ltps["NIFTY"] = 25315.0
+    cockpit.feed.contract_quotes["NIFTY26DEC25300CE"] = {"bid": 98.4, "ask": 98.6, "ltp": 98.5, "mark": 98.5}
+
+    # 1. Fresh briefing in Regime D chop (flat Generals +0.17%, AD 1.16, LONG_GAMMA_PINNING) blocks entry
+    (tmp_path / "cockpit_briefing.json").write_text(
+        _json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": 0.17},
+            "market_breadth": {"ad_ratio": 1.16},
+            "all_finalists": [{
+                "symbol": "NIFTY",
+                "vwap": 25290.0,
+                "gex_nuvama": {"gex_regime": "LONG_GAMMA_PINNING", "ivr_percentile": 20.0},
+                "technicals": {"efficiency_ratio": 0.08},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    rej_pin = _authorize(
+        cockpit, "NIFTY", "CE", "NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=82.0, spot_stop_loss=25285.0, now_ist=market_dt,
+    )
+    assert rej_pin["status"] == "REJECTED"
+    assert "RANGEBOUND_STAND_ASIDE" in rej_pin["reason"]
+
+    # 2. Even without LONG_GAMMA_PINNING, post-loss neutral-AD flat-Generals chop (#23 scenario) is blocked
+    cockpit.ledger.open_trade("NIFTY", "NIFTY26DEC25250PE", "PE", 61.8, 39.5, 92.0, 1, 75, entry_ts=market_dt.isoformat())
+    tid_loss = int(cockpit.ledger.get_open_trades()[0]["trade_id"])
+    cockpit.ledger.close_trade(tid_loss, 50.0, "TEST_LOSS", exit_ts=market_dt.isoformat())
+    (tmp_path / "cockpit_briefing.json").write_text(
+        _json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": 0.17},
+            "market_breadth": {"ad_ratio": 1.16},
+            "all_finalists": [{
+                "symbol": "NIFTY",
+                "vwap": 25290.0,
+                "gex_nuvama": {"gex_regime": "TRANSITIONAL_NEUTRAL", "ivr_percentile": 55.0},
+                "technicals": {"efficiency_ratio": 0.51},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    rej_post_loss = _authorize(
+        cockpit, "NIFTY", "CE", "NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=82.0, spot_stop_loss=25285.0, now_ist=market_dt,
+    )
+    assert rej_post_loss["status"] == "REJECTED"
+    assert "RANGEBOUND_STAND_ASIDE" in rej_post_loss["reason"]
+
+    # 3. Once broad expansion arrives (AD=1.60, Generals=+0.45%), Regime D clears and EV floor checks accurately
+    (tmp_path / "cockpit_briefing.json").write_text(
+        _json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": 0.45},
+            "market_breadth": {"ad_ratio": 1.60},
+            "all_finalists": [{"symbol": "NIFTY", "vwap": 25290.0}],
+        }),
+        encoding="utf-8",
+    )
+
+    class _EvSim:
+        class cfg:
+            eod_bar = 72
+        def __init__(self, ev_val: float) -> None:
+            self.ev_val = ev_val
+        def simulate(self, **_kw: Any) -> Dict[str, Any]:
+            return {
+                "expected_value_inr": self.ev_val,
+                "p_win_target": 0.25, "p_loss_hard_stop": 0.40,
+                "p_intrabar_wick_stop": 0.15, "cvar5_inr": -1200.0,
+                "profit_factor": 0.90, "gpu_execution_ms": 0.5,
+            }
+
+    # Risk = (98.6 - 82.0)*75 = Rs 1245 -> floor = -max(150, 0.15*1245) = -Rs 186.75
+    bad_sim = _EvSim(-280.0)
+    cockpit._mc_engine = bad_sim
+    cockpit._mc_engines = {75: bad_sim, 78: bad_sim}
+    rej_ev = _authorize(
+        cockpit, "NIFTY", "CE", "NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=82.0, spot_stop_loss=25285.0, now_ist=market_dt,
+    )
+    assert rej_ev["status"] == "REJECTED"
+    assert "SEVERELY_NEGATIVE_MONTE_CARLO_EV" in rej_ev["reason"]
+
+    ok_sim = _EvSim(-65.0)
+    cockpit._mc_engine = ok_sim
+    cockpit._mc_engines = {75: ok_sim, 78: ok_sim}
+    ok_ent = _authorize(
+        cockpit, "NIFTY", "CE", "NIFTY26DEC25300CE",
+        lots=1, stop_loss_option=82.0, spot_stop_loss=25285.0, now_ist=market_dt,
+    )
+    assert ok_ent["status"] == "OPENED_TRADE", ok_ent

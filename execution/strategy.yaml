@@ -87,6 +87,9 @@ position_sizing_and_risk:
   heuristic_flow_drift_enabled: false # Keep MC alpha_drift=0.0 until flow_predictor clears P0.4 (>=20 OOS days)
   low_premium_index_floor_inr: 25.0 # Index option floor for friction-drag warning/block
   low_premium_stock_floor_inr: 30.0 # Stock option floor for friction-drag warning/block
+  mc_max_negative_ev_inr: 150.0 # Reject entries worse than -max(150, max_risk * frac) rather than -75% of risk
+  mc_max_negative_ev_risk_frac: 0.15
+  rangebound_pin_hard_block: true # Enforce regime_d_rangebound_pin stand-aside when fresh briefing confirms pinned/post-loss chop
   daily_drawdown_hard_halt_pct: 0.125 # -₹2,500.00 daily halt on ₹20,000 budget
   weekly_drawdown_throttle_pct: 0.150
   monthly_drawdown_freeze_pct: 0.250

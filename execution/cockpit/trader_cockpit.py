@@ -59,7 +59,7 @@ from execution.analytics.greeks_gex import (  # noqa: E402
     compute_session_vrp,
     effective_dte_days,
 )
-from execution.core.regime_router import ivr_label, resolve_ivr_percentile  # noqa: E402
+from execution.core.regime_router import ivr_label, resolve_ivr_percentile, route_regime  # noqa: E402
 from execution.data.dhan_feed import DhanFeed, summarize_depth_20  # noqa: E402
 from execution.analytics.microstructure import compute_book_features  # noqa: E402
 from execution.data.live_kite_feed import INDEX_SPOT_MAP, LiveKiteFeed, LiveMarketSnapshot  # noqa: E402
@@ -1115,20 +1115,29 @@ class TraderCockpit:
         self._last_known_marks: Dict[int, Tuple[float, Optional[float]]] = {}
         self.now_fn = now_fn
 
-    def _marks_cache_path(self) -> Optional[Path]:
+    def _runtime_file_path(self, current_path: Optional[Path], default_name: str) -> Optional[Path]:
         default_rt = (EXECUTION_DIR / "runtime").resolve()
         try:
+            default_file = (default_rt / default_name).resolve()
+            if current_path is not None and Path(current_path).resolve() != default_file:
+                return Path(current_path)
             if RUNTIME_DIR.resolve() != default_rt:
-                return RUNTIME_DIR / "last_known_marks.json"
+                return RUNTIME_DIR / default_name
             raw_db = getattr(self.ledger, "db_path", None)
             if not raw_db or str(raw_db) == ":memory:":
                 return None
             db_p = Path(raw_db).resolve()
             if str(db_p).startswith(str(PROJECT_ROOT.resolve())):
-                return RUNTIME_DIR / "last_known_marks.json"
-            return db_p.parent / "last_known_marks.json"
+                return RUNTIME_DIR / default_name
+            return db_p.parent / default_name
         except Exception:
-            return RUNTIME_DIR / "last_known_marks.json"
+            return current_path if current_path is not None else (RUNTIME_DIR / default_name)
+
+    def _marks_cache_path(self) -> Optional[Path]:
+        return self._runtime_file_path(None, "last_known_marks.json")
+
+    def _briefing_cache_path(self) -> Optional[Path]:
+        return self._runtime_file_path(BRIEFING_CACHE_PATH, "cockpit_briefing.json")
 
     def _current_ist(self) -> Optional[datetime]:
         fn = getattr(self, "now_fn", None)
@@ -2770,6 +2779,76 @@ class TraderCockpit:
                 seen.add(u)
         return chosen
 
+    @staticmethod
+    def _assess_regime_d_rangebound(
+        briefing: Optional[Dict[str, Any]],
+        setup: Optional[Dict[str, Any]] = None,
+        *,
+        realized_today: float = 0.0,
+        max_age_s: float = 180.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Detects Regime D (flat Generals + neutral A/D + pinning GEX / post-loss / rotating ER chop) via regime_router."""
+        if not isinstance(briefing, dict) or not briefing:
+            return None
+        if max_age_s > 0.0:
+            try:
+                gen_ts = float(briefing.get("generated_ts") or 0.0)
+            except (TypeError, ValueError):
+                gen_ts = 0.0
+            if gen_ts <= 0.0 or not (0.0 <= (time.time() - gen_ts) <= max_age_s):
+                return None
+
+        b_gen = briefing.get("six_generals") if isinstance(briefing.get("six_generals"), dict) else {}
+        b_mb = briefing.get("market_breadth") if isinstance(briefing.get("market_breadth"), dict) else {}
+        if b_gen.get("weighted_avg_chg_pct") is None or b_mb.get("ad_ratio") is None:
+            return None
+        try:
+            gen_avg = float(b_gen["weighted_avg_chg_pct"])
+            ad_ratio = float(b_mb["ad_ratio"])
+        except (TypeError, ValueError):
+            return None
+
+        if not (abs(gen_avg) <= 0.25 and 0.80 <= ad_ratio <= 1.20):
+            return None
+
+        ref_setup = setup if isinstance(setup, dict) else {}
+        gex_box = ref_setup.get("gex_nuvama") if isinstance(ref_setup.get("gex_nuvama"), dict) else {}
+        tech_box = ref_setup.get("technicals") if isinstance(ref_setup.get("technicals"), dict) else {}
+        gex_regime = str(gex_box.get("gex_regime") or "").upper()
+        ivr_raw = gex_box.get("ivr_percentile")
+        try:
+            ivr_val = float(ivr_raw) if ivr_raw is not None else None
+        except (TypeError, ValueError):
+            ivr_val = None
+        try:
+            er_val = float(tech_box["efficiency_ratio"]) if tech_box.get("efficiency_ratio") is not None else None
+        except (TypeError, ValueError):
+            er_val = None
+
+        triggers: List[str] = []
+        if gex_regime == "LONG_GAMMA_PINNING":
+            triggers.append("long_gamma_pinning")
+        if float(realized_today) < 0.0:
+            triggers.append(f"post_loss_chop(realized=₹{float(realized_today):.2f})")
+        if 0.85 <= ad_ratio <= 1.15 and er_val is not None and er_val < 0.25:
+            triggers.append(f"rotating_er({er_val:.3f}<0.25)")
+        if not triggers:
+            return None
+
+        routed = route_regime("D_RANGEBOUND_PIN", ivr_percentile=ivr_val)
+        return {
+            **routed,
+            "gen_weighted_avg_chg_pct": round(gen_avg, 2),
+            "ad_ratio": round(ad_ratio, 2),
+            "gex_regime": gex_regime or None,
+            "efficiency_ratio": er_val,
+            "triggers": triggers,
+            "detail": (
+                f"Generals={gen_avg:+.2f}% in [-0.25,+0.25], AD={ad_ratio:.2f} in [0.80,1.20], "
+                f"triggers={','.join(triggers)}"
+            ),
+        }
+
     def build_briefing(
         self,
         top_n: int = 8,
@@ -2786,8 +2865,9 @@ class TraderCockpit:
         4. NSE is never polled here unless `allow_live_auction=True`: this rebuild is a
            background heartbeat, and the official auction book has no intraday substitute.
         """
+        briefing_cache_p = self._briefing_cache_path()
         if not force_refresh:
-            cached = _read_json_safe(BRIEFING_CACHE_PATH)
+            cached = _read_json_safe(briefing_cache_p) if briefing_cache_p is not None else None
             if cached:
                 age = time.time() - float(cached.get("generated_ts") or 0.0)
                 if 0.0 <= age <= max_cache_age_s:
@@ -3066,6 +3146,32 @@ class TraderCockpit:
         if not top_turnover and moves:
             top_turnover = sorted(moves, key=lambda x: float(x.get("turnover_cr") or 0.0), reverse=True)[:5]
 
+        gen_block = {
+            "regime": gen_regime,
+            "weighted_avg_chg_pct": gen_weighted_avg,
+            "delta_5m_pct": flow_acc.get("gen_delta_5m"),
+            "delta_15m_pct": flow_acc.get("gen_delta_15m"),
+            "turning": flow_acc.get("gen_turning"),
+            "above_vwap_count": f"{gen_above_vwap}/{len(gen_details)}",
+            "generals": gen_details,
+        }
+        breadth_block = {
+            "status": breadth.get("status"),
+            "advances": breadth.get("advances", 0),
+            "declines": breadth.get("declines", 0),
+            "ad_ratio": breadth.get("ad_ratio", 1.0),
+            "ad_delta_5m": flow_acc.get("ad_delta_5m"),
+            "ad_delta_15m": flow_acc.get("ad_delta_15m"),
+            "scanned_count": len(breadth.get("stock_moves") or []),
+        }
+        idx_ref_setup = next((s for s in setups if s.get("symbol") == "NIFTY"), setups[0] if setups else {})
+        regime_route = self._assess_regime_d_rangebound(
+            {"six_generals": gen_block, "market_breadth": breadth_block},
+            idx_ref_setup,
+            realized_today=float(portfolio.get("today_realized_pnl_inr", 0.0) or 0.0),
+            max_age_s=0.0,
+        )
+
         briefing = {
             "status": "OK",
             "cache_hit": False,
@@ -3097,24 +3203,9 @@ class TraderCockpit:
                 "recent_scanner_bursts": recent_bursts,
                 "recent_zmq_alerts": recent_zmq,
             },
-            "market_breadth": {
-                "status": breadth.get("status"),
-                "advances": breadth.get("advances", 0),
-                "declines": breadth.get("declines", 0),
-                "ad_ratio": breadth.get("ad_ratio", 1.0),
-                "ad_delta_5m": flow_acc.get("ad_delta_5m"),
-                "ad_delta_15m": flow_acc.get("ad_delta_15m"),
-                "scanned_count": len(breadth.get("stock_moves") or []),
-            },
-            "six_generals": {
-                "regime": gen_regime,
-                "weighted_avg_chg_pct": gen_weighted_avg,
-                "delta_5m_pct": flow_acc.get("gen_delta_5m"),
-                "delta_15m_pct": flow_acc.get("gen_delta_15m"),
-                "turning": flow_acc.get("gen_turning"),
-                "above_vwap_count": f"{gen_above_vwap}/{len(gen_details)}",
-                "generals": gen_details,
-            },
+            "market_breadth": breadth_block,
+            "six_generals": gen_block,
+            "regime_route": regime_route,
             "money_flowing_now": {
                 "flowing_in": flowing_in_now,
                 "flowing_out": flowing_out_now,
@@ -3138,7 +3229,8 @@ class TraderCockpit:
             },
         }
         briefing["formatted_text"] = self._format_briefing(briefing)
-        _atomic_write_json(BRIEFING_CACHE_PATH, briefing)
+        if briefing_cache_p is not None:
+            _atomic_write_json(briefing_cache_p, briefing)
         return briefing
 
     # ------------------------------------------------------------------
@@ -3217,7 +3309,8 @@ class TraderCockpit:
             dhan_meta: Optional[Dict[str, Any]] = None
             depth_20: Optional[Dict[str, Any]] = stream_d20
             data_source = "kite"
-            cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+            inspect_briefing_p = self._briefing_cache_path()
+            cached_b = (_read_json_safe(inspect_briefing_p) if inspect_briefing_p is not None else None) or {}
             b_gen = cached_b.get("six_generals") or {}
             b_mb = cached_b.get("market_breadth") or {}
             b_dm = cached_b.get("telemetry_macro") or {}
@@ -3899,7 +3992,8 @@ class TraderCockpit:
             except Exception:
                 pass
 
-        cached_b_pre = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+        briefing_p = self._briefing_cache_path()
+        cached_b_pre = (_read_json_safe(briefing_p) if briefing_p is not None else None) or {}
         cached_setup_pre = next(
             (
                 s for s in (cached_b_pre.get("all_finalists") or [])
@@ -3909,6 +4003,40 @@ class TraderCockpit:
         )
         if vwap_val == real_spot and float(cached_setup_pre.get("vwap") or 0.0) > 0.0:
             vwap_val = float(cached_setup_pre["vwap"])
+
+        if bool(getattr(self.policy, "rangebound_pin_hard_block", True)):
+            reg_ref_setup = cached_setup_pre or next(
+                (
+                    s for s in (cached_b_pre.get("all_finalists") or [])
+                    if isinstance(s, dict) and str(s.get("symbol") or "").upper() == "NIFTY"
+                ),
+                {},
+            )
+            regime_d = self._assess_regime_d_rangebound(
+                cached_b_pre,
+                reg_ref_setup,
+                realized_today=realized_today,
+                max_age_s=180.0,
+            )
+            if regime_d and regime_d.get("stand_aside"):
+                r_detail = str(regime_d.get("detail") or "Regime D rangebound chop")
+                try:
+                    self.ledger.log_cio_decision(
+                        action="STAND_ASIDE",
+                        underlying=sym,
+                        contract=long_tsym,
+                        regime=clock.get("expiry_regime"),
+                        reasoning=f"RANGEBOUND_STAND_ASIDE:{r_detail}",
+                        context={"reason_code": "RANGEBOUND_STAND_ASIDE", "regime_route": regime_d},
+                    )
+                except Exception:
+                    pass
+                return {
+                    "status": "REJECTED",
+                    "reason": f"RANGEBOUND_STAND_ASIDE:{r_detail}",
+                    "reason_code": "RANGEBOUND_STAND_ASIDE",
+                    "regime_route": regime_d,
+                }
 
         # 6c. A stop that sits inside the option's own one-sigma 15-minute swing is a guaranteed
         # noise stop regardless of thesis quality. Delta+Gamma converts a one-sigma spot move into
@@ -4031,11 +4159,18 @@ class TraderCockpit:
                     "profit_factor": round(float(mc_res["profit_factor"]), 3),
                     "gpu_execution_ms": round(float(mc_res["gpu_execution_ms"]), 2),
                 }
-                # Catastrophic negative EV circuit breaker (e.g. EV worse than -75% of max risk)
-                if float(mc_res["expected_value_inr"]) < -max(500.0, max_risk * 0.75):
+                # Negative EV circuit breaker governed by strategy.yaml (defaults: max(150, 15% of max_risk))
+                ev_floor_inr = max(
+                    float(getattr(self.policy, "mc_max_negative_ev_inr", 150.0)),
+                    max_risk * float(getattr(self.policy, "mc_max_negative_ev_risk_frac", 0.15)),
+                )
+                if float(mc_res["expected_value_inr"]) < -ev_floor_inr:
                     return {
                         "status": "REJECTED",
-                        "reason": f"SEVERELY_NEGATIVE_MONTE_CARLO_EV:{mc_res['expected_value_inr']:.2f}_INR (P_Wick_Stop: {mc_res['p_intrabar_wick_stop']*100:.1f}%)",
+                        "reason": (
+                            f"SEVERELY_NEGATIVE_MONTE_CARLO_EV:{mc_res['expected_value_inr']:.2f}_INR"
+                            f"<-₹{ev_floor_inr:.2f} (P_Wick_Stop: {mc_res['p_intrabar_wick_stop']*100:.1f}%)"
+                        ),
                         "monte_carlo": mc_eval,
                     }
             except Exception:
@@ -4081,7 +4216,7 @@ class TraderCockpit:
             if result.get("trade_id") and hasattr(self.ledger, "set_entry_context"):
                 try:
                     dp = self.telemetry_engine.read_pulse()
-                    cached_b = _read_json_safe(BRIEFING_CACHE_PATH) or {}
+                    cached_b = cached_b_pre
                     b_dm = cached_b.get("telemetry_macro") or {}
                     exp_mv_pct = (
                         round(float(iv_now) * math.sqrt(max(0.02, float(dte)) / 365.0) * 100.0, 2)
@@ -4563,6 +4698,9 @@ class TraderCockpit:
             lines.append(
                 f"6 Generals (~42% NIFTY): {gen.get('regime')} ({gen.get('weighted_avg_chg_pct', 0.0):+0.2f}% | VWAP: {gen.get('above_vwap_count')}{d15_s})"
             )
+        rr = b.get("regime_route") or {}
+        if isinstance(rr, dict) and rr.get("stand_aside"):
+            lines.append(f"RegimeGate: {rr.get('reason_code')} ({rr.get('detail')})")
         mfn = b.get("money_flowing_now") or {}
         if mfn.get("flowing_in") or mfn.get("flowing_out"):
             in_s = ", ".join(f"{x['sector']}({(x.get('delta_15m_pct') if x.get('delta_15m_pct') is not None else x.get('delta_5m_pct')):+.2f}%)" for x in (mfn.get("flowing_in") or []))

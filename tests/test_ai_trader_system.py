@@ -1136,10 +1136,16 @@ def test_atr_microstructure_and_graduated_trailing_guards(
 
     # Trailing inside safe ATR + graduated window succeeds
     safe_sl = tg["safe_max_trail_sl"]
+    assert tg["safe_max_spot_sl"] == pytest.approx(25860.0 - 0.75 * 45.0, abs=0.05)
     r_safe = cockpit.manage_position(tid, "TRAIL_SL", new_sl=safe_sl, new_spot_sl=25810.0, reason="Trail risk safely")
     assert r_safe["status"] == "SL_UPDATED"
     assert r_safe["new_sl"] == safe_sl
     assert r_safe["new_spot_sl"] == 25810.0
+
+    # Choking Spot SL inside 0.75x 15m ATR before +15% profit unlocks is blocked (#24 MFSL prevention)
+    r_spot_choke = cockpit.manage_position(tid, "TRAIL_SL", new_spot_sl=25840.0, reason="Premature tight spot SL")
+    assert r_spot_choke["status"] == "REJECTED"
+    assert "ATR_CHANDELIER_VETO" in r_spot_choke["reason"]
 
     # Loosening Spot SL is rejected; spot SL >= live spot is rejected
     assert "INVALID_SPOT_SL" in cockpit.manage_position(tid, "TRAIL_SL", new_spot_sl=25800.0, reason="Loosen")["reason"]

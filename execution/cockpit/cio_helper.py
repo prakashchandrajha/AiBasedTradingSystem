@@ -357,7 +357,7 @@ def _format_pulse_text(rep: Dict[str, Any]) -> str:
             f"  Px: entry=₹{t['entry_price']} mark(bid)=₹{t['live_mark']} PnL=₹{t['unrealized_pnl_inr']:+.2f} ({t['unrealized_pct']:+.2f}%) | SL=₹{t['stop_loss']} Target=₹{t['target']} | Spot={t.get('live_spot')} SpotSL={t.get('spot_stop_loss')}"
         )
         lines.append(
-            f"  TrailCtx: ATR15m={tg.get('atr_15m')} Δ={tg.get('delta_eff')} Spread=₹{tg.get('spread_width')} Cushion=₹{tg.get('atr_cushion')} | BE_Unlocked={tg.get('breakeven_unlocked')} (need>=₹{tg.get('required_breakeven_mark')}) Avoid={tg.get('entry_avoid_band')} | SafeMaxSL={tg.get('safe_max_trail_sl')} ChandSL={tg.get('chandelier_max_sl')} Step50={tg.get('max_trail_step')}"
+            f"  TrailCtx: ATR15m={tg.get('atr_15m')} Δ={tg.get('delta_eff')} Spread=₹{tg.get('spread_width')} Cushion=₹{tg.get('atr_cushion')} | BE_Unlocked={tg.get('breakeven_unlocked')} (need>=₹{tg.get('required_breakeven_mark')}) Avoid={tg.get('entry_avoid_band')} | SafeMaxSL={tg.get('safe_max_trail_sl')} SafeSpotSL={tg.get('safe_max_spot_sl')} ChandSL={tg.get('chandelier_max_sl')} Step50={tg.get('max_trail_step')}"
         )
         lines.append(
             f"  Structure: VWAP={ss.get('vwap')} E9/20/40={ss.get('ema_9')}/{ss.get('ema_20')}/{ss.get('ema_40')} Zvw={ss.get('z_vwap')} L1Imb={ss.get('spot_l1_imb')} | PutW={ss.get('put_wall')}({ss.get('put_headroom_atr')}ATR) CallW={ss.get('call_wall')}({ss.get('call_headroom_atr')}ATR) | CE={ss.get('ce_state')} PE={ss.get('pe_state')} | GEX={ss.get('gex_regime')}"

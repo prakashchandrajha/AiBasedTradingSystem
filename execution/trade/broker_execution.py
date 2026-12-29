@@ -506,6 +506,14 @@ class BaseExecutionBroker(ABC):
             if current_sl < cand < mark:
                 safe_max_trail_sl = cand
 
+        is_ce_ctx = "PE" not in str(trade.get("direction") or "CE").upper()
+        spot_atr_floor = round(0.75 * atr_15m, 2) if atr_15m > 0 else 0.0
+        safe_max_spot_sl: Optional[float] = None
+        if spot_px > 0 and spot_atr_floor > 0:
+            raw_spot_safe = (spot_px - spot_atr_floor) if is_ce_ctx else (spot_px + spot_atr_floor)
+            if raw_spot_safe > 0:
+                safe_max_spot_sl = round(raw_spot_safe, 2)
+
         return {
             "spot_price": spot_px,
             "atr_15m": atr_15m,
@@ -523,6 +531,8 @@ class BaseExecutionBroker(ABC):
             "max_trail_step": max_trail_step,
             "chandelier_max_sl": chandelier_max_sl,
             "safe_max_trail_sl": safe_max_trail_sl,
+            "spot_atr_floor": spot_atr_floor,
+            "safe_max_spot_sl": safe_max_spot_sl,
             "breakeven_unlocked": breakeven_unlocked,
             "required_breakeven_mark": round_nse_tick(entry_px + atr_cushion) if entry_px > 0 else None,
         }
@@ -566,6 +576,22 @@ class BaseExecutionBroker(ABC):
                     return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: CE spot SL ₹{s_new:.2f} <= current ₹{s_old:.2f} (must tighten upward)"}
                 if (not is_ce) and s_new >= s_old:
                     return {"status": "REJECTED", "reason": f"INVALID_SPOT_SL: PE spot SL ₹{s_new:.2f} >= current ₹{s_old:.2f} (must tighten downward)"}
+            # Guard spot SL against choking inside 0.75x 15m spot noise before +15% / ATR-cushion unlock (#24 MFSL prevention).
+            spot_floor = float(ctx.get("spot_atr_floor") or 0.0)
+            profit_unlocked = bool(ctx.get("breakeven_unlocked") or (entry_px > 0 and mark >= entry_px * 1.15))
+            if (not force_override) and (not profit_unlocked) and spot_px > 0 and spot_floor > 0:
+                spot_gap = abs(spot_px - s_new)
+                if spot_gap < (spot_floor - 0.025):
+                    safe_spot = ctx.get("safe_max_spot_sl")
+                    spot_hint = f" Safe max spot SL right now is ₹{safe_spot:.2f}." if safe_spot is not None else ""
+                    return {
+                        "status": "REJECTED",
+                        "reason": (
+                            f"ATR_CHANDELIER_VETO: Spot SL gap (₹{spot_gap:.2f}) is inside "
+                            f"0.75× 15m Spot ATR noise floor (₹{spot_floor:.2f}; 15m_ATR={ctx['atr_15m']:.2f}).{spot_hint}"
+                        ),
+                        "trail_context": ctx,
+                    }
 
         if new_sl is not None:
             sl_req = float(new_sl)

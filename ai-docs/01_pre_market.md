@@ -43,7 +43,7 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
    - Clear stale triggers: `list_triggers()` -> `cancel_trigger(trigger_id="...")`.
 3. **Project Intel (`09:00–09:14 IST`):**
    - `get_morning_prep(force_refresh_nse=True)` (Telemetry macro/VIX, Varuma gap/delivery pool, NSE open bell, Dhan news).
-   - `query_screener(mode="screen")` (refreshes cache via `:8776` so Screener is fresh today).
+   - `query_screener(mode="screen")` (filters pre-warmed F&O cache in Python, or pulls custom Chrome query if `:8776` extension is logged in) and `query_screener(mode="company", symbol="<SYM>")` (fetches live Screener HTML ratios/pledges/filings + RSS news directly in Python without Chrome).
    - `nse_query(tool_name="cm_get_open_bell")` and `nse_query(tool_name="cm_get_live_indices")`.
 4. **External Web & Obscura Sweep (`08:30–09:14 IST`):**
    - `obscura`: `browser_navigate` → `browser_wait_for(selector="body")` → `browser_markdown(max_chars=4000)` on `https://web.stockedge.com/results`, `https://web.stockedge.com/deals`, `https://trendlyne.com/markets-today/`, and `https://trendlyne.com/macro-data/fii-dii/latest/cash-pastmonth/`, then `browser_close()`.
@@ -66,7 +66,7 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 1. **Macro (`telemetry`):** Check `macro_regime`, `india_vix` (viable `10.5 – 28.0`), `daily_regime`, and `open_symbols` (never duplicate).
 2. **Varuma (`varuma`):** Check `bullish_hopper_pool`, `bearish_hopper_pool`, and `candidates` (prefer T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%`; skip gaps `> 3.5%` exhaustion).
 3. **NSE (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers` (auction call caches `90s`; pass `force_refresh_nse=True` once here).
-4. **Screener (`query_screener`) & Dhan News:** Skip `risk_bucket == "BLOCKED"` (Screener.in CMP & filings lag `5–15 min` intraday and `>24h` stale cache entries must never drive live timing) and note overnight Dhan `newsheadline`.
+4. **Screener (`query_screener`) & Dhan News:** Skip `risk_bucket == "BLOCKED"` (`build_morning_prep` and `query_screener(mode="company")` fetch Screener HTML ratios/pledges/filings directly in Python and fuse real-time ET/LiveMint RSS news ahead of Screener's `5–15 min` filing lag); never trust stale `>24h` entries. Note overnight Dhan `newsheadline`.
 5. **External Intel Summary:** Log GIFT Nifty gap, 5-day FII/DII Cash & Index Fut/Opt Net, StockEdge `/results` + `/deals`, `12:00–15:30` & `19:00–20:30` RED events, global cues, and Reg-30 filings in today's journal with `HH:MM IST`. If `niftyIVR` is `STALE`, run `./run_trader.sh dhan-iv-backfill`.
 
 ---

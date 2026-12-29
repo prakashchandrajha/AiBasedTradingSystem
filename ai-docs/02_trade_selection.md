@@ -42,7 +42,7 @@ Either an accepted entry/trigger (`authorize_entry` / `arm_trigger` with thesis 
 
 1. **Scan market & tradability:** Call `get_compact_radar(force_refresh=True)` (or `./run_trader.sh radar`). Check `RegimeGate` (`RANGEBOUND_STAND_ASIDE`), `eight_generals`, `AD`, `FlowNow` (`d5`/`d15`), Dhan `OFI`, and rolled next-expiry stocks under `E4_BAN`.
 2. **Confirm symbol catalyst:** Run `nse_query(tool_name="cm_get_live_gainers")` / `nse_query(tool_name="cm_get_live_indices")`, `query_screener(mode="company", symbol="<SYM>")` (on stocks), and a quick `search_web` on why the shortlisted sector/name is moving now and where money flows next.
-3. **Audit risk, wall room & EV:** Call `inspect_symbol(symbol="<SYM>", query_screener_live=False, query_nse_mcp=True)` (pass `query_screener_live=True` on stocks to pull live Screener flags) + `audit_sl_sizing(symbol="<SYM>", direction="CE"|"PE", spot_sl=<LEVEL>, strike=<STRIKE>, lots=1)` (`RecSL <= ₹1,650`, `ScalpTgt` net ₹ inside `85%` wall room, spread `<= 2.5%`, `>= 3` evidence pillars, CUDA MC EV).
+3. **Audit risk, wall room & EV:** Call `inspect_symbol(symbol="<SYM>", query_screener_live=False, query_nse_mcp=True)` (live feeds auto-enrich missing/stale Screener ratios & breaking RSS news directly in Python without Chrome waits; pass `query_screener_live=True` to force re-fetch) + `audit_sl_sizing(symbol="<SYM>", direction="CE"|"PE", spot_sl=<LEVEL>, strike=<STRIKE>, lots=1)` (`RecSL <= ₹1,650`, `ScalpTgt` net ₹ inside `85%` wall room, spread `<= 2.5%`, `>= 3` evidence pillars, CUDA MC EV).
 4. **Execute or skip:** Arm `arm_trigger(...)` (`confirm_polls >= 2`, `max_2m_rank <= 0.85`) at the pivot/retest — or `authorize_entry(...)` on confirmed breakouts — **attaching `arm_target_exit=True` (`target_option=<ScalpTgt>`, optional `exit_giveback_activate_inr >= +18%`)**, OR call `log_stand_aside(symbol="<SYM>", reason="...")`.
 
 Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `get_briefing()` (~196 KB JSON). Verify freshness, then evaluate flow:
@@ -101,14 +101,14 @@ A missing/stale data source (`pulse_fresh == false`, `screener.is_stale == true`
 1. **Coiled EMA (`coiled_ema` / `technicals`):** Check `ribbon_spread_atr <= 0.35`, `ER >= 0.25`, `spot_l1_imb`, and **ATR-based `Z_VWAP <= 1.20`** explicitly (do not confuse with σ-unit `z_vwap`). Or use a clean `FLOW_BREAKOUT` (`vwap_aligned == true`, `ER >= 0.25`, aligned fan slopes).
 2. **Sensibull OI Surface (`sensibull`):** Check `call_headroom_atr` / `put_headroom_atr` (prefer `>= 1.8`, minimum `0.80`). Treat `change_oi` cautiously if `preflight` warned session OI baseline was missing.
 3. **GEX Regime (`gex_nuvama`):** `SHORT_GAMMA_VOLATILITY` favors breakouts; `LONG_GAMMA_PINNING` near `max_pain` favors stand-aside; `TRANSITIONAL_NEUTRAL` needs strong spot/Generals alignment. Prefer `rv_iv_ratio > 1.0`.
-4. **Contract & Liquidity (`contracts`):** Entry pays `ask`, mark-to-market uses `bid` (instant `-spread - friction` drag). Ensure target `>= 3× hurdle_3x_pts` (and on 4-order spreads keep fees <= ~3% of debit).
+4. **Contract & Liquidity (`contracts`):** Entry pays `ask`, mark-to-market uses `bid` (instant `-spread - friction` drag). Ensure target `>= 3× hurdle_3x_pts` (and on 4-order spreads keep fees <= ~3% of debit). Selector prioritizes healthy-premium contracts (`>= ₹25` index / `>= ₹30` stock) ahead of cheap `[LowPrem]` options (avoid `< ₹25` options unless no liquid contract fits).
 5. **CUDA Monte Carlo (`monte_carlo` — test at your actual levels):**
-   - `inspect_symbol` screens using a fixed proxy (`+35% / -18%`), so treat a negative proxy EV as a screening cue — re-audit with your **actual** structural `RecSL` and wall-aware `ScalpTgt` via `audit_sl_sizing(...)`.
+   - `inspect_symbol` now runs CUDA Monte Carlo directly at `ScalpTgt` + structural SL risk; re-audit any custom levels via `audit_sl_sizing(...)`.
    - `authorize_entry` checks MC at your exact `target_option` / `stop_loss_option` and rejects if:
      - EV `< -max(₹150, 15% × max_risk)` (`SEVERELY_NEGATIVE_MONTE_CARLO_EV`; vertical spreads skip MC EV check).
      - Open stops + new risk exceed `₹2,500` daily limit (`BOOK_RISK_CAP_EXCEEDED` — trail an open trade or shrink size, never shrink the stop artificially).
-     - Single-leg stop is `< 0.5σ` of 15m option noise (`STOP_INSIDE_OPTION_NOISE` — use a wider structural stop or pick a strike that fits risk).
-     - Live Regime D chop (`RANGEBOUND_STAND_ASIDE`).
+     - Single-leg stop is `< 0.5σ` of 15m option noise (`STOP_INSIDE_OPTION_NOISE`) OR `spot_stop_loss` is `< 0.65 × 15m` Spot ATR (`STOP_INSIDE_SPOT_NOISE` — use a wider structural stop or pick a strike that fits risk).
+     - Live Regime D chop (`RANGEBOUND_STAND_ASIDE`) or weak counter-trend stock (`COUNTER_TREND_STOCK_VETO`).
    - **CIO bar (two valid payoff regimes — never violate hard vetoes):**
      - **Runner / Trend Target (`>= 2.2 × risk`):** require `expected_value_inr > 0`, `>= round-trip friction`, and `p_win_target >= 15%`.
      - **Intraday Momentum Scalp (`₹1,000–₹2,000` / `>= 1.25 × risk` and `>= 3× hurdle_3x_pts`):** (1) all hard vetoes pass, (2) Generals + sector flow + `ER >= 0.25` (or `COILED_READY`) + `Sensibull`/`GEX` align, (3) `authorize_entry` passes its MC gate (`EV >= -max(₹150, 15% × risk)`), and (4) attach `arm_target_exit=True` at `ScalpTgt` or manage via `manage_position` instead of holding for `+40%`.

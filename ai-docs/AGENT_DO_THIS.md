@@ -68,7 +68,7 @@ tab is gated, **say so and use the free fallback** — never guess.
 community ideas, and 2-minute news scrolling *while holding an open trade* (causes panic exits).
 
 ### Exact copy-paste calls (zero schema lookup)
-- **Screener (`query_screener`):** `query_screener(mode="screen")` (refreshes cache via `:8776`) · `query_screener(mode="company", symbol="<SYM>")` (live risks/pledge/earnings) · `query_screener(mode="cached")`
+- **Screener (`query_screener`):** `query_screener(mode="company", symbol="<SYM>")` (fetches Screener HTML ratios/pledges/filings + real-time ET/LiveMint RSS news directly in Python without Chrome) · `query_screener(mode="screen")` (ranks cached F&O companies locally in Python, or Chrome `:8776` if logged in) · `query_screener(mode="cached")`
 - **Obscura (`obscura` MCP — StockEdge & Trendlyne):** `browser_navigate(url=...)` → `browser_wait_for(selector="body")` → `browser_markdown(max_chars=4000)` → `browser_close()`
 - **NSE MCP (`nse_query`):** `nse_query(tool_name="cm_get_live_gainers")` · `nse_query(tool_name="cm_get_live_indices")` · `nse_query(tool_name="nse_get_market_movers")` · `nse_query(tool_name="get_market_mood")` · `nse_query(tool_name="cm_get_open_bell")`
 - **Global Macro (`yfinance`):** `python3 -c 'import yfinance as yf; [print(s, round(yf.Ticker(s).history(period="2d")["Close"].iloc[-1], 3)) for s in ["^TNX","DX-Y.NYB","BZ=F","INR=X","ES=F","NQ=F","^N225","^HSI"]]'`
@@ -76,12 +76,12 @@ community ideas, and 2-minute news scrolling *while holding an open trade* (caus
 
 ## 3. How to make the call (separate diagnosis from timing)
 
-**Lag reality:** Kite 5m bars cache **`60s`**, NSE sectors cache **`60–120s`**, Dhan L2 depth20 is a one-shot snapshot (`1.5s`), and Trendlyne is explicitly `1m` NSE-delayed — plus LLM thinking adds `10–30s` (`30–90s` total). **Never use `get_compact_radar()` or web dashboards to market-chase an already-moving bar.** Use them for *side & instrument*, and use `arm_trigger()` for *timing*.
+**Lag reality:** Kite 5m bars refresh automatically across 5m candle closes and overlay live spot ticks onto the forming bar, NSE sector movers query concurrently (`60–120s` cache), Dhan L2 depth20 is a one-shot snapshot (`1.5s`), and Trendlyne is explicitly `1m` NSE-delayed — plus LLM thinking adds `10–30s`. **Never use `get_compact_radar()` or web dashboards to market-chase an already-moving bar.** Use them for *side & instrument*, and use `arm_trigger()` for *timing*.
 
 1. `get_state_card()` (or `get_session_context()`) — phase doc, forbidden actions, venue/broker match, open book, alerts, freshness (`ofi_status`, `iv_last_date`).
 2. `get_compact_radar()` — sector heatmap, breadth, generals, `FlowNow`/`d5`/`d15`, Dhan `OFI`, Pro movers.
    This is the numbers half of the answer. **Never skip Steps 3–4 just because the radar already looks busy.**
-3. `nse_query` + `query_screener` — official NSE sector movers, live gainers/volume (`cm_get_live_gainers`), and today's live Screener fundamentals/catalysts (`query_screener(mode="screen")` or `mode="company"`). Screener CMP/filings lag `5–15 min` intraday (fundamental/risk filter only, never live timing), and never trust stale `>24h` cached entries without refreshing today.
+3. `nse_query` + `query_screener` — official NSE sector movers, live gainers/volume (`cm_get_live_gainers`), and Screener fundamentals/pledges/announcements + real-time RSS headlines directly in Python (`query_screener(mode="company", symbol=...)`, NO Chrome hang). Screener's own portal announcements lag `5–15 min` intraday (so ET/Mint RSS + Dhan + `nse_query` cover real-time catalysts).
 4. `Obscura` + Web/feed check (**mandatory before first entry even on mid-day starts**) — Trendlyne (`/markets-today/` + FII/DII), StockEdge `/results`+`/deals` (`obscura`), `yfinance` macro, Forex Factory JSON RED folders, and NSE filings RSS. Record source name and `HH:MM IST` in the journal; re-check when a sector spike or stock catalyst breaks.
 5. **On `E4_BAN` days (stock F&O `<= 4` trading days to front expiry):** `authorize_entry` blocks front-month banned stock contracts, while `get_briefing` / `get_compact_radar` / `inspect_symbol` automatically roll single-stock scans to the next non-banned expiry when liquid quotes exist. Check **both** rolled next-month sector leaders (`spread <= 1.5%`, `ScalpTgt` feasible, risk `<= ₹1,650`) **and** `NIFTY` (#1) / `BANKNIFTY` (#2) when indices pin in chop. BSE `SENSEX` is not in the book (`NSE-only`).
 6. Answer in one line each:

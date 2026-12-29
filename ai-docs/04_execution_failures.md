@@ -54,6 +54,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `CORRUPT_RECONCILIATION_FILE` | The reconciliation latch is unreadable. | Treat as latched: no entries; reconcile with the broker. |
 | `CORRUPT_SAFE_MODE_CLEAR_FILE` | The clear record is unreadable. | Fail closed: charge the full cooldown. |
 | `CORRUPT_SAFE_MODE_FILE` | The SAFE MODE latch is unreadable. | Treat as latched; a human inspects and clears. |
+| `COUNTER_TREND_STOCK_VETO` | Single-stock entry fought opposing broad `AD` breadth / `8 Generals` / futures flow with `MC EV <= ₹0`, fresh Screener `ELEVATED_RISK`+, or extreme 3-way macro headwind. | Stand aside on counter-trend stock; wait for market breadth alignment or an A+ `LOW_RISK` positive-EV catalyst. |
 | `CROWDED_WITHOUT_WALL` | Position is crowded but no wall to trade against. | Stand aside; no entry without a wall. |
 | `DAILY_DRAWDOWN_HARD_HALT` | Combined realised + unrealised PnL hit the daily loss limit. | Stand aside for the day; no new entry, exits only. |
 | `DHAN_FNO_SEGMENT_INACTIVE` | Dhan `/v2/profile` activeSegment does not include Derivatives (`D`). | Activate F&O on Dhan or switch back to PAPER; fail closed. |

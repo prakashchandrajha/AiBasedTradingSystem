@@ -3641,6 +3641,130 @@ def test_regime_d_rangebound_and_mc_ev_floor_gates(
     assert ok_ent["status"] == "OPENED_TRADE", ok_ent
 
 
+def test_counter_trend_stock_veto_blocks_weak_headwind_and_allows_a_plus_catalyst(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Blocks #24 MFSL-style counter-trend single-stock entries while allowing positive-EV LOW_RISK catalysts."""
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 29, 10, 22, tzinfo=IST)
+    pol = dataclasses.replace(
+        get_trading_policy(),
+        demat_budget_inr=25000.0,
+        max_position_deployment_inr=25000.0,
+        max_single_trade_risk_inr=2500.0,
+    )
+    cockpit = _make_test_cockpit(tmp_path, now_dt=market_dt, policy=pol)
+    cockpit.feed.spot_ltps["RELIANCE"] = 1300.0
+    cockpit.feed.contract_quotes["RELIANCE27JAN1300CE"] = {"bid": 44.5, "ask": 44.85, "ltp": 44.7, "mark": 44.7}
+    cockpit.feed.contract_quotes["RELIANCE27JAN1300PE"] = {"bid": 44.5, "ask": 44.85, "ltp": 44.7, "mark": 44.7}
+    cockpit.feed.spot_ltps["NIFTY"] = 25300.0
+    cockpit.feed.contract_quotes["NIFTY27JAN25300CE"] = {"bid": 98.4, "ask": 98.6, "ltp": 98.5, "mark": 98.5}
+
+    class _Sim:
+        class cfg:
+            eod_bar = 72
+        def __init__(self, ev_val: float) -> None:
+            self.ev_val = ev_val
+        def simulate(self, **_kw: Any) -> Dict[str, Any]:
+            return {
+                "expected_value_inr": self.ev_val,
+                "p_win_target": 0.28, "p_loss_hard_stop": 0.35,
+                "p_intrabar_wick_stop": 0.12, "cvar5_inr": -900.0,
+                "profit_factor": 0.95, "gpu_execution_ms": 0.5,
+            }
+
+    # Bearish broad market (#24 MFSL CE conditions: AD=0.48, Generals=-0.25%, OFI_Z=-0.41, FutImb=-0.188)
+    (tmp_path / "cockpit_briefing.json").write_text(
+        json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": -0.25},
+            "market_breadth": {"ad_ratio": 0.48},
+            "telemetry_macro": {"dhan_fut_depth_imb": -0.188, "nifty_fut_ofi_z": -0.41},
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "screener_intelligence.json").write_text(
+        json.dumps({
+            "screen_updated_at_ist": market_dt.isoformat(),
+            "companies": {
+                "RELIANCE": {
+                    "symbol": "RELIANCE",
+                    "captured_at": market_dt.isoformat(),
+                    "bot_score": 40.0,
+                    "risk_bucket": "ELEVATED_RISK",
+                    "risk_flags": [],
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    neg_sim = _Sim(-166.52)
+    cockpit._mc_engine = neg_sim
+    cockpit._mc_engines = {75: neg_sim, 78: neg_sim}
+
+    rej = _authorize(
+        cockpit, "RELIANCE", "CE", "RELIANCE27JAN1300CE",
+        lots=1, stop_loss_option=39.0, spot_stop_loss=1285.0, now_ist=market_dt,
+    )
+    assert rej["status"] == "REJECTED"
+    assert rej.get("reason_code") == "COUNTER_TREND_STOCK_VETO", rej
+    assert any(
+        d.get("action") == "STAND_ASIDE" and "COUNTER_TREND_STOCK_VETO" in str(d.get("reasoning", ""))
+        for d in cockpit.ledger.get_recent_cio_decisions(limit=5)
+    )
+
+    # Symmetric PE into strong bull breadth (AD=1.80, Generals=+0.45%) also rejected on non-positive MC EV
+    (tmp_path / "cockpit_briefing.json").write_text(
+        json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": 0.45},
+            "market_breadth": {"ad_ratio": 1.80},
+            "telemetry_macro": {"dhan_fut_depth_imb": 0.16, "nifty_fut_ofi_z": 0.50},
+        }),
+        encoding="utf-8",
+    )
+    rej_pe = _authorize(
+        cockpit, "RELIANCE", "PE", "RELIANCE27JAN1300PE",
+        lots=1, stop_loss_option=39.0, spot_stop_loss=1315.0, now_ist=market_dt,
+    )
+    assert rej_pe["status"] == "REJECTED"
+    assert rej_pe.get("reason_code") == "COUNTER_TREND_STOCK_VETO", rej_pe
+
+    # A+ catalyst (positive MC EV + LOW_RISK Screener) under moderate pullback headwind is allowed
+    (tmp_path / "cockpit_briefing.json").write_text(
+        json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": -0.22},
+            "market_breadth": {"ad_ratio": 0.55},
+            "telemetry_macro": {"dhan_fut_depth_imb": -0.05, "nifty_fut_ofi_z": -0.15},
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "screener_intelligence.json").write_text(
+        json.dumps({
+            "screen_updated_at_ist": market_dt.isoformat(),
+            "companies": {
+                "RELIANCE": {
+                    "symbol": "RELIANCE",
+                    "captured_at": market_dt.isoformat(),
+                    "bot_score": 82.0,
+                    "risk_bucket": "LOW_RISK",
+                    "risk_flags": [],
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    pos_sim = _Sim(+350.0)
+    cockpit._mc_engine = pos_sim
+    cockpit._mc_engines = {75: pos_sim, 78: pos_sim}
+    ok_cat = _authorize(
+        cockpit, "RELIANCE", "CE", "RELIANCE27JAN1300CE",
+        lots=1, stop_loss_option=39.0, spot_stop_loss=1285.0, now_ist=market_dt,
+    )
+    assert ok_cat["status"] == "OPENED_TRADE", ok_cat
+
+
 def test_scalp_target_wall_room_and_radar_pivot_ranking(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

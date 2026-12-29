@@ -2838,14 +2838,12 @@ class TraderCockpit:
         return chosen
 
     @staticmethod
-    def _assess_regime_d_rangebound(
+    def _extract_fresh_macro_briefing(
         briefing: Optional[Dict[str, Any]],
-        setup: Optional[Dict[str, Any]] = None,
         *,
-        realized_today: float = 0.0,
         max_age_s: float = 180.0,
-    ) -> Optional[Dict[str, Any]]:
-        """Detects Regime D (flat Generals + neutral A/D + pinning GEX / post-loss / rotating ER chop) via regime_router."""
+    ) -> Optional[Dict[str, float]]:
+        """Extracts fresh Generals and A/D breadth floats from briefing cache; None if missing or stale."""
         if not isinstance(briefing, dict) or not briefing:
             return None
         if max_age_s > 0.0:
@@ -2858,6 +2856,7 @@ class TraderCockpit:
 
         b_gen = briefing.get("six_generals") if isinstance(briefing.get("six_generals"), dict) else {}
         b_mb = briefing.get("market_breadth") if isinstance(briefing.get("market_breadth"), dict) else {}
+        b_dm = briefing.get("telemetry_macro") if isinstance(briefing.get("telemetry_macro"), dict) else {}
         if b_gen.get("weighted_avg_chg_pct") is None or b_mb.get("ad_ratio") is None:
             return None
         try:
@@ -2865,6 +2864,27 @@ class TraderCockpit:
             ad_ratio = float(b_mb["ad_ratio"])
         except (TypeError, ValueError):
             return None
+        return {
+            "gen_avg": gen_avg,
+            "ad_ratio": ad_ratio,
+            "fut_depth_imb": float(b_dm.get("dhan_fut_depth_imb") or 0.0),
+            "nifty_fut_ofi_z": float(b_dm.get("nifty_fut_ofi_z") or 0.0),
+        }
+
+    @staticmethod
+    def _assess_regime_d_rangebound(
+        briefing: Optional[Dict[str, Any]],
+        setup: Optional[Dict[str, Any]] = None,
+        *,
+        realized_today: float = 0.0,
+        max_age_s: float = 180.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Detects Regime D (flat Generals + neutral A/D + pinning GEX / post-loss / rotating ER chop) via regime_router."""
+        macro = TraderCockpit._extract_fresh_macro_briefing(briefing, max_age_s=max_age_s)
+        if not macro:
+            return None
+        gen_avg = macro["gen_avg"]
+        ad_ratio = macro["ad_ratio"]
 
         if not (abs(gen_avg) <= 0.25 and 0.80 <= ad_ratio <= 1.20):
             return None
@@ -2904,6 +2924,75 @@ class TraderCockpit:
             "detail": (
                 f"Generals={gen_avg:+.2f}% in [-0.25,+0.25], AD={ad_ratio:.2f} in [0.80,1.20], "
                 f"triggers={','.join(triggers)}"
+            ),
+        }
+
+    @staticmethod
+    def _assess_counter_trend_stock(
+        symbol: str,
+        direction: str,
+        briefing: Optional[Dict[str, Any]],
+        *,
+        mc_eval: Optional[Dict[str, Any]] = None,
+        screener_match: Optional[Dict[str, Any]] = None,
+        max_age_s: float = 180.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Blocks weak/elevated-risk single-stock entries fighting broad market breadth & Generals."""
+        sym = str(symbol or "").upper().strip()
+        d_upper = str(direction or "").upper().strip()
+        if sym in INDEX_UNDERLYINGS or d_upper not in ("CE", "PE"):
+            return None
+
+        macro = TraderCockpit._extract_fresh_macro_briefing(briefing, max_age_s=max_age_s)
+        if not macro:
+            return None
+
+        gen_avg = macro["gen_avg"]
+        ad_ratio = macro["ad_ratio"]
+        fut_imb = macro["fut_depth_imb"]
+        ofi_z = macro["nifty_fut_ofi_z"]
+
+        # Symmetric headwind thresholds: negative means macro flow opposes option direction.
+        is_ce = d_upper == "CE"
+        signed_gen = gen_avg if is_ce else -gen_avg
+        signed_imb = fut_imb if is_ce else -fut_imb
+        signed_ofi = ofi_z if is_ce else -ofi_z
+        opposing_breadth = (ad_ratio <= 0.65) if is_ce else (ad_ratio >= 1.50)
+        steep_opposing_breadth = (ad_ratio <= 0.55) if is_ce else (ad_ratio >= 1.80)
+        order_flow_against = (signed_imb <= -0.10) or (signed_ofi <= -0.35)
+        macro_headwind = opposing_breadth and (
+            signed_gen <= -0.20 or ((ad_ratio <= 0.60 if is_ce else ad_ratio >= 1.65) and order_flow_against)
+        )
+        if not macro_headwind:
+            return None
+
+        triggers: List[str] = []
+        if isinstance(mc_eval, dict) and mc_eval.get("expected_value_inr") is not None:
+            mc_ev = float(mc_eval["expected_value_inr"])
+            if mc_ev <= 0.0:
+                triggers.append(f"non_positive_mc_ev(₹{mc_ev:.2f}<=0)")
+        if isinstance(screener_match, dict) and not screener_match.get("is_stale"):
+            sc_bucket = str(screener_match.get("risk_bucket") or "").upper()
+            if sc_bucket in ("BLOCKED", "HIGH_RISK", "ELEVATED_RISK"):
+                triggers.append(f"screener_{sc_bucket.lower()}(score={screener_match.get('bot_score')})")
+        if steep_opposing_breadth and signed_gen <= -0.30 and order_flow_against:
+            triggers.append("extreme_3way_macro_headwind")
+        if not triggers:
+            return None
+
+        return {
+            "stand_aside": True,
+            "reason_code": "COUNTER_TREND_STOCK_VETO",
+            "symbol": sym,
+            "direction": d_upper,
+            "ad_ratio": round(ad_ratio, 2),
+            "gen_weighted_avg_chg_pct": round(gen_avg, 2),
+            "fut_depth_imb": round(fut_imb, 3),
+            "nifty_fut_ofi_z": round(ofi_z, 2),
+            "triggers": triggers,
+            "detail": (
+                f"{sym} {d_upper} counter-trend vs AD={ad_ratio:.2f}, Generals={gen_avg:+.2f}%, "
+                f"FutImb={fut_imb:+.2f}, OFI_Z={ofi_z:+.2f} [{','.join(triggers)}]"
             ),
         }
 
@@ -4233,6 +4322,47 @@ class TraderCockpit:
                     }
             except Exception:
                 mc_eval = None
+
+        sc_match_auth = (
+            screener_bridge.lookup_symbol_intel(sym)
+            if sym not in INDEX_UNDERLYINGS
+            else None
+        )
+        ct_veto = self._assess_counter_trend_stock(
+            sym,
+            d_upper,
+            cached_b_pre,
+            mc_eval=mc_eval,
+            screener_match=sc_match_auth,
+            max_age_s=180.0,
+        )
+        if ct_veto and ct_veto.get("stand_aside"):
+            ct_detail = str(ct_veto.get("detail") or f"Counter-trend {sym} {d_upper} vetoed")
+            try:
+                self.ledger.log_cio_decision(
+                    action="STAND_ASIDE",
+                    underlying=sym,
+                    contract=long_tsym,
+                    regime=clock.get("expiry_regime"),
+                    reasoning=f"COUNTER_TREND_STOCK_VETO:{ct_detail}",
+                    context={
+                        "reason_code": "COUNTER_TREND_STOCK_VETO",
+                        "counter_trend_veto": ct_veto,
+                        "monte_carlo": mc_eval,
+                    },
+                )
+            except Exception:
+                pass
+            append_alert("WARN", "COUNTER_TREND_STOCK_VETO", f"Entry rejected for {long_tsym}: {ct_detail}")
+            rej_out: Dict[str, Any] = {
+                "status": "REJECTED",
+                "reason": f"COUNTER_TREND_STOCK_VETO:{ct_detail}",
+                "reason_code": "COUNTER_TREND_STOCK_VETO",
+                "counter_trend_veto": ct_veto,
+            }
+            if mc_eval is not None:
+                rej_out["monte_carlo"] = mc_eval
+            return rej_out
 
         broker_kw: Dict[str, Any] = dict(
             symbol=sym,

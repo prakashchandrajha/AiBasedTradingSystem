@@ -66,7 +66,7 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 1. **Macro (`telemetry`):** Check `macro_regime`, `india_vix` (viable `10.5 – 28.0`), `daily_regime`, and `open_symbols` (never duplicate).
 2. **Varuma (`varuma`):** Check `bullish_hopper_pool`, `bearish_hopper_pool`, and `candidates` (prefer T-1 high delivery + Call Auction `IEP` gap `0.2% – 2.5%`; skip gaps `> 3.5%` exhaustion).
 3. **NSE (`nse_mcp`):** `open_bell`, `call_auction`, `market_mood`, `sector_movers` (auction call caches `90s`; pass `force_refresh_nse=True` once here).
-4. **Screener (`query_screener`) & Dhan News:** Skip `risk_bucket == "BLOCKED"` and note overnight Dhan `newsheadline`.
+4. **Screener (`query_screener`) & Dhan News:** Skip `risk_bucket == "BLOCKED"` (Screener.in CMP & filings lag `5–15 min` intraday and `>24h` stale cache entries must never drive live timing) and note overnight Dhan `newsheadline`.
 5. **External Intel Summary:** Log GIFT Nifty gap, 5-day FII/DII Cash & Index Fut/Opt Net, StockEdge `/results` + `/deals`, `12:00–15:30` & `19:00–20:30` RED events, global cues, and Reg-30 filings in today's journal with `HH:MM IST`. If `niftyIVR` is `STALE`, run `./run_trader.sh dhan-iv-backfill`.
 
 ---
@@ -77,8 +77,7 @@ Write `ai-docs/journal/YYYY-MM-DD.md`: preflight verdict, telemetry regime/VIX, 
 | :--- | :--- | :---: | :--- |
 | `08:30 – 09:15` | `PRE_MARKET` / `OPEN_AUCTION` | NO | Health checks + `get_morning_prep()` watchlist only. |
 | `09:15 – 09:25` | `OPENING_QUARANTINE` | NO | Mandatory freeze (`authorize_entry` rejects). Call `get_briefing(force_refresh=true)` after `09:20` for post-open flow. |
-| `09:25 – 09:45` | `MORNING_FLOW` *(Observe/Arm)* | YES (Discretionary Freeze) | **Observe & arm only** — do not market-chase opening IV crush / wide spreads (`0W/4L = −₹5,568` in DB before `09:45`). Arm a retest barrier only on an A+ catalyst. |
-| `09:45 – 11:15` | `MORNING_FLOW` *(Primary)* | YES | Primary first-trade window (`3/3` winning trades entered `09:46–10:08`; `02_trade_selection.md`). |
+| `09:25 – 11:15` | `MORNING_FLOW` *(Golden Window 1)* | YES | Opening golden window (`execution/strategy.yaml`: `golden_window_1` = `09:26 - 11:15`, active right after `09:25` quarantine). Enter A+ pullbacks / `COILED_READY` breaks (`Z_VWAP <= 1.20`, `Placement != LATE`, spread `<= 2%`, 3/3 pillars aligned) — `arm_trigger` if spreads are briefly wide right at `09:25`. |
 | `11:15 – 12:00` | `MIDDAY_LULL` | YES (Tight) | Chop/IV crush window. Require strong volume or Vertical Debit Spreads. |
 | `12:00 – 13:30` | `PRE_EUROPE_SWEEP` / `EUROPEAN_PRE_MARKET` | YES | DST-aware Frankfurt/Europe flow pickup. |
 | `13:30 – 14:40` | `EUROPEAN_CASH_EXPANSION` | YES | LSE/Xetra trend expansion up to cutoff. |

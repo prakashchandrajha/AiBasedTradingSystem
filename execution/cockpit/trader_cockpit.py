@@ -2436,8 +2436,14 @@ class TraderCockpit:
                 score -= 8.0
         else:
             score -= 10.0
-        if sc_match and sc_match.get("risk_bucket") == "BLOCKED":
-            score -= 40.0
+        if sc_match and not sc_match.get("is_stale"):
+            sc_bucket = str(sc_match.get("risk_bucket") or "").upper()
+            if sc_bucket == "BLOCKED":
+                score -= 40.0
+            elif sc_bucket == "HIGH_RISK":
+                score -= 15.0
+            elif sc_bucket == "ELEVATED_RISK":
+                score -= 8.0
         if delivery_blocked:
             score -= 35.0
 
@@ -4841,6 +4847,17 @@ class TraderCockpit:
             f"Coiled Barriers: CE>{barriers.get('ce_trigger')} | PE<{barriers.get('pe_trigger')} | SpotSL={barriers.get('spot_sl_hint')} | W_atr={tech.get('ribbon_width_atr')} | Z_vwap={tech.get('z_vwap')} | ER={tech.get('efficiency_ratio')} | VWAP_Aligned={tech.get('vwap_aligned')}",
             f"Sensibull/GEX: PutWall={sens.get('put_wall')} ({sens.get('put_headroom_atr')}ATR) | CallWall={sens.get('call_wall')} ({sens.get('call_headroom_atr')}ATR) | MaxPain={sens.get('max_pain')} | PCR={sens.get('pcr')} | GEX={gex.get('net_gex_crores')}Cr ({gex.get('gex_regime')}) | RV/IV={gex.get('rv_iv_ratio')} (IV={gex.get('atm_iv')}{ivr_str}) | SessVRP={gex.get('session_vrp_ratio')} ({gex.get('session_vrp_regime')})",
         ]
+        sc_raw = st.get("screener") or {}
+        sc_box = sc_raw.get("symbol_match") or sc_raw.get("company_snapshot") or sc_raw
+        if isinstance(sc_box, dict) and (sc_box.get("risk_bucket") or sc_box.get("bot_score") is not None):
+            sc_age = sc_box.get("age_hours")
+            age_s = f"{sc_age:.1f}h" if isinstance(sc_age, (int, float)) else "?"
+            stale_s = " STALE" if sc_box.get("is_stale") else ""
+            flags_s = f" flags={','.join(sc_box['risk_flags'])}" if sc_box.get("risk_flags") else ""
+            warns_s = f" warn={'; '.join((sc_box.get('warnings') or [])[:2])}" if sc_box.get("warnings") else ""
+            lines.append(
+                f"Screener (~5-15m lag): {sc_box.get('risk_bucket', 'UNKNOWN')} (score={sc_box.get('bot_score')}, age={age_s}{stale_s}){flags_s}{warns_s}"
+            )
         dhan_box = st.get("dhan") or {}
         if dhan_box:
             enr = dhan_box.get("enrichment") or {}

@@ -380,6 +380,71 @@ def screener_intel_age_hours(intel: Optional[Dict[str, Any]]) -> Optional[float]
         return None
 
 
+DEFAULT_COMPANY_MAX_AGE_HOURS = 24.0
+SCREENER_INTRADAY_LAG_NOTE = (
+    "Screener.in CMP and filings lag ~5-15 min intraday; "
+    "use for fundamental/regulatory risk only, NEVER for live price or timing."
+)
+
+
+def _iso_timestamp_age_hours(ts_raw: Any) -> Optional[float]:
+    """Age in hours for an ISO timestamp (supports trailing Z and naive UTC); None if invalid."""
+    if not isinstance(ts_raw, str) or not ts_raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return round(
+            max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 3600.0),
+            2,
+        )
+    except Exception:
+        return None
+
+
+def _enrich_and_rescore_company_entry(
+    sym: str,
+    raw_entry: Dict[str, Any],
+    *,
+    max_age_hours: float = DEFAULT_COMPANY_MAX_AGE_HOURS,
+    fallback_age_hours: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Re-scores stored captures under current rules while preserving captured_at and per-company staleness."""
+    entry = dict(raw_entry)
+    orig_captured_at = entry.get("captured_at") or entry.get("updated_at") or entry.get("timestamp")
+    rescoring_applied = False
+    if "ratios" in entry or "announcements" in entry or "raw_text" in entry:
+        rescored = score_company_capture(
+            sym,
+            {
+                "symbol": sym,
+                "title": entry.get("name") or entry.get("title") or sym,
+                "url": entry.get("url"),
+                "captured_at": orig_captured_at,
+                "ratios": entry.get("ratios") or {},
+                "announcements": entry.get("announcements") or [],
+                "raw_text": entry.get("raw_text") or "",
+            },
+        )
+        old_sig = (entry.get("risk_bucket"), tuple(entry.get("risk_flags") or ()), entry.get("bot_score"))
+        new_sig = (rescored.get("risk_bucket"), tuple(rescored.get("risk_flags") or ()), rescored.get("bot_score"))
+        rescoring_applied = old_sig != new_sig
+        # Re-evaluating stored captures eliminates legacy false KW:SEBI blocks without hiding real stale dates.
+        entry.update(rescored)
+        if orig_captured_at:
+            entry["captured_at"] = orig_captured_at
+
+    comp_age_h = _iso_timestamp_age_hours(orig_captured_at)
+    if comp_age_h is None:
+        comp_age_h = fallback_age_hours
+    entry["age_hours"] = comp_age_h
+    entry["is_stale"] = bool(comp_age_h is None or comp_age_h > float(max_age_hours))
+    entry["rescoring_applied"] = rescoring_applied
+    entry["lag_note"] = SCREENER_INTRADAY_LAG_NOTE
+    return entry
+
+
 def load_latest_screener_intel(
     symbol: Optional[str] = None,
     intel_path: Optional[Path] = None,
@@ -418,17 +483,10 @@ def load_latest_screener_intel(
     result["age_hours"] = age_h
     result["is_legacy_fallback"] = used_legacy
     result["is_stale"] = bool(used_legacy or age_h is None or age_h > 24.0)
+    result["lag_note"] = SCREENER_INTRADAY_LAG_NOTE
 
     screen_ts = result.get("screen_updated_at_ist") or result.get("timestamp")
-    screen_age_h: Optional[float] = None
-    if isinstance(screen_ts, str) and screen_ts.strip():
-        try:
-            dt = datetime.fromisoformat(screen_ts.strip().replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            screen_age_h = round(max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 3600.0), 2)
-        except Exception:
-            screen_age_h = None
+    screen_age_h = _iso_timestamp_age_hours(screen_ts)
     result["screen_age_hours"] = screen_age_h
     result["screen_is_stale"] = bool(
         result.get("screen_status") in ("EXTENSION_LOGIN_REQUIRED", "EMPTY_SCREEN")
@@ -437,27 +495,62 @@ def load_latest_screener_intel(
 
     if symbol:
         sym = _normalize_symbol(symbol)
-        result["symbol_match"] = lookup_symbol_intel(sym, result)
+        sm = lookup_symbol_intel(sym, result)
+        result["symbol_match"] = sm
+        if sm is not None:
+            result["company_age_hours"] = sm.get("age_hours")
+            result["company_is_stale"] = bool(sm.get("is_stale"))
     return result
 
 
-def lookup_symbol_intel(symbol: str, intel: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Fast local lookup of scored fundamental/news flags for a stock symbol."""
+def lookup_symbol_intel(
+    symbol: str,
+    intel: Optional[Dict[str, Any]] = None,
+    *,
+    max_age_hours: float = DEFAULT_COMPANY_MAX_AGE_HOURS,
+) -> Optional[Dict[str, Any]]:
+    """Fast local lookup of scored fundamental/news flags with per-company staleness and re-scoring."""
     sym = _normalize_symbol(symbol)
     if not sym:
         return None
     data = intel if intel is not None else load_latest_screener_intel()
+    fallback_age = data.get("age_hours")
+
     companies = data.get("companies") or {}
-    if isinstance(companies, dict) and sym in companies:
-        return companies[sym]
+    if isinstance(companies, dict) and sym in companies and isinstance(companies[sym], dict):
+        return _enrich_and_rescore_company_entry(
+            sym, companies[sym], max_age_hours=max_age_hours, fallback_age_hours=fallback_age
+        )
+
+    sym_match = data.get("symbol_match")
+    if isinstance(sym_match, dict) and _normalize_symbol(str(sym_match.get("symbol", ""))) == sym:
+        return _enrich_and_rescore_company_entry(
+            sym, sym_match, max_age_hours=max_age_hours, fallback_age_hours=fallback_age
+        )
 
     snap = data.get("company_snapshot")
     if isinstance(snap, dict) and _normalize_symbol(str(snap.get("symbol", ""))) == sym:
-        return snap
+        return _enrich_and_rescore_company_entry(
+            sym, snap, max_age_hours=max_age_hours, fallback_age_hours=fallback_age
+        )
+
+    if _normalize_symbol(str(data.get("symbol", ""))) == sym and (
+        "risk_bucket" in data or "bot_score" in data or "ratios" in data
+    ):
+        return _enrich_and_rescore_company_entry(
+            sym, data, max_age_hours=max_age_hours, fallback_age_hours=fallback_age
+        )
 
     for cand in data.get("screen_candidates") or []:
         if isinstance(cand, dict) and _normalize_symbol(str(cand.get("symbol", ""))) == sym:
-            return cand
+            cand_out = dict(cand)
+            scr_age = data.get("screen_age_hours") if data.get("screen_age_hours") is not None else fallback_age
+            cand_out["age_hours"] = scr_age
+            cand_out["is_stale"] = bool(
+                data.get("screen_is_stale") or scr_age is None or scr_age > float(max_age_hours)
+            )
+            cand_out["lag_note"] = SCREENER_INTRADAY_LAG_NOTE
+            return cand_out
     return None
 
 
@@ -859,14 +952,23 @@ def _dispatch_or_cached(
             timeout_s=timeout_s + 2.0,
         )
         if res and res.get("status") == "DONE" and res.get("result"):
-            return {
+            out = {
                 "source": "LIVE_SCREENER_EXTENSION",
                 "extension_connected": True,
+                "lag_note": SCREENER_INTRADAY_LAG_NOTE,
                 **res["result"],
             }
+            if isinstance(out.get("company_snapshot"), dict):
+                snap_live = dict(out["company_snapshot"])
+                snap_live.setdefault("age_hours", 0.0)
+                snap_live.setdefault("is_stale", False)
+                snap_live["lag_note"] = SCREENER_INTRADAY_LAG_NOTE
+                out["company_snapshot"] = snap_live
+            return out
         return {
             "source": "EXTENSION_TIMEOUT_FALLBACK",
             "extension_connected": bool(health.get("extension_connected")),
+            "cached_fallback": True,
             "job_response": res,
             **load_latest_screener_intel(symbol=symbol or None, intel_path=intel_path),
         }

@@ -584,6 +584,62 @@ def test_screener_bridge_routine_sebi_filings_and_screen_staleness(tmp_path: Pat
     loaded = screener_bridge.load_latest_screener_intel(intel_path=intel_path)
     assert loaded["screen_is_stale"] is True
 
+    # 5. Per-company staleness + legacy KW:SEBI re-scoring (even when top-level screen timestamp is today)
+    intel_mixed = tmp_path / "screener_mixed.json"
+    fresh_iso = datetime.now(IST).isoformat()
+    intel_mixed.write_text(
+        json.dumps(
+            {
+                "screen_updated_at_ist": fresh_iso,
+                "screen_candidates": [{"symbol": "MCX", "bot_score": 84}],
+                "companies": {
+                    "OLDCO": {
+                        "symbol": "OLDCO",
+                        "name": "Old Metals Ltd",
+                        "captured_at": "2026-12-10T05:00:00Z",
+                        "ratios": {"ROCE": "20%"},
+                        "announcements": [
+                            "Disclosures under Reg. 29(1) of SEBI (SAST) Regulations, 2011 - Stake update"
+                        ],
+                        "bot_score": 37.0,
+                        "risk_bucket": "BLOCKED",
+                        "risk_flags": ["KW:SEBI"],
+                    },
+                    "FRESHCO": {
+                        "symbol": "FRESHCO",
+                        "name": "Fresh Bank Ltd",
+                        "captured_at": fresh_iso,
+                        "ratios": {"ROCE": "7.2%"},
+                        "announcements": [
+                            "Disclosure Under Regulation 30 Of The SEBI (LODR) Regulations, 2015 - Allotment of ESOP"
+                        ],
+                        "bot_score": 27.0,
+                        "risk_bucket": "BLOCKED",
+                        "risk_flags": ["KW:SEBI"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_loaded = screener_bridge.load_latest_screener_intel(symbol="OLDCO", intel_path=intel_mixed)
+    assert old_loaded["is_stale"] is False  # top-level file is fresh
+    assert old_loaded["company_is_stale"] is True  # per-company captured_at is >24h old
+    assert old_loaded["symbol_match"]["captured_at"] == "2026-12-10T05:00:00Z"
+    assert old_loaded["symbol_match"]["risk_bucket"] != "BLOCKED"
+    assert old_loaded["symbol_match"]["rescoring_applied"] is True
+    assert "5-15 min" in old_loaded["symbol_match"]["lag_note"]
+
+    fresh_loaded = screener_bridge.load_latest_screener_intel(symbol="FRESHCO", intel_path=intel_mixed)
+    assert fresh_loaded["company_is_stale"] is False
+    assert fresh_loaded["symbol_match"]["risk_bucket"] == "ELEVATED_RISK"
+    assert "KW:SEBI" not in fresh_loaded["symbol_match"]["risk_flags"]
+
+    live_match = screener_bridge.lookup_symbol_intel(
+        "BEL", {"source": "LIVE_SCREENER_EXTENSION", "symbol": "BEL", "risk_bucket": "LOW_RISK", "captured_at": fresh_iso}
+    )
+    assert live_match is not None and live_match["risk_bucket"] == "LOW_RISK" and live_match["is_stale"] is False
+
 
 # ==============================================================================
 # 3. Armed Spot-Barrier Triggers

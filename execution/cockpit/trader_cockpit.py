@@ -1527,6 +1527,7 @@ class TraderCockpit:
             "expected_value_inr": round(float(res["expected_value_inr"]), 2),
             "ev_0drift_inr": round(float(res0["expected_value_inr"]), 2),
             "alpha_drift_used": round(drift, 4),
+            "target_pct_used": round(float(target_pct), 4),
             "p_win_target": round(float(res["p_win_target"]) * 100, 1),
             "p_breakeven_scratch": round(float(res["p_breakeven_scratch"]) * 100, 1),
             "p_loss_hard_stop": round(float(res["p_loss_hard_stop"]) * 100, 1),
@@ -2450,6 +2451,63 @@ class TraderCockpit:
         if delivery_blocked:
             score -= 35.0
 
+        wall_room_real: Optional[float] = None
+        if sensi:
+            wall_px = sensi.call_wall_strike if bias == "CE" else sensi.put_wall_strike
+            if wall_px is not None:
+                wall_room_real = max(
+                    0.0,
+                    (float(wall_px) - float(snap.spot_price)) if bias == "CE" else (float(snap.spot_price) - float(wall_px)),
+                )
+
+        scalp_plan: Optional[Dict[str, Any]] = None
+        risk_top: float = 0.0
+        if primary_list:
+            top_p = primary_list[0]
+            top_ask = float(top_p.get("premium") or 0.0)
+            top_delta = max(0.15, abs(float(top_p.get("delta") or 0.5)))
+            top_iv = float(top_p.get("iv") or atm_iv or 0.14)
+            top_spread = float(top_p.get("spread_pts") or 0.0)
+            top_strike = float(top_p.get("strike") or snap.spot_price)
+            opt_atr_top = (
+                adverse_option_move_pts(
+                    spot=float(snap.spot_price),
+                    strike=top_strike,
+                    t_years=max(0.02, float(eff_dte)) / 365.0,
+                    iv=top_iv,
+                    spot_move_pts=atr_15m,
+                    option_type=bias,
+                    delta_fallback=top_delta,
+                )
+                if atr_15m > 0
+                else max(top_spread, top_ask * 0.05)
+            )
+            opt_atr_top = max(top_spread, opt_atr_top)
+            atr_mult_p = float(getattr(self.policy, "atr_trail_multiple", 1.25))
+            spread_mult_p = float(getattr(self.policy, "microstructure_spread_multiple", 2.0))
+            risk_top = max(
+                atr_mult_p * opt_atr_top,
+                spread_mult_p * top_spread,
+                top_delta * abs(float(snap.spot_price) - float(spot_sl_hint)),
+                0.05,
+            )
+            top_qty = max(1, int(top_p.get("lot_size") or snap.lot_size or 1))
+            if top_ask > 0:
+                scalp_plan = estimate_scalp_target_plan(
+                    entry_px=top_ask,
+                    risk_per_share=risk_top,
+                    option_atr_15m=opt_atr_top,
+                    hurdle_3x_pts=float(top_p.get("hurdle_3x_pts") or 0.0),
+                    spot=float(snap.spot_price),
+                    strike=top_strike,
+                    dte_days=eff_dte,
+                    iv=top_iv,
+                    direction=bias,
+                    wall_room_pts=wall_room_real,
+                    quantity=top_qty,
+                    delta_fallback=top_delta,
+                )
+
         mc_summary = None
         run_mc = bool(primary_list) and (
             (not skip_non_actionable_mc)
@@ -2475,6 +2533,14 @@ class TraderCockpit:
                     if bool(getattr(self.policy, "heuristic_flow_drift_enabled", False))
                     else 0.0
                 )
+                top_ask_mc = float(top_c.get("ask") or top_c.get("premium") or 0.0)
+                mc_tgt_pct = 0.35
+                mc_sl_pct = 0.18
+                if top_ask_mc > 0.0:
+                    if isinstance(scalp_plan, dict) and float(scalp_plan.get("scalp_target") or 0.0) > top_ask_mc:
+                        mc_tgt_pct = round(max(0.03, (float(scalp_plan["scalp_target"]) - top_ask_mc) / top_ask_mc), 4)
+                    if risk_top > 0.0:
+                        mc_sl_pct = round(max(0.04, min(0.65, risk_top / top_ask_mc)), 4)
                 mc_summary = self._run_option_monte_carlo(
                     snap=snap,
                     contract_info=top_c,
@@ -2485,6 +2551,8 @@ class TraderCockpit:
                     atr_5m=atr_5m,
                     t_days=cal_dte,
                     realized_vol_annual=tech.realized_vol_annual if len(snap.price_history) >= 20 else None,
+                    target_pct=mc_tgt_pct,
+                    stop_loss_pct=mc_sl_pct,
                     alpha_drift=flow_drift,
                     eff_dte_days=eff_dte,
                     trading_days_to_expiry=t_days,
@@ -2541,62 +2609,6 @@ class TraderCockpit:
             )
         except Exception:
             flow_shadow = None
-
-        wall_room_real: Optional[float] = None
-        if sensi:
-            wall_px = sensi.call_wall_strike if bias == "CE" else sensi.put_wall_strike
-            if wall_px is not None:
-                wall_room_real = max(
-                    0.0,
-                    (float(wall_px) - float(snap.spot_price)) if bias == "CE" else (float(snap.spot_price) - float(wall_px)),
-                )
-
-        scalp_plan: Optional[Dict[str, Any]] = None
-        if primary_list:
-            top_p = primary_list[0]
-            top_ask = float(top_p.get("premium") or 0.0)
-            top_delta = max(0.15, abs(float(top_p.get("delta") or 0.5)))
-            top_iv = float(top_p.get("iv") or atm_iv or 0.14)
-            top_spread = float(top_p.get("spread_pts") or 0.0)
-            top_strike = float(top_p.get("strike") or snap.spot_price)
-            opt_atr_top = (
-                adverse_option_move_pts(
-                    spot=float(snap.spot_price),
-                    strike=top_strike,
-                    t_years=max(0.02, float(eff_dte)) / 365.0,
-                    iv=top_iv,
-                    spot_move_pts=atr_15m,
-                    option_type=bias,
-                    delta_fallback=top_delta,
-                )
-                if atr_15m > 0
-                else max(top_spread, top_ask * 0.05)
-            )
-            opt_atr_top = max(top_spread, opt_atr_top)
-            atr_mult_p = float(getattr(self.policy, "atr_trail_multiple", 1.25))
-            spread_mult_p = float(getattr(self.policy, "microstructure_spread_multiple", 2.0))
-            risk_top = max(
-                atr_mult_p * opt_atr_top,
-                spread_mult_p * top_spread,
-                top_delta * abs(float(snap.spot_price) - float(spot_sl_hint)),
-                0.05,
-            )
-            top_qty = max(1, int(top_p.get("lot_size") or snap.lot_size or 1))
-            if top_ask > 0:
-                scalp_plan = estimate_scalp_target_plan(
-                    entry_px=top_ask,
-                    risk_per_share=risk_top,
-                    option_atr_15m=opt_atr_top,
-                    hurdle_3x_pts=float(top_p.get("hurdle_3x_pts") or 0.0),
-                    spot=float(snap.spot_price),
-                    strike=top_strike,
-                    dte_days=eff_dte,
-                    iv=top_iv,
-                    direction=bias,
-                    wall_room_pts=wall_room_real,
-                    quantity=top_qty,
-                    delta_fallback=top_delta,
-                )
 
         entry_timing_shadow: Optional[Dict[str, Any]] = None
         remaining_edge_out: Optional[Dict[str, Any]] = None

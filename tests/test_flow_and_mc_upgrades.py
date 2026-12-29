@@ -993,9 +993,29 @@ def test_cuda_graph_seeded_calls_are_reproducible_across_first_and_cached_run() 
         mc.release()
 
 
+def test_analyze_symbol_setup_uses_scalp_target_for_monte_carlo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Radar/Inspect MC must simulate the real ScalpTgt (+12-20%) instead of hardcoded 35% moonshots."""
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cockpit = _make_test_cockpit(tmp_path, now_dt=datetime(2026, 12, 29, 10, 30, tzinfo=IST))
+    captured: List[Dict[str, Any]] = []
 
+    def _spy_mc(**kwargs: Any) -> Dict[str, Any]:
+        captured.append(kwargs)
+        return {
+            "status": "OK",
+            "expected_value_inr": -42.0,
+            "ev_0drift_inr": -42.0,
+            "p_win_target": 32.0,
+            "target_pct_used": round(float(kwargs.get("target_pct") or 0.35), 4),
+        }
 
-
-
-
-
+    monkeypatch.setattr(cockpit, "_run_option_monte_carlo", _spy_mc)
+    setup = cockpit.analyze_symbol_setup("NIFTY")
+    assert setup is not None and setup.get("scalp_plan") is not None
+    assert captured, "Expected _run_option_monte_carlo to be called"
+    used_tgt = float(captured[0]["target_pct"])
+    used_sl = float(captured[0]["stop_loss_pct"])
+    assert 0.03 <= used_tgt < 0.30, f"Expected ScalpTgt-calibrated target_pct (<0.30), got {used_tgt}"
+    assert 0.04 <= used_sl <= 0.65

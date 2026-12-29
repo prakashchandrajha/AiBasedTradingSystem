@@ -1774,7 +1774,11 @@ class TraderCockpit:
         except Exception:
             return {}
 
-    def build_morning_prep(self, force_refresh_nse: bool = False) -> Dict[str, Any]:
+    def build_morning_prep(
+        self,
+        force_refresh_nse: bool = False,
+        refresh_screener: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """Combines Telemetry morning_intel + daily_regime + Varuma delivery + NSE Open Bell + Screener."""
         clock = evaluate_session_clock(self.policy, now_ist=self._current_ist())
         pulse = self.bridge.get_market_pulse()
@@ -1816,7 +1820,6 @@ class TraderCockpit:
         # 194 neutral score-0.0 rows from a stale legacy folder must never contaminate ranking.
         directional_varuma = [c for c in cand_list if abs(float(getattr(c, "conviction_score", 0.0) or 0.0)) >= 0.25]
         top_varuma = [c.to_dict() for c in directional_varuma[:8]]
-        top_screener = (screener.get("screen_candidates") or [])[:8]
 
         telemetry_macro = self._telemetry_macro_from_raw_pulse(pulse)
         if not telemetry_macro.get("india_vix") or float(telemetry_macro["india_vix"]) <= 0:
@@ -1824,8 +1827,39 @@ class TraderCockpit:
             if kite_vix:
                 telemetry_macro["india_vix"] = kite_vix
                 telemetry_macro["india_vix_source"] = "LIVE_KITE_FALLBACK"
-        screener_age_h = screener_bridge.screener_intel_age_hours(screener)
         dhan_movers = self._fetch_dhan_pro_movers(limit=6)
+
+        is_live_authenticated_feed = (
+            type(self.feed) is LiveKiteFeed and getattr(self.feed, "kite", None) is not None
+        )
+        should_warm_screener = bool(
+            refresh_screener
+            if refresh_screener is not None
+            else (is_live_authenticated_feed and (force_refresh_nse or bool(screener.get("is_stale"))))
+        )
+        screener_warm_summary: Optional[Dict[str, Any]] = None
+        if should_warm_screener:
+            priority_syms: List[str] = [
+                "HDFCBANK", "ICICIBANK", "RELIANCE", "BHARTIARTL", "LT", "SBIN", "INFY", "AXISBANK",
+            ]
+            priority_syms.extend(str(c.get("symbol") or "").upper() for c in top_varuma)
+            for grp in ("gainers", "losers", "oi_gainers"):
+                priority_syms.extend(str(r.get("symbol") or "").upper() for r in (dhan_movers.get(grp) or []))
+            priority_syms = [
+                s for s in dict.fromkeys(priority_syms) if s and s not in INDEX_UNDERLYINGS
+            ][:24]
+            try:
+                screener_warm_summary = screener_bridge.refresh_companies_direct(
+                    priority_syms, max_workers=6, timeout_s=3.5
+                )
+                screener = screener_bridge.load_latest_screener_intel()
+            except Exception:
+                screener_warm_summary = None
+
+        top_screener = (screener.get("screen_candidates") or [])[:8]
+        if not top_screener:
+            top_screener = screener_bridge.run_local_screen(limit=8)
+        screener_age_h = screener_bridge.screener_intel_age_hours(screener)
         dhan_news: List[Dict[str, Any]] = []
         if self.dhan_feed is not None:
             try:
@@ -1884,6 +1918,7 @@ class TraderCockpit:
                 "age_hours": screener_age_h,
                 "is_stale": bool(screener_age_h is None or screener_age_h > 24.0),
                 "top_candidates": top_screener,
+                "python_warm_summary": screener_warm_summary,
             },
         }
         prep["formatted_text"] = self._format_morning_prep(prep)
@@ -3459,11 +3494,34 @@ class TraderCockpit:
                 except Exception:
                     hist_bars = None
 
-            sc_intel = (
-                screener_bridge.query_company(sym)
-                if (query_screener_live and sym not in INDEX_UNDERLYINGS)
-                else screener_bridge.load_latest_screener_intel(symbol=sym)
+            is_live_authenticated_feed = (
+                type(self.feed) is LiveKiteFeed and getattr(self.feed, "kite", None) is not None
             )
+            sc_intel = screener_bridge.load_latest_screener_intel(symbol=sym)
+            if sym not in INDEX_UNDERLYINGS:
+                sc_sm = sc_intel.get("symbol_match") if isinstance(sc_intel, dict) else None
+                needs_direct_refresh = bool(
+                    query_screener_live
+                    or (
+                        is_live_authenticated_feed
+                        and (
+                            not isinstance(sc_sm, dict)
+                            or sc_sm.get("is_stale")
+                            or (
+                                sc_sm.get("data_origin") != "DIRECT_PYTHON_SCREENER"
+                                and (sc_sm.get("metrics") or {}).get("pledged_pct") is None
+                            )
+                        )
+                    )
+                )
+                if needs_direct_refresh:
+                    try:
+                        sc_intel = screener_bridge.query_company(
+                            sym,
+                            force_refresh=bool(query_screener_live),
+                        )
+                    except Exception:
+                        pass
 
             dhan_meta: Optional[Dict[str, Any]] = None
             depth_20: Optional[Dict[str, Any]] = stream_d20
@@ -4998,11 +5056,18 @@ class TraderCockpit:
             sc_age = sc_box.get("age_hours")
             age_s = f"{sc_age:.1f}h" if isinstance(sc_age, (int, float)) else "?"
             stale_s = " STALE" if sc_box.get("is_stale") else ""
+            orig_s = "DirectPy" if sc_box.get("data_origin") == "DIRECT_PYTHON_SCREENER" else "Screener"
             flags_s = f" flags={','.join(sc_box['risk_flags'])}" if sc_box.get("risk_flags") else ""
             warns_s = f" warn={'; '.join((sc_box.get('warnings') or [])[:2])}" if sc_box.get("warnings") else ""
             lines.append(
-                f"Screener (~5-15m lag): {sc_box.get('risk_bucket', 'UNKNOWN')} (score={sc_box.get('bot_score')}, age={age_s}{stale_s}){flags_s}{warns_s}"
+                f"Screener ({orig_s}, age={age_s}{stale_s}): {sc_box.get('risk_bucket', 'UNKNOWN')} "
+                f"(score={sc_box.get('bot_score')}){flags_s}{warns_s}"
             )
+            live_news = sc_raw.get("live_news") or sc_box.get("live_news") or []
+            if live_news:
+                top_headlines = "; ".join(str(n.get("title") or "")[:90] for n in live_news[:2] if isinstance(n, dict))
+                if top_headlines:
+                    lines.append(f"LiveNews (RSS/Dhan): {top_headlines}")
         dhan_box = st.get("dhan") or {}
         if dhan_box:
             enr = dhan_box.get("enrichment") or {}

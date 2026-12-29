@@ -8,6 +8,7 @@ and scores company fundamentals, announcements, and screen results into
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import threading
@@ -16,11 +17,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from bs4 import BeautifulSoup  # type: ignore[import-untyped]
+except Exception:  # pragma: no cover
+    BeautifulSoup = None  # type: ignore[assignment]
 
 try:
     from zoneinfo import ZoneInfo
@@ -36,6 +43,24 @@ FALLBACK_INTEL_ROOTS = [
     EXECUTION_DIR.parent / "data" / "by_date",
 ]
 LEGACY_RUNTIME_INTEL = EXECUTION_DIR / "runtime" / "screener_intelligence.json"
+
+_INTEL_FILE_LOCK = threading.Lock()
+_NEWS_CACHE_LOCK = threading.Lock()
+_NEWS_CACHE: Dict[str, Any] = {"ts": 0.0, "items": []}
+
+DEFAULT_LIVE_NEWS_FEEDS: Tuple[Tuple[str, str], ...] = (
+    ("ET_MARKETS", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+    ("LIVEMINT_MARKETS", "https://www.livemint.com/rss/markets"),
+)
+_COMPANY_NAME_STOPWORDS = frozenset({
+    "ltd", "limited", "pvt", "private", "public", "share", "price",
+    "screener", "company", "co", "and", "of", "the",
+})
+_GENERIC_SOLO_WORDS = frozenset({
+    "india", "indian", "corp", "corporation", "industries", "industry",
+    "enterprises", "enterprise", "services", "service", "holdings",
+    "holding", "financial", "finance", "bank", "group", "motors", "capital",
+})
 
 DEFAULT_SCREENER_QUERY = (
     "Sales growth > 15 AND Profit growth > 15 AND "
@@ -930,6 +955,580 @@ def is_bridge_running(host: str = "127.0.0.1", port: int = 8776) -> Dict[str, An
     return {"running": False, "extension_connected": False}
 
 
+def _fetch_url_text(url: str, timeout_s: float = 4.0) -> Optional[Tuple[int, str, str]]:
+    """Fetches UTF-8 text from an HTTP/HTTPS URL cleanly with browser headers."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            final_url = str(getattr(resp, "geturl", lambda: url)() or url)
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return status, final_url, raw
+    except Exception:
+        return None
+
+
+def _parse_bs_number(val_str: str) -> Optional[float]:
+    parsed = _parse_float(val_str)
+    return parsed
+
+
+def parse_screener_company_html(symbol: str, html: str, *, url: str = "") -> Dict[str, Any]:
+    """Parses Screener.in public company HTML into capture payload for `score_company_capture`."""
+    sym = _normalize_symbol(symbol)
+    raw_html = str(html or "")
+    if not raw_html.strip():
+        return {"ok": False, "error": "EMPTY_HTML"}
+
+    title = sym
+    ratios: Dict[str, Any] = {}
+    announcements: List[Dict[str, str]] = []
+    cons_list: List[str] = []
+    clean_text = ""
+
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        if soup.title and soup.title.string:
+            title = str(soup.title.string).strip()
+        lower_t = title.lower()
+        if any(tok in lower_t for tok in ("register - screener", "login - screener", "page not found", "404")):
+            return {"ok": False, "error": "NOT_FOUND_OR_LOGIN", "title": title}
+
+        for li in soup.select("#top-ratios li"):
+            n_el = li.select_one(".name")
+            v_el = li.select_one(".value")
+            if n_el and v_el:
+                k = n_el.get_text(" ", strip=True)
+                v = v_el.get_text(" ", strip=True)
+                if k:
+                    ratios[k] = v
+
+        # Compounded sales/profit growth (TTM prioritized over 3 Years)
+        for tbl in soup.select("table.ranges-table"):
+            hdr_el = tbl.select_one("th")
+            h_txt = hdr_el.get_text(" ", strip=True).lower() if hdr_el else ""
+            row_map: Dict[str, str] = {}
+            for tr in tbl.select("tr")[1:]:
+                tds = [td.get_text(" ", strip=True) for td in tr.select("td")]
+                if len(tds) >= 2:
+                    row_map[tds[0].rstrip(":").strip().lower()] = tds[1]
+            chosen = row_map.get("ttm") or row_map.get("3 years") or row_map.get("last year")
+            if chosen is not None and _parse_float(chosen) is not None:
+                if "sales growth" in h_txt and "Sales growth" not in ratios:
+                    ratios["Sales growth"] = chosen
+                elif "profit growth" in h_txt and "Profit growth" not in ratios:
+                    ratios["Profit growth"] = chosen
+
+        # Balance sheet fallback for Debt / Equity when absent from top-ratios
+        if _find_metric(ratios, "debt to equity", "debt / eq", "d/e") is None:
+            bs_sec = soup.select_one("#balance-sheet")
+            if bs_sec is not None:
+                borrowings: Optional[float] = None
+                eq_cap: Optional[float] = None
+                reserves: Optional[float] = None
+                for tr in bs_sec.select("tbody tr"):
+                    tds = [td.get_text(" ", strip=True) for td in tr.select("td")]
+                    if len(tds) < 2:
+                        continue
+                    label = tds[0].lower()
+                    latest_val = _parse_bs_number(tds[-1])
+                    if latest_val is None:
+                        continue
+                    if "borrow" in label and borrowings is None:
+                        borrowings = latest_val
+                    elif "equity capital" in label and eq_cap is None:
+                        eq_cap = latest_val
+                    elif "reserves" in label and reserves is None:
+                        reserves = latest_val
+                if borrowings is not None and (eq_cap is not None or reserves is not None):
+                    net_worth = (eq_cap or 0.0) + (reserves or 0.0)
+                    if net_worth > 0.0:
+                        ratios["Debt to equity"] = f"{round(max(0.0, borrowings) / net_worth, 2):.2f}"
+
+        # Documents / corporate announcements (keep actual filings ahead of annual report archive links)
+        doc_sec = soup.select_one("#documents")
+        ann_scope = doc_sec.select("ul.list-links li") if doc_sec is not None else soup.select(".announcements li, ul.list-links li")
+        real_anns: List[str] = []
+        annual_anns: List[str] = []
+        for li in ann_scope:
+            txt = li.get_text(" ", strip=True)
+            if not txt or len(txt) < 10:
+                continue
+            cleaned = txt[:240]
+            if cleaned.lower().startswith("annual report "):
+                annual_anns.append(cleaned)
+            else:
+                real_anns.append(cleaned)
+        announcements = [{"title": ln} for ln in (real_anns + annual_anns[:2])[:25]]
+
+        for li in soup.select(".cons li"):
+            c_txt = li.get_text(" ", strip=True)
+            if c_txt:
+                cons_list.append(c_txt)
+
+        clean_text = soup.get_text(" ", strip=True)
+    else:  # pragma: no cover - bs4 fallback
+        t_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+        if t_m:
+            title = re.sub(r"\s+", " ", t_m.group(1)).strip()
+        clean_text = re.sub(r"<[^>]+>", " ", raw_html)
+        clean_text = re.sub(r"\s+", " ", clean_text)
+
+    if _find_metric(ratios, "pledged") is None and clean_text:
+        p_m = re.search(
+            r"Pledged\s*(?:percentage|holding|shares)?[^0-9%]{0,36}(\d+(?:\.\d+)?)\s*%",
+            clean_text,
+            flags=re.IGNORECASE,
+        )
+        if p_m:
+            ratios["Pledged percentage"] = f"{p_m.group(1)}%"
+
+    numeric_ratio_count = sum(1 for v in ratios.values() if _parse_float(v) is not None)
+    if numeric_ratio_count == 0 and not announcements:
+        return {"ok": False, "error": "NO_RATIOS_OR_DOCS_PARSED", "title": title}
+
+    clean_title = re.sub(r"\s+share\s+price\s*$", "", title.split("|")[0], flags=re.IGNORECASE).strip()
+    return {
+        "ok": True,
+        "symbol": sym,
+        "title": clean_title or sym,
+        "url": url or f"https://www.screener.in/company/{sym}/consolidated/",
+        "captured_at": _now_ist_iso(),
+        "ratios": ratios,
+        "announcements": announcements,
+        "cons": cons_list[:8],
+    }
+
+
+def _symbol_match_tokens(symbol: str, company_name: str = "") -> Tuple[str, List[str]]:
+    sym = _normalize_symbol(symbol)
+    words = [
+        re.sub(r"[^a-z0-9]", "", w.lower())
+        for w in str(company_name or "").split()
+    ]
+    core = [w for w in words if len(w) >= 3 and w not in _COMPANY_NAME_STOPWORDS]
+    phrases: List[str] = []
+    if len(core) >= 2:
+        phrases.append(f"{core[0]} {core[1]}")
+    for w in core:
+        if len(w) >= 7 and w not in _GENERIC_SOLO_WORDS:
+            phrases.append(w)
+    return sym, list(dict.fromkeys(phrases))
+
+
+def match_live_news_for_symbol(
+    symbol: str,
+    headlines: Sequence[Dict[str, Any]],
+    *,
+    company_name: str = "",
+) -> List[Dict[str, Any]]:
+    """Matches breaking RSS/Dhan headlines cleanly against ticker symbols or multi-word company names."""
+    sym, name_phrases = _symbol_match_tokens(symbol, company_name=company_name)
+    if not sym:
+        return []
+    short_sym_re = re.compile(rf"\b{re.escape(sym)}\b") if len(sym) <= 3 else re.compile(
+        rf"\b{re.escape(sym)}\b", flags=re.IGNORECASE
+    )
+    matched: List[Dict[str, Any]] = []
+    for item in headlines:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        stock_tag = _normalize_symbol(str(item.get("stock") or item.get("symbol") or ""))
+        if not title and not stock_tag:
+            continue
+        title_l = title.lower()
+        is_hit = bool(
+            (stock_tag and stock_tag == sym)
+            or (title and short_sym_re.search(title))
+            or any(re.search(rf"\b{re.escape(ph)}\b", title_l) for ph in name_phrases)
+        )
+        if is_hit:
+            matched.append(dict(item))
+    return matched
+
+
+def fetch_live_market_news_direct(
+    *,
+    ttl_s: float = 90.0,
+    timeout_s: float = 2.5,
+    feeds: Optional[Sequence[Tuple[str, str]]] = None,
+    extra_headlines: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetches low-latency Indian market RSS headlines concurrently (~50-300ms) with cache."""
+    now_ts = time.time()
+    use_default = feeds is None
+    if use_default and ttl_s > 0.0:
+        with _NEWS_CACHE_LOCK:
+            cached_items = _NEWS_CACHE.get("items") or []
+            if cached_items and (now_ts - float(_NEWS_CACHE.get("ts") or 0.0)) <= ttl_s:
+                items = [dict(x) for x in cached_items]
+            else:
+                items = []
+    else:
+        items = []
+
+    if not items:
+        target_feeds = list(feeds if feeds is not None else DEFAULT_LIVE_NEWS_FEEDS)
+
+        def _pull_rss(src_name: str, feed_url: str) -> List[Dict[str, Any]]:
+            fetched = _fetch_url_text(feed_url, timeout_s=timeout_s)
+            if not fetched or not fetched[2]:
+                return []
+            out_rows: List[Dict[str, Any]] = []
+            try:
+                root = ET.fromstring(fetched[2])
+                for it in root.findall(".//item")[:40]:
+                    ttl = str(it.findtext("title") or "").strip()
+                    if not ttl:
+                        continue
+                    out_rows.append({
+                        "source": src_name,
+                        "title": ttl,
+                        "published": str(it.findtext("pubDate") or "").strip(),
+                        "link": str(it.findtext("link") or "").strip(),
+                    })
+            except Exception:
+                return []
+            return out_rows
+
+        fetched_rows: List[Dict[str, Any]] = []
+        if target_feeds:
+            with ThreadPoolExecutor(max_workers=min(4, len(target_feeds))) as pool:
+                futs = [pool.submit(_pull_rss, nm, u) for nm, u in target_feeds]
+                for fut in futs:
+                    try:
+                        fetched_rows.extend(fut.result(timeout=timeout_s + 0.5))
+                    except Exception:
+                        continue
+        items = fetched_rows
+        if use_default and ttl_s > 0.0 and items:
+            with _NEWS_CACHE_LOCK:
+                _NEWS_CACHE["ts"] = now_ts
+                _NEWS_CACHE["items"] = [dict(x) for x in items]
+
+    combined: List[Dict[str, Any]] = []
+    seen_titles: set = set()
+    for src in list(extra_headlines or []) + list(items):
+        if not isinstance(src, dict):
+            continue
+        t = str(src.get("title") or "").strip()
+        key = t.lower()
+        if not t or key in seen_titles:
+            continue
+        seen_titles.add(key)
+        combined.append(dict(src))
+    return combined
+
+
+def _merge_company_into_intel_file(company_scored: Dict[str, Any], intel_path: Optional[Path] = None) -> None:
+    target = intel_path or DEFAULT_INTEL_PATH
+    with _INTEL_FILE_LOCK:
+        existing = _read_json_safe(target) or {"screen_candidates": [], "companies": {}}
+        companies = existing.get("companies") if isinstance(existing.get("companies"), dict) else {}
+        companies[company_scored["symbol"]] = company_scored
+        existing["companies"] = companies
+        existing["company_snapshot"] = company_scored
+        existing["generated_at_ist"] = _now_ist_iso()
+        existing["status"] = "OK"
+        _atomic_write_json(target, existing)
+
+
+def fetch_company_direct(
+    symbol: str,
+    *,
+    persist: bool = True,
+    intel_path: Optional[Path] = None,
+    timeout_s: float = 4.0,
+    include_live_news: bool = True,
+    extra_headlines: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Fetches & scores Screener company HTML + zero-lag RSS news directly in pure Python."""
+    sym = _normalize_symbol(symbol)
+    if not sym:
+        return {"status": "ERROR", "error": "INVALID_SYMBOL"}
+
+    encoded = urllib.parse.quote(sym)
+    urls_to_try = [
+        f"https://www.screener.in/company/{encoded}/consolidated/",
+        f"https://www.screener.in/company/{encoded}/",
+    ]
+    parsed: Optional[Dict[str, Any]] = None
+    for candidate_url in urls_to_try:
+        fetched = _fetch_url_text(candidate_url, timeout_s=timeout_s)
+        if not fetched:
+            continue
+        _, final_url, html = fetched
+        cand = parse_screener_company_html(sym, html, url=final_url)
+        if cand.get("ok"):
+            parsed = cand
+            break
+
+    if parsed is None:
+        search_res = _fetch_url_text(
+            f"https://www.screener.in/api/company/search/?q={urllib.parse.quote_plus(sym)}",
+            timeout_s=min(timeout_s, 3.0),
+        )
+        if search_res and search_res[2]:
+            try:
+                matches = json.loads(search_res[2])
+                if isinstance(matches, list) and matches:
+                    rel_url = str(matches[0].get("url") or "").strip()
+                    if rel_url.startswith("/"):
+                        fetched = _fetch_url_text(f"https://www.screener.in{rel_url}", timeout_s=timeout_s)
+                        if fetched:
+                            cand = parse_screener_company_html(sym, fetched[2], url=fetched[1])
+                            if cand.get("ok"):
+                                parsed = cand
+            except Exception:
+                pass
+
+    if parsed is None:
+        return {"status": "DIRECT_FETCH_FAILED", "symbol": sym}
+
+    matched_news: List[Dict[str, Any]] = []
+    if include_live_news:
+        try:
+            all_news = fetch_live_market_news_direct(extra_headlines=extra_headlines)
+            matched_news = match_live_news_for_symbol(
+                sym, all_news, company_name=str(parsed.get("title") or "")
+            )
+        except Exception:
+            matched_news = []
+
+    merged_anns = list(parsed.get("announcements") or [])
+    if matched_news:
+        live_rows = [
+            {"title": f"[{n.get('source', 'NEWS')}] {n['title']}"}
+            for n in matched_news[:6]
+            if n.get("title")
+        ]
+        merged_anns = live_rows + merged_anns
+
+    scored = score_company_capture(
+        sym,
+        {
+            "symbol": sym,
+            "title": parsed.get("title") or sym,
+            "url": parsed.get("url"),
+            "captured_at": parsed.get("captured_at") or _now_ist_iso(),
+            "ratios": parsed.get("ratios") or {},
+            "announcements": merged_anns,
+        },
+    )
+    cons_notes = list(parsed.get("cons") or [])
+    if cons_notes:
+        scored["screener_cons"] = cons_notes
+    if matched_news:
+        scored["live_news"] = matched_news[:6]
+    scored["data_origin"] = "DIRECT_PYTHON_SCREENER"
+    scored["age_hours"] = 0.0
+    scored["is_stale"] = False
+    scored["lag_note"] = (
+        "Fundamentals/filings refreshed directly via Python Screener HTML + live RSS news fusion."
+        if matched_news
+        else SCREENER_INTRADAY_LAG_NOTE
+    )
+
+    if persist:
+        _merge_company_into_intel_file(scored, intel_path=intel_path)
+
+    return {
+        "status": "OK",
+        "source": "DIRECT_PYTHON_SCREENER",
+        "extension_connected": False,
+        "lag_note": scored["lag_note"],
+        "company_snapshot": scored,
+        "symbol_match": scored,
+        "live_news": matched_news[:6],
+    }
+
+
+def refresh_companies_direct(
+    symbols: Sequence[str],
+    *,
+    max_workers: int = 4,
+    timeout_s: float = 4.0,
+    intel_path: Optional[Path] = None,
+    max_age_hours: float = 12.0,
+    include_live_news: bool = True,
+) -> Dict[str, Any]:
+    """Concurrently warms Screener company cache in pure Python for a list of F&O tickers."""
+    clean_syms = list(dict.fromkeys(_normalize_symbol(s) for s in symbols if _normalize_symbol(s)))
+    existing = load_latest_screener_intel(intel_path=intel_path)
+    to_fetch: List[str] = []
+    skipped_fresh: List[str] = []
+    for s in clean_syms:
+        sm = lookup_symbol_intel(s, existing, max_age_hours=max_age_hours)
+        if (
+            sm
+            and not sm.get("is_stale")
+            and (
+                sm.get("data_origin") == "DIRECT_PYTHON_SCREENER"
+                or (sm.get("metrics") or {}).get("pledged_pct") is not None
+            )
+        ):
+            skipped_fresh.append(s)
+        else:
+            to_fetch.append(s)
+
+    refreshed: List[str] = []
+    failed: List[str] = []
+    if to_fetch:
+        shared_news = fetch_live_market_news_direct() if include_live_news else []
+        with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(to_fetch)))) as pool:
+            futs = {
+                s: pool.submit(
+                    fetch_company_direct,
+                    s,
+                    persist=False,
+                    timeout_s=timeout_s,
+                    include_live_news=False,
+                )
+                for s in to_fetch
+            }
+            target = intel_path or DEFAULT_INTEL_PATH
+            with _INTEL_FILE_LOCK:
+                doc = _read_json_safe(target) or {"screen_candidates": [], "companies": {}}
+                companies = doc.get("companies") if isinstance(doc.get("companies"), dict) else {}
+                for s, fut in futs.items():
+                    try:
+                        res = fut.result(timeout=timeout_s + 2.0)
+                    except Exception:
+                        res = None
+                    snap = res.get("company_snapshot") if (isinstance(res, dict) and res.get("status") == "OK") else None
+                    if isinstance(snap, dict):
+                        if shared_news:
+                            m_news = match_live_news_for_symbol(s, shared_news, company_name=str(snap.get("name") or ""))
+                            if m_news:
+                                anns = [{"title": f"[{n.get('source', 'NEWS')}] {n['title']}"} for n in m_news[:5]] + [
+                                    {"title": a} for a in (snap.get("announcements") or [])
+                                ]
+                                snap = score_company_capture(
+                                    s,
+                                    {
+                                        "symbol": s,
+                                        "title": snap.get("name") or s,
+                                        "url": snap.get("url"),
+                                        "captured_at": snap.get("captured_at") or _now_ist_iso(),
+                                        "ratios": snap.get("ratios") or {},
+                                        "announcements": anns,
+                                    },
+                                )
+                                snap["live_news"] = m_news[:5]
+                                snap["data_origin"] = "DIRECT_PYTHON_SCREENER"
+                                snap["age_hours"] = 0.0
+                                snap["is_stale"] = False
+                        companies[s] = snap
+                        refreshed.append(s)
+                    else:
+                        failed.append(s)
+                if refreshed:
+                    doc["companies"] = companies
+                    doc["generated_at_ist"] = _now_ist_iso()
+                    doc["status"] = "OK"
+                    _atomic_write_json(target, doc)
+
+    return {
+        "status": "OK",
+        "refreshed": refreshed,
+        "skipped_fresh": skipped_fresh,
+        "failed": failed,
+    }
+
+
+def _parse_simple_screen_filters(query: str) -> List[Tuple[str, str, float]]:
+    """Extracts basic numeric metric clauses like 'Return on capital employed > 15'."""
+    key_map = {
+        "sales growth": "sales_growth_pct",
+        "profit growth": "profit_growth_pct",
+        "return on capital employed": "roce_pct",
+        "roce": "roce_pct",
+        "return on equity": "roe_pct",
+        "roe": "roe_pct",
+        "market capitalization": "market_cap_cr",
+        "market cap": "market_cap_cr",
+        "debt to equity": "debt_to_equity",
+        "pledged percentage": "pledged_pct",
+        "stock p/e": "pe",
+    }
+    clauses: List[Tuple[str, str, float]] = []
+    for lhs, op, rhs in re.findall(r"([A-Za-z0-9 /._-]+?)\s*(>=|<=|>|<)\s*(-?\d+(?:\.\d+)?)", str(query or "")):
+        norm = re.sub(r"\s+", " ", lhs.strip().lower())
+        norm = re.sub(r"^(?:and|or)\s+", "", norm)
+        metric_k = key_map.get(norm)
+        if metric_k:
+            try:
+                clauses.append((metric_k, op, float(rhs)))
+            except ValueError:
+                pass
+    return clauses
+
+
+def run_local_screen(
+    query: str = DEFAULT_SCREENER_QUERY,
+    *,
+    intel_path: Optional[Path] = None,
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    """Filters locally cached/refreshed Screener company universe in Python without Chrome login."""
+    data = load_latest_screener_intel(intel_path=intel_path)
+    pool_map: Dict[str, Dict[str, Any]] = {}
+    for s_sym, raw in (data.get("companies") or {}).items():
+        if isinstance(raw, dict):
+            norm_s = _normalize_symbol(s_sym)
+            if norm_s:
+                pool_map[norm_s] = _enrich_and_rescore_company_entry(
+                    norm_s, raw, fallback_age_hours=data.get("age_hours")
+                )
+    for cand in data.get("screen_candidates") or []:
+        if isinstance(cand, dict):
+            norm_s = _normalize_symbol(str(cand.get("symbol") or ""))
+            if norm_s and norm_s not in pool_map:
+                pool_map[norm_s] = _enrich_and_rescore_company_entry(
+                    norm_s, cand, fallback_age_hours=data.get("age_hours")
+                )
+
+    filters = _parse_simple_screen_filters(query)
+    matched: List[Dict[str, Any]] = []
+    for sym, entry in pool_map.items():
+        metrics = entry.get("metrics") or {}
+        ok = True
+        for m_key, op, thresh in filters:
+            val = metrics.get(m_key)
+            if val is None:
+                continue  # Don't drop legacy entries lacking an optional ratio column
+            fval = float(val)
+            if op == ">" and not (fval > thresh):
+                ok = False
+            elif op == ">=" and not (fval >= thresh):
+                ok = False
+            elif op == "<" and not (fval < thresh):
+                ok = False
+            elif op == "<=" and not (fval <= thresh):
+                ok = False
+            if not ok:
+                break
+        if ok:
+            matched.append(entry)
+
+    matched.sort(
+        key=lambda e: (float(e.get("bot_score") or 0.0), float(((e.get("metrics") or {}).get("market_cap_cr") or 0.0))),
+        reverse=True,
+    )
+    return matched[: max(1, int(limit))]
+
+
 def _dispatch_or_cached(
     job_type: str,
     symbol: str = "",
@@ -938,9 +1537,13 @@ def _dispatch_or_cached(
     port: int = 8776,
     timeout_s: float = 12.0,
     intel_path: Optional[Path] = None,
+    allow_direct_http: bool = True,
+    prefer_cache_max_age_hours: float = 6.0,
+    include_live_news: bool = True,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
     health = is_bridge_running(host=host, port=port)
-    if health.get("running") and health.get("extension_connected"):
+    if health.get("running") and health.get("extension_connected") and not force_refresh:
         res = _http_json(
             f"http://{host}:{port}/enqueue",
             payload={
@@ -965,25 +1568,77 @@ def _dispatch_or_cached(
                 snap_live["lag_note"] = SCREENER_INTRADAY_LAG_NOTE
                 out["company_snapshot"] = snap_live
             return out
-        return {
+        if job_type == "company" and symbol and allow_direct_http:
+            direct = fetch_company_direct(
+                symbol, persist=True, intel_path=intel_path, timeout_s=min(timeout_s, 4.0), include_live_news=include_live_news
+            )
+            if direct.get("status") == "OK":
+                return direct
+        fallback_payload = {
             "source": "EXTENSION_TIMEOUT_FALLBACK",
             "extension_connected": bool(health.get("extension_connected")),
             "cached_fallback": True,
             "job_response": res,
             **load_latest_screener_intel(symbol=symbol or None, intel_path=intel_path),
         }
+        if job_type == "screen":
+            fallback_payload["local_screen_candidates"] = run_local_screen(query or DEFAULT_SCREENER_QUERY, intel_path=intel_path)
+        return fallback_payload
+
+    if job_type == "company" and symbol:
+        cached_check = load_latest_screener_intel(symbol=symbol, intel_path=intel_path)
+        sm = cached_check.get("symbol_match")
+        cache_is_rich_fresh = bool(
+            not force_refresh
+            and isinstance(sm, dict)
+            and not sm.get("is_stale")
+            and isinstance(sm.get("age_hours"), (int, float))
+            and float(sm["age_hours"]) <= float(prefer_cache_max_age_hours)
+            and (
+                sm.get("data_origin") == "DIRECT_PYTHON_SCREENER"
+                or (sm.get("metrics") or {}).get("pledged_pct") is not None
+                or (sm.get("metrics") or {}).get("sales_growth_pct") is not None
+            )
+        )
+        if cache_is_rich_fresh and isinstance(sm, dict):
+            live_hits = (
+                match_live_news_for_symbol(symbol, fetch_live_market_news_direct(), company_name=str(sm.get("name") or ""))
+                if include_live_news
+                else []
+            )
+            return {
+                "source": "CACHED_SCREENER_INTEL",
+                "bridge_running": bool(health.get("running")),
+                "extension_connected": bool(health.get("extension_connected")),
+                "company_snapshot": sm,
+                "live_news": live_hits[:6],
+                **cached_check,
+            }
+        if allow_direct_http:
+            direct = fetch_company_direct(
+                symbol,
+                persist=True,
+                intel_path=intel_path,
+                timeout_s=min(float(timeout_s), 5.0),
+                include_live_news=include_live_news,
+            )
+            if direct.get("status") == "OK":
+                return direct
 
     cached = load_latest_screener_intel(symbol=symbol or None, intel_path=intel_path)
-    return {
+    out_cached: Dict[str, Any] = {
         "source": "CACHED_SCREENER_INTEL",
         "bridge_running": bool(health.get("running")),
         "extension_connected": bool(health.get("extension_connected")),
         "note": (
-            "Screener Chrome extension is not actively polling :8776; returning cached intelligence. "
-            "Open Screener.in in Chrome with the Screener Bridge extension enabled & start guardian for live scrape."
+            "Screener Chrome extension is offline; served from local cache"
+            + (" / direct Python fallback." if allow_direct_http else ".")
         ),
         **cached,
     }
+    if job_type == "screen":
+        out_cached["local_screen_candidates"] = run_local_screen(query or DEFAULT_SCREENER_QUERY, intel_path=intel_path)
+    return out_cached
 
 
 def query_company(
@@ -992,8 +1647,13 @@ def query_company(
     port: int = 8776,
     timeout_s: float = 12.0,
     intel_path: Optional[Path] = None,
+    *,
+    allow_direct_http: bool = True,
+    prefer_cache_max_age_hours: float = 6.0,
+    include_live_news: bool = True,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
-    """Queries live Screener.in company fundamentals/announcements via Chrome extension or returns cached intel."""
+    """Queries Screener company fundamentals & filings directly in Python (or Chrome :8776 when connected)."""
     sym = _normalize_symbol(symbol)
     if not sym:
         return {"status": "ERROR", "error": "INVALID_SYMBOL"}
@@ -1004,6 +1664,10 @@ def query_company(
         port=port,
         timeout_s=timeout_s,
         intel_path=intel_path,
+        allow_direct_http=allow_direct_http,
+        prefer_cache_max_age_hours=prefer_cache_max_age_hours,
+        include_live_news=include_live_news,
+        force_refresh=force_refresh,
     )
 
 
@@ -1014,7 +1678,7 @@ def run_screen(
     timeout_s: float = 15.0,
     intel_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Runs a live Screener.in query via Chrome extension or returns cached screen candidates."""
+    """Runs a Screener query via Chrome extension or falls back to local Python F&O screening."""
     return _dispatch_or_cached(
         job_type="screen",
         query=query,

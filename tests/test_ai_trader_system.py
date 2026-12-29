@@ -641,6 +641,94 @@ def test_screener_bridge_routine_sebi_filings_and_screen_staleness(tmp_path: Pat
     assert live_match is not None and live_match["risk_bucket"] == "LOW_RISK" and live_match["is_stale"] is False
 
 
+def test_screener_direct_python_html_rss_news_and_local_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intel_path = tmp_path / "screener_direct.json"
+    monkeypatch.setattr(screener_bridge, "DEFAULT_INTEL_PATH", intel_path)
+    monkeypatch.setattr(screener_bridge, "is_bridge_running", lambda **_kw: {"running": False, "extension_connected": False})
+    screener_bridge._NEWS_CACHE["ts"] = 0.0
+    screener_bridge._NEWS_CACHE["items"] = []
+
+    mfsl_html = """
+    <html><head><title>Max Financial Services Ltd share price | Screener</title></head><body>
+      <ul id="top-ratios">
+        <li><span class="name">Market Cap</span><span class="value">₹ 48,523 Cr.</span></li>
+        <li><span class="name">Stock P/E</span><span class="value">263</span></li>
+        <li><span class="name">ROCE</span><span class="value">2.87 %</span></li>
+      </ul>
+      <table class="ranges-table"><tr><th>Compounded Sales Growth</th></tr><tr><td>TTM:</td><td>18%</td></tr></table>
+      <table class="ranges-table"><tr><th>Compounded Profit Growth</th></tr><tr><td>TTM:</td><td>-22%</td></tr></table>
+      <section id="balance-sheet"><tbody>
+        <tr><td>Equity Capital</td><td>69</td></tr>
+        <tr><td>Reserves</td><td>6,679</td></tr>
+        <tr><td>Borrowings +</td><td>1,350</td></tr>
+      </tbody></section>
+      <section id="documents"><ul class="list-links">
+        <li>Annual Report 2026 from bse</li>
+        <li>Closure of Trading Window 28 Dec - Q3 results</li>
+      </ul></section>
+      <section id="shareholding">Pledged percentage 43.7 %</section>
+    </body></html>
+    """
+    bel_html = """
+    <html><head><title>Bharat Electronics Ltd share price | Screener</title></head><body>
+      <ul id="top-ratios">
+        <li><span class="name">Market Cap</span><span class="value">₹ 2,15,000 Cr.</span></li>
+        <li><span class="name">Stock P/E</span><span class="value">42.0</span></li>
+        <li><span class="name">ROCE</span><span class="value">31.5 %</span></li>
+      </ul>
+      <table class="ranges-table"><tr><th>Compounded Sales Growth</th></tr><tr><td>TTM:</td><td>24%</td></tr></table>
+      <table class="ranges-table"><tr><th>Compounded Profit Growth</th></tr><tr><td>TTM:</td><td>29%</td></tr></table>
+      <section id="documents"><ul class="list-links">
+        <li>Order win Rs 2,500 Cr defence radar contract awarded</li>
+      </ul></section>
+    </body></html>
+    """
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+      <item><title>SEBI imposes penalty in Max Financial matter after inquiry</title><pubDate>Tue, 29 Dec 2026 09:20:00 +0530</pubDate><link>https://example.com/1</link></item>
+      <item><title>BEL bags major capacity expansion clearance</title><pubDate>Tue, 29 Dec 2026 09:21:00 +0530</pubDate><link>https://example.com/2</link></item>
+    </channel></rss>"""
+
+    def _fake_fetch(url: str, timeout_s: float = 4.0):
+        if "/company/MFSL/" in url:
+            return (200, url, mfsl_html)
+        if "/company/BEL/" in url:
+            return (200, url, bel_html)
+        if "economictimes" in url or "livemint" in url:
+            return (200, url, rss_xml)
+        return None
+
+    monkeypatch.setattr(screener_bridge, "_fetch_url_text", _fake_fetch)
+
+    res_mfsl = screener_bridge.query_company("MFSL", intel_path=intel_path)
+    assert res_mfsl["source"] == "DIRECT_PYTHON_SCREENER"
+    snap_mfsl = res_mfsl["company_snapshot"]
+    assert snap_mfsl["metrics"]["pledged_pct"] == pytest.approx(43.7, abs=0.1)
+    assert snap_mfsl["metrics"]["debt_to_equity"] == pytest.approx(0.20, abs=0.02)
+    assert snap_mfsl["metrics"]["sales_growth_pct"] == pytest.approx(18.0, abs=0.1)
+    assert snap_mfsl["metrics"]["profit_growth_pct"] == pytest.approx(-22.0, abs=0.1)
+    assert "PROMOTER_PLEDGE_43.7%" in snap_mfsl["risk_flags"]
+    assert "KW:SEBI" in snap_mfsl["risk_flags"]
+    assert snap_mfsl["risk_bucket"] == "BLOCKED"
+    assert res_mfsl["live_news"]
+
+    res_bel = screener_bridge.query_company("BEL", intel_path=intel_path)
+    assert res_bel["company_snapshot"]["risk_bucket"] == "LOW_RISK"
+    assert res_bel["company_snapshot"]["bot_score"] >= 80.0
+
+    # Subsequent read reuses rich fresh local cache without re-scraping HTML
+    monkeypatch.setattr(screener_bridge, "_fetch_url_text", lambda *_a, **_kw: None)
+    cached_bel = screener_bridge.query_company("BEL", intel_path=intel_path)
+    assert cached_bel["source"] == "CACHED_SCREENER_INTEL"
+    assert cached_bel["company_snapshot"]["risk_bucket"] == "LOW_RISK"
+
+    screened = screener_bridge.run_screen(intel_path=intel_path)
+    local_syms = [c["symbol"] for c in screened.get("local_screen_candidates") or []]
+    assert "BEL" in local_syms and "MFSL" not in local_syms
+
+
+
 # ==============================================================================
 # 3. Armed Spot-Barrier Triggers
 # ==============================================================================

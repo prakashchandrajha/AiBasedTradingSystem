@@ -897,6 +897,7 @@ def _compact_setup_row(st: Dict[str, Any]) -> Dict[str, Any]:
         "best_contract": rec.get("tradingsymbol"),
         "best_ask": rec.get("premium"),
         "best_spread_pct": rec.get("spread_pct"),
+        "best_low_premium": bool(rec.get("low_premium_flag")),
         "hurdle_3x_pts": rec.get("hurdle_3x_pts"),
         "max_affordable_lots": rec.get("max_affordable_lots"),
         "mc_ev_inr": mc.get("expected_value_inr"),
@@ -1029,6 +1030,7 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
         lines.append(f"TopTurn: {t_s}")
     for r in rep.get("candidates") or []:
         ban_tag = " [E4_BAN]" if r.get("delivery_blocked") else ""
+        lp_tag = " [LowPrem]" if r.get("best_low_premium") else ""
         vw_tag = "v" if r.get("vwap_aligned", True) else "xVW"
         er_str = f" ER={r['efficiency_ratio']}" if r.get("efficiency_ratio") is not None else ""
         rviv_str = f" RV/IV={r['rv_iv_ratio']}" if r.get("rv_iv_ratio") is not None else ""
@@ -1047,7 +1049,7 @@ def _format_radar_text(rep: Dict[str, Any]) -> str:
             w_s = "(box)" if r.get("scalp_wall_boxed") else ("(cap)" if r.get("scalp_wall_capped") else "")
             scalp_str = f" Scalp=₹{r['scalp_target']}(+₹{r['scalp_net_profit_inr']:.0f},{r.get('scalp_r_multiple')}R{w_s})"
         lines.append(
-            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{scalp_str}{place_str}{re_str}{tm_str}{ban_tag}"
+            f"  {r['symbol']:<10} {r['setup_type']:<13} {r['bias']}({vw_tag}) sc={r['score']} spot={r['spot']}({r['chg_pct']:+}%) VWAP={r['vwap']} 15mATR={r['atr_15m']}{er_str}{rviv_str} | CE>{r['ce_trigger']} PE<{r['pe_trigger']} SL={r['spot_sl_hint']} | W={r['put_wall']}/{r['call_wall']}({r['put_headroom_atr']}/{r['call_headroom_atr']}ATR) {r['gex_regime']} | {r['best_contract']}@₹{r['best_ask']} sp={r['best_spread_pct']}% 3x={r['hurdle_3x_pts']} {ev_str}{scalp_str}{place_str}{re_str}{tm_str}{lp_tag}{ban_tag}"
         )
     return "\n".join(lines)
 

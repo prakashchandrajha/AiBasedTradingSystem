@@ -192,6 +192,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `STAND_ASIDE` | A deliberate no-trade decision. | None; journal it and move on. |
 | `STARTUP_RECONCILE` | Guardian startup reconciliation ran. | Read its status; a mismatch latches SAFE MODE. |
 | `STOP_INSIDE_OPTION_NOISE` | The stop is inside 0.5σ of option noise. | Widen the stop before entry; never widen it afterwards. |
+| `STOP_INSIDE_SPOT_NOISE` | Entry `spot_stop_loss` is inside `0.65 × 15m` Spot ATR noise (`#24 MFSL` whip protection). | Widen `spot_stop_loss` to at least `0.65–1.25 × 15m` Spot ATR outside structure before entry. |
 | `STOP_LOSS` | Guardian stop-loss exit message prefix. | Accept the exit; journal the reason. |
 | `TRADE_OPENED` | Alert: a trade opened. | Manage it per `03`. |
 | `TRAIL_UPDATE_FAILED` | The stop update failed. | The old stop stands: retry once, then alert. |

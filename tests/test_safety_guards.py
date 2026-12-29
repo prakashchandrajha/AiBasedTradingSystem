@@ -358,3 +358,86 @@ def test_order_rejection_streak_latches_safe_mode_and_respects_clear_window(
     assert r_after_clr["status"] == "OPENED_TRADE"
     assert not sm_p.exists()
 
+
+def test_stop_inside_spot_noise_and_low_premium_strike_deprioritization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from execution.data.live_kite_feed import LiveMarketSnapshot, OptionStrikeData
+    from tests.test_ai_trader_system import _FakeFeed, _authorize, _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 29, 10, 22, tzinfo=IST)
+    feed = _FakeFeed(universe=["MFSL"], lot_size=400)
+    feed.spot_ltps["MFSL"] = 1428.0
+    feed.contract_quotes["MFSL27JAN1440CE"] = {"ltp": 44.85, "bid": 44.60, "ask": 44.85, "mark": 44.75, "oi": 300000, "volume": 20000}
+
+    # Build 20 x 5m bars cleanly giving ~11pt 15m ATR (two ~11pt 15m bars)
+    hist_bars: List[Dict[str, Any]] = []
+    for i in range(18):
+        hh = 9 + (15 + i * 5) // 60
+        mm = (15 + i * 5) % 60
+        hist_bars.append({
+            "date": f"2026-12-29T{hh:02d}:{mm:02d}:00+05:30",
+            "open": 1424.0, "high": 1431.0, "low": 1420.0, "close": 1428.0, "volume": 5000,
+        })
+    feed.fetch_historical_5m_bars = lambda _s, days=2, use_cache=True: hist_bars  # type: ignore[method-assign]
+
+    cp = _make_test_cockpit(tmp_path / "spot_noise", now_dt=market_dt, feed=feed)
+    cp._mc_engine = None
+    cp._mc_engine_attempted = True
+
+    # Entry with #24 MFSL's tight spot_stop_loss (1423.2 = 4.8pt < 0.65 x 11.0 = 7.15pt) must be rejected
+    rej = _authorize(
+        cp, "MFSL", "CE", "MFSL27JAN1440CE",
+        lots=1, stop_loss_option=39.5, spot_stop_loss=1423.2, now_ist=market_dt,
+    )
+    assert rej["status"] == "REJECTED"
+    assert "STOP_INSIDE_SPOT_NOISE" in rej["reason"]
+
+    # Clean structural spot_stop_loss >= 0.75 x ATR succeeds (15pt room >= 12.38pt floor)
+    ok = _authorize(
+        cp, "MFSL", "CE", "MFSL27JAN1440CE",
+        lots=1, stop_loss_option=41.5, spot_stop_loss=1413.0, now_ist=market_dt,
+    )
+    assert ok["status"] == "OPENED_TRADE", ok
+
+    # Affordable >= Rs 30 strike ranks above sub-Rs 30 strike even inside [0.35..0.75] delta
+    snap = LiveMarketSnapshot(
+        symbol="INFY",
+        spot_symbol="NSE:INFY",
+        spot_price=1120.0,
+        vwap_live=1122.0,
+        prev_close=1130.0,
+        lot_size=400,
+        strike_step=20.0,
+        expiry="2027-01-28",
+        chain=[
+            OptionStrikeData(
+                strike=1120.0, call_oi=200000, put_oi=350000,
+                call_ltp=35.0, put_ltp=14.0, call_change_oi=1000, put_change_oi=1000,
+                call_volume=10000, put_volume=20000,
+                call_bid=34.8, call_ask=35.2, put_bid=13.9, put_ask=14.0,
+            ),
+            OptionStrikeData(
+                strike=1140.0, call_oi=300000, put_oi=250000,
+                call_ltp=24.0, put_ltp=36.0, call_change_oi=1000, put_change_oi=1000,
+                call_volume=10000, put_volume=18000,
+                call_bid=23.8, call_ask=24.2, put_bid=35.7, put_ask=36.0,
+            ),
+        ],
+        contract_map={
+            (1120.0, "PE"): "INFY27JAN1120PE",
+            (1140.0, "PE"): "INFY27JAN1140PE",
+        },
+        price_history=[1120.0] * 10,
+        volume_history=[5000] * 10,
+        fetched_at=time.time(),
+    )
+    ranked = cp._extract_contract_candidates(snap, "PE", 1120.0, 400, atr_5m=3.0, dte_days=20.0)
+    assert ranked[0]["tradingsymbol"] == "INFY27JAN1140PE"
+    assert ranked[0]["low_premium_flag"] is False
+    low_row = next(r for r in ranked if r["tradingsymbol"] == "INFY27JAN1120PE")
+    assert low_row["low_premium_flag"] is True
+
+

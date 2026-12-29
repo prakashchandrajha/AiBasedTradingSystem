@@ -2000,6 +2000,12 @@ class TraderCockpit:
             max_cap = float(getattr(self.policy, "max_position_deployment_inr", self.policy.tier_1_super_setup_budget_inr) or self.policy.tier_1_super_setup_budget_inr)
             max_affordable_lots = int(max_cap // max(1.0, ticket_1lot)) if ticket_1lot > 0 else 0
             friction_pct = round((float(fric.total_friction) / max(1.0, ticket_1lot)) * 100.0, 2)
+            low_prem_floor = float(
+                getattr(self.policy, "low_premium_index_floor_inr", 25.0)
+                if str(snap.symbol).upper() in INDEX_UNDERLYINGS
+                else getattr(self.policy, "low_premium_stock_floor_inr", 30.0)
+            )
+            is_low_prem = bool(low_prem_floor > 0.0 and ref_px < low_prem_floor)
             moneyness = "ATM" if abs(row.strike - atm_strike) < 1e-6 else ("ITM" if ((d_upper == "CE" and row.strike < atm_strike) or (d_upper == "PE" and row.strike > atm_strike)) else "OTM")
 
             candidates.append({
@@ -2023,6 +2029,7 @@ class TraderCockpit:
                 "ticket_1lot_inr": ticket_1lot,
                 "max_affordable_lots": max_affordable_lots,
                 "within_super_budget": ticket_1lot <= self.policy.tier_1_super_setup_budget_inr,
+                "low_premium_flag": is_low_prem,
                 "friction_1lot_inr": fric.total_friction,
                 "friction_pct": friction_pct,
                 "breakeven_pts": fric.friction_per_share,
@@ -2047,7 +2054,7 @@ class TraderCockpit:
                 pass
 
         # Capital-efficient ranking: affordable inside budget first, healthy delta band [0.35..0.75],
-        # lowest spread+friction drag, closest to ATM.
+        # premium >= low-premium drag floor when available, lowest spread+friction drag, closest to ATM.
         def _rank_key(c: Dict[str, Any]) -> Tuple[Any, ...]:
             abs_d = abs(float(c.get("delta") or 0.0))
             in_liquid_delta = 0.35 <= abs_d <= 0.75
@@ -2056,6 +2063,7 @@ class TraderCockpit:
             return (
                 not affordable,
                 not in_liquid_delta,
+                bool(c.get("low_premium_flag", False)),
                 not c.get("telemetry_recommended", False) and total_drag > 3.0,
                 round(total_drag, 2),
                 abs(float(c["strike"]) - atm_strike),
@@ -4257,10 +4265,22 @@ class TraderCockpit:
                     "regime_route": regime_d,
                 }
 
-        # 6c. A stop that sits inside the option's own one-sigma 15-minute swing is a guaranteed
-        # noise stop regardless of thesis quality. Delta+Gamma converts a one-sigma spot move into
-        # the premium swing the stop must survive. Enforced only when real 5m history exists (ATR
-        # known); with no history the gate is skipped rather than guessed.
+        # 6c. A stop that sits inside 15-minute spot or option noise is a guaranteed noise whip
+        # regardless of thesis quality. Enforce BOTH spot_stop_loss >= 0.65 x 15m ATR (matching
+        # Guardian's trail chandelier noise floor) and option risk >= 0.5 x 1-sigma 15m move.
+        # Enforced only when real 5m history exists (ATR known); never guessed when history is missing.
+        if spot_stop_loss is not None and live_spot > 0 and atr_15m_hist > 0:
+            min_spot_room = round(0.65 * float(atr_15m_hist), 2)
+            actual_spot_room = round(abs(float(live_spot) - float(spot_stop_loss)), 2)
+            if min_spot_room > 0 and actual_spot_room < min_spot_room:
+                return {
+                    "status": "REJECTED",
+                    "reason": (
+                        f"STOP_INSIDE_SPOT_NOISE:spot_room_{actual_spot_room:.2f}<0.65×15mATR_{min_spot_room:.2f} "
+                        f"(15mATR={atr_15m_hist})"
+                    ),
+                }
+
         iv_now = 0.0
         if not short_tsym and live_spot > 0 and atr_15m_hist > 0 and strike_val_for_noise > 0:
             iv_now = FrontierAnalyticsEngine.solve_effective_iv(

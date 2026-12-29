@@ -504,6 +504,87 @@ def test_screener_bridge_http_roundtrip_and_risk_scoring(tmp_path: Path) -> None
         srv.stop()
 
 
+def test_screener_bridge_routine_sebi_filings_and_screen_staleness(tmp_path: Path) -> None:
+    # 1. Routine Reg 30 / SAST / PIT statutory boilerplate + SEBI in About raw_text must NOT block
+    routine = screener_bridge.score_company_capture(
+        "MCX",
+        {
+            "ratios": {"ROCE": "71.4%", "ROE": "56.3%", "Market Cap": "₹ 97,917 Cr."},
+            "announcements": [
+                "Disclosure Under Regulation 30 Of The SEBI (LODR) Regulations, 2015 - Investor meet",
+                "Disclosures under Reg. 29(2) of SEBI (SAST) Regulations, 2011 - Stake update",
+                "Intimation under SEBI (Prohibition Of Insider Trading) Regulation, 2015 - Trading window",
+                "Announcement Under Regulation 30 Of SEBI Listing Regulations - Subsidiary update",
+            ],
+            "raw_text": "Multi Commodity Exchange of India Ltd is regulated by SEBI in India.",
+        },
+    )
+    assert routine["risk_bucket"] != "BLOCKED"
+    assert "KW:SEBI" not in routine["risk_flags"]
+
+    # 2. Genuine SEBI enforcement even when filed under Reg 30 or PFUTP must STILL block
+    enforced = screener_bridge.score_company_capture(
+        "ENFORCED",
+        {
+            "ratios": {"ROCE": "20%"},
+            "announcements": [
+                "Disclosure Under Regulation 30 Of SEBI (LODR) Regulations, 2015 - SEBI adjudication order imposes ban",
+            ],
+        },
+    )
+    assert enforced["risk_bucket"] == "BLOCKED"
+    assert "KW:SEBI" in enforced["risk_flags"]
+
+    pfutp = screener_bridge.score_company_capture(
+        "PFUTPCO",
+        {
+            "ratios": {"ROCE": "20%"},
+            "announcements": ["SEBI (PFUTP) investigation against promoters"],
+        },
+    )
+    assert pfutp["risk_bucket"] == "BLOCKED"
+    assert "KW:SEBI" in pfutp["risk_flags"]
+
+    # 3. _href maps company names cleanly to exchange symbol
+    cands = screener_bridge.score_screen_capture(
+        {
+            "tables": [
+                {
+                    "headers": ["Name", "CMP Rs.", "ROCE %"],
+                    "rows": [
+                        {"Name": "Multi Comm. Exc.", "ROCE %": "71.35", "_href": "/company/MCX/consolidated/"},
+                    ],
+                }
+            ]
+        }
+    )
+    assert [c["symbol"] for c in cands] == ["MCX"]
+
+    # 4. Redirected /register/ screen must NOT pass stale screen_candidates as live OK, and stale timestamp flags screen_is_stale
+    intel_path = tmp_path / "screener_intel.json"
+    intel_path.write_text(
+        json.dumps(
+            {
+                "timestamp": "2025-01-01T00:00:00+00:00",
+                "screen_candidates": [{"symbol": "OLD", "bot_score": 80}],
+                "companies": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = screener_bridge.ScreenerBridgeState(intel_path=intel_path)
+    job = state.enqueue(job_type="screen", query="ROCE > 15")
+    out = state.complete_job(
+        job.id,
+        {"result": {"url": "https://www.screener.in/register/", "title": "Register - Screener", "tables": []}},
+    )
+    assert out["status"] == "EXTENSION_LOGIN_REQUIRED"
+    assert out["candidate_count"] == 0
+    assert out["cached_screen_stale"] is True
+    loaded = screener_bridge.load_latest_screener_intel(intel_path=intel_path)
+    assert loaded["screen_is_stale"] is True
+
+
 # ==============================================================================
 # 3. Armed Spot-Barrier Triggers
 # ==============================================================================

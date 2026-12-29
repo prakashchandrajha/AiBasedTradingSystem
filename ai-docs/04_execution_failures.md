@@ -257,6 +257,8 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `TRADE_ALREADY_CLOSED` | Armed exit rule archived because `trade_id` is no longer open. | Normal cleanup; no action needed. |
 | `WAITING_EXIT_CONDITIONS` | Initial `status_reason` of a persisted `arm_exit` rule waiting for trigger conditions. | Inspect via `list_exits` or `get_trade_pulse`. |
 | `WAITING_EXIT_CONFIRM` | Exit barrier hit; waiting remaining `confirm_polls` before executing. | Resets if spot/mark pulls back before confirm finishes. |
+| `EMPTY_SCREEN` | Screener bridge `screen` job returned 0 parseable rows; stale cache preserved untouched. | Inspect Chrome extension tab or query per-symbol `mode="company"` directly. |
+| `EXTENSION_LOGIN_REQUIRED` | Screener `/screen/raw/` redirected to `/register` or `/login` in Chrome. | Log into `screener.in` in Chrome for custom screen queries, or use `mode="company"` (public). |
 
 ## 7. Output
 Every code above is written to `execution/runtime/alerts.jsonl` and/or the decision

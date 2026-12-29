@@ -53,6 +53,32 @@ _CATALYST_KEYWORDS = (
     "buyback", "upgrade", "joint venture", "mou",
 )
 
+_ROUTINE_SEBI_CITATION_RE = re.compile(
+    r"\b(?:(?:under|pursuant\s+to|of)\s+(?:the\s+)?)?sebi\s*(?:"
+    r"\(\s*(?:"
+    r"lodr|sast|pit|icdr|sbeb|buyback|delisting|"
+    r"listing\s+obligations?(?:\s*(?:&|and)\s*disclosure\s+requirements?)?|"
+    r"substantial\s+acquisition\s+of\s+shares(?:\s*(?:&|and)\s*takeovers?)?|"
+    r"prohibition\s+of\s+insider\s+trading|"
+    r"issue\s+of\s+capital\s+(?:&|and)\s+disclosure\s+requirements?|"
+    r"share\s+based\s+employee\s+benefits(?:\s*(?:&|and)\s*sweat\s+equity)?"
+    r")\s*\)"
+    r"|(?:lodr|sast|pit|icdr|listing)\b"
+    r")(?:\s*,?\s*regulations?(?:\s*,?\s*\d{4})?)?",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_routine_sebi_citations(text: str) -> str:
+    """Removes statutory Regulation 30/SAST/PIT headers so routine filings do not trip KW:SEBI."""
+    return _ROUTINE_SEBI_CITATION_RE.sub(" ", text or "")
+
+
+def _extract_symbol_from_href(href: str) -> str:
+    """Extracts NSE ticker from a Screener company URL path like /company/MCX/consolidated/."""
+    m = re.search(r"/company/([^/?#]+)", str(href or ""))
+    return _normalize_symbol(m.group(1)) if m else ""
+
 
 def _now_ist_iso() -> str:
     return datetime.now(timezone.utc).astimezone(IST).isoformat()
@@ -119,7 +145,9 @@ def score_company_capture(symbol: str, capture: Dict[str, Any]) -> Dict[str, Any
     announcements = capture.get("announcements") or []
     raw_text = str(capture.get("raw_text") or "")
     ann_lines = _extract_announcements_text(announcements, raw_text)
-    blob = (" ".join(ann_lines) + " " + raw_text[:4000]).lower()
+    # Scan captured announcements when available so static About/sidebar prose (e.g. "regulated by SEBI") does not poison filings.
+    blob = (" ".join(ann_lines) if ann_lines else raw_text[:4000]).lower()
+    sebi_blob = _strip_routine_sebi_citations(blob)
 
     score = 55.0
     reasons: List[str] = []
@@ -177,7 +205,8 @@ def score_company_capture(symbol: str, capture: Dict[str, Any]) -> Dict[str, Any
         warnings.append(f"Rich P/E {pe:.1f}")
 
     for kw in _NEGATIVE_KEYWORDS:
-        if kw in blob:
+        matched = bool(re.search(r"\bsebi\b", sebi_blob)) if kw == "sebi" else (kw in blob)
+        if matched:
             score -= 18
             risk_flags.append(f"KW:{kw.upper()}")
             warnings.append(f"Negative news/filing keyword: '{kw}'")
@@ -277,7 +306,8 @@ def score_screen_capture(capture: Dict[str, Any]) -> List[Dict[str, Any]]:
         rows = tbl.get("rows") or []
         for row in rows:
             if isinstance(row, dict):
-                sym = _normalize_symbol(str(row.get("symbol") or row.get("Name") or row.get("name") or ""))
+                href_sym = _extract_symbol_from_href(str(row.get("_href") or ""))
+                sym = _normalize_symbol(str(row.get("symbol") or href_sym or row.get("Name") or row.get("name") or ""))
                 if not sym or sym in seen:
                     continue
                 seen.add(sym)
@@ -388,6 +418,22 @@ def load_latest_screener_intel(
     result["age_hours"] = age_h
     result["is_legacy_fallback"] = used_legacy
     result["is_stale"] = bool(used_legacy or age_h is None or age_h > 24.0)
+
+    screen_ts = result.get("screen_updated_at_ist") or result.get("timestamp")
+    screen_age_h: Optional[float] = None
+    if isinstance(screen_ts, str) and screen_ts.strip():
+        try:
+            dt = datetime.fromisoformat(screen_ts.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            screen_age_h = round(max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 3600.0), 2)
+        except Exception:
+            screen_age_h = None
+    result["screen_age_hours"] = screen_age_h
+    result["screen_is_stale"] = bool(
+        result.get("screen_status") in ("EXTENSION_LOGIN_REQUIRED", "EMPTY_SCREEN")
+        or (bool(result.get("screen_candidates")) and (screen_age_h is None or screen_age_h > 24.0))
+    )
 
     if symbol:
         sym = _normalize_symbol(symbol)
@@ -550,21 +596,50 @@ class ScreenerBridgeState:
                     "company_snapshot": company_scored,
                 }
             else:
-                candidates = score_screen_capture(capture)
+                url_lower = str(capture.get("url") or "").lower()
+                title_lower = str(capture.get("title") or "").lower()
+                login_required = any(tok in url_lower for tok in ("/register", "/login", "/accounts/")) or (
+                    "register - screener" in title_lower or "login - screener" in title_lower
+                )
+                candidates = [] if login_required else score_screen_capture(capture)
                 existing["last_screen_query"] = job.query or capture.get("url", "")
                 if candidates:
                     existing["screen_candidates"] = candidates
+                    existing["screen_updated_at_ist"] = _now_ist_iso()
+                    existing["screen_status"] = "OK"
+                    existing.pop("timestamp", None)
                     companies = existing.get("companies") if isinstance(existing.get("companies"), dict) else {}
                     for c in candidates:
+                        prev = companies.get(c["symbol"])
+                        if isinstance(prev, dict) and prev.get("announcements"):
+                            continue
                         companies[c["symbol"]] = c
                     existing["companies"] = companies
-                scored_out = {
-                    "status": "OK",
-                    "job_id": job_id,
-                    "job_type": "screen",
-                    "candidate_count": len(existing.get("screen_candidates") or []),
-                    "screen_candidates": existing.get("screen_candidates") or [],
-                }
+                    scored_out = {
+                        "status": "OK",
+                        "job_id": job_id,
+                        "job_type": "screen",
+                        "candidate_count": len(candidates),
+                        "screen_candidates": candidates,
+                    }
+                else:
+                    screen_status = "EXTENSION_LOGIN_REQUIRED" if login_required else "EMPTY_SCREEN"
+                    existing["screen_status"] = screen_status
+                    scored_out = {
+                        "status": screen_status,
+                        "job_id": job_id,
+                        "job_type": "screen",
+                        "url": capture.get("url") or "",
+                        "candidate_count": 0,
+                        "screen_candidates": [],
+                        "cached_screen_candidates_count": len(existing.get("screen_candidates") or []),
+                        "cached_screen_stale": True,
+                        "note": (
+                            "Screener /screen/raw/ redirected to login/register in Chrome; sign in on screener.in for live custom screens."
+                            if login_required
+                            else "Live screen returned 0 rows; existing cached screen_candidates were preserved untouched."
+                        ),
+                    }
 
             _atomic_write_json(self.intel_path, existing)
             job.status = "DONE"

@@ -91,8 +91,17 @@ class CoiledEmaEngine:
         return ema
 
     @staticmethod
-    def calculate_atr(bars: List[CandleBar], period: int = 14) -> float:
-        """Calculates Average True Range over N bars."""
+    def _bar_session_date(ts_raw: Any) -> Optional[str]:
+        s = str(ts_raw or "").strip()
+        if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+            head = s[:10]
+            if head[:4].isdigit() and head[5:7].isdigit() and head[8:10].isdigit():
+                return head
+        return None
+
+    @classmethod
+    def calculate_atr(cls, bars: List[CandleBar], period: int = 14) -> float:
+        """Calculates Average True Range over N bars, excluding overnight gaps when dated timestamps exist."""
         if len(bars) < 2:
             return 1.0
         trs = []
@@ -100,7 +109,12 @@ class CoiledEmaEngine:
             h = bars[i].high
             l = bars[i].low
             prev_c = bars[i - 1].close
-            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
+            d_cur = cls._bar_session_date(bars[i].timestamp)
+            d_prev = cls._bar_session_date(bars[i - 1].timestamp)
+            if d_cur is not None and d_prev is not None and d_cur != d_prev:
+                tr = max(0.0, h - l)
+            else:
+                tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
             trs.append(tr)
         if len(trs) < period:
             return sum(trs) / max(1, len(trs))

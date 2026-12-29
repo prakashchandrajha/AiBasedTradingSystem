@@ -988,13 +988,15 @@ def _snapshot_to_bars(snap: LiveMarketSnapshot, hist_bars: Optional[List[Dict[st
     highs = list(snap.high_history or [])
     lows = list(snap.low_history or [])
     vols = list(snap.volume_history or [])
+    ts_list = list(getattr(snap, "bar_timestamps", None) or [])
     bars = []
     for i, c in enumerate(closes):
         prev_c = closes[i - 1] if i > 0 else c
         hi = highs[i] if i < len(highs) and highs[i] > 0 else round(max(prev_c, c) * 1.0005, 2)
         lo = lows[i] if i < len(lows) and lows[i] > 0 else round(min(prev_c, c) * 0.9995, 2)
         vol = int(vols[i]) if i < len(vols) else 0
-        bars.append(CandleBar(timestamp=str(i), open=prev_c, high=hi, low=lo, close=c, volume=vol))
+        ts_val = str(ts_list[i]) if i < len(ts_list) and ts_list[i] else str(i)
+        bars.append(CandleBar(timestamp=ts_val, open=prev_c, high=hi, low=lo, close=c, volume=vol))
     return bars
 
 
@@ -1669,18 +1671,18 @@ class TraderCockpit:
             "live_indices": None,
             "market_movers": None,
         }
-        try:
-            out["index_movers"] = self.nse_mcp.get_index_movers()
-        except Exception:
-            pass
-        try:
-            out["live_indices"] = self.nse_mcp.get_live_indices(group="sectoral")
-        except Exception:
-            pass
-        try:
-            out["market_movers"] = self.nse_mcp.get_market_movers(index_name="", limit=15)
-        except Exception:
-            pass
+        calls = (
+            ("index_movers", self.nse_mcp.get_index_movers, {}),
+            ("live_indices", self.nse_mcp.get_live_indices, {"group": "sectoral"}),
+            ("market_movers", self.nse_mcp.get_market_movers, {"index_name": "", "limit": 15}),
+        )
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {key: pool.submit(fn, **kw) for key, fn, kw in calls}
+            for key, fut in futs.items():
+                try:
+                    out[key] = fut.result(timeout=4.5)
+                except Exception:
+                    out[key] = None
         _atomic_write_json(NSE_MOVERS_CACHE_PATH, out)
         return out
 

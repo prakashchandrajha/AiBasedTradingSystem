@@ -408,13 +408,29 @@ class LiveKiteFeed:
             return sorted(self._nfo_opts.keys())
         return sorted(s for s in self._nfo_opts.keys() if s not in INDEX_SPOT_MAP and f"NSE:{s}" in self._spot_tokens)
 
+    @staticmethod
+    def _is_bar_cache_fresh(cached_ts: float, now_ts: float, ttl_s: float = 60.0) -> bool:
+        """Validates 5m bar cache with early invalidation whenever a 5m candle boundary closes."""
+        age_s = now_ts - float(cached_ts or 0.0)
+        if age_s < 0.0 or age_s > ttl_s:
+            return False
+        if age_s >= 5.0 and int(float(cached_ts) // 300.0) != int(float(now_ts) // 300.0):
+            return False
+        return True
+
+    @staticmethod
+    def _slice_bars_for_days(bars: List[Dict[str, Any]], days: int, now_ist: datetime.datetime) -> List[Dict[str, Any]]:
+        cutoff_date = (now_ist - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+        sliced = [b for b in bars if str(b.get("date") or "")[:10] >= cutoff_date]
+        return sliced if sliced else bars[-max(1, days * 75):]
+
     def _fetch_spot_5m_ohlcv(self, spot_symbol: str, spot_token: Optional[int], days: int = 2) -> Dict[str, List[Any]]:
-        """Fetches recent 5-minute OHLCV bars (cached 60s per symbol)."""
+        """Fetches recent 5-minute OHLCV bars (cached up to 60s or 5m candle close per symbol)."""
         cache_key = f"{spot_symbol}:{days}"
         now_ts = time.time()
         with self._state_lock:
             cached = self._bars_cache.get(cache_key)
-        if cached and (now_ts - cached[0]) < 60.0:
+        if cached and self._is_bar_cache_fresh(cached[0], now_ts, ttl_s=60.0):
             return cached[1]
 
         kite = self._ensure_kite()
@@ -434,7 +450,7 @@ class LiveKiteFeed:
             }
             if parsed["closes"]:
                 with self._state_lock:
-                    self._bars_cache[cache_key] = (now_ts, parsed)
+                    self._bars_cache[cache_key] = (time.time(), parsed)
             return parsed
         except Exception:
             return {"closes": [], "highs": [], "lows": [], "volumes": [], "timestamps": []}
@@ -447,18 +463,20 @@ class LiveKiteFeed:
     def fetch_historical_5m_bars(self, symbol: str, days: int = 25, use_cache: bool = True) -> List[Dict[str, Any]]:
         """Fetches multi-day 5m OHLCV bars for non-curve-fit out-of-sample Logic Testing.
 
-        Intraday-staleness fix: a cache file is only valid for CACHE_TTL_S (60s) once it
-        contains today's partial session bars. Previously the first call of the day froze
-        a 09:20 snapshot that inspect_symbol / sl-audit reused for the entire session.
+        Intraday-staleness fix: cache invalidates on 5m candle boundaries (>=5s age) or 60s TTL,
+        and smaller lookbacks (`days=2` in `authorize_entry`) reuse fresh same-day larger caches
+        (e.g., `15d` from `inspect_symbol`) cleanly without duplicate synchronous Kite calls.
         """
         meta = self.get_symbol_meta(symbol)
         if not meta or not meta.get("spot_token"):
             return []
 
         cache_dir = AI_DIR / "runtime" / "history_cache"
-        today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+        now_ist = datetime.datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
         cache_file = cache_dir / f"{meta['symbol']}_{days}d_{today_str}.json"
         CACHE_TTL_S = 60.0
+        now_ts = time.time()
         cached_bars: Optional[List[Dict[str, Any]]] = None
         if use_cache and cache_file.exists():
             try:
@@ -467,11 +485,33 @@ class LiveKiteFeed:
                 cached_bars = None
         if use_cache and cached_bars is not None:
             try:
-                cache_age_s = time.time() - cache_file.stat().st_mtime
+                mtime = cache_file.stat().st_mtime
             except OSError:
-                cache_age_s = float("inf")
-            if cache_age_s <= CACHE_TTL_S:
+                mtime = 0.0
+            if self._is_bar_cache_fresh(mtime, now_ts, ttl_s=CACHE_TTL_S):
                 return cached_bars
+
+        if use_cache and cache_dir.exists():
+            best_sup: Optional[Tuple[int, Path]] = None
+            for cand_days in (5, 10, 15, 20, 25, 30):
+                if cand_days <= days:
+                    continue
+                cand_file = cache_dir / f"{meta['symbol']}_{cand_days}d_{today_str}.json"
+                if not cand_file.exists():
+                    continue
+                try:
+                    if self._is_bar_cache_fresh(cand_file.stat().st_mtime, now_ts, ttl_s=CACHE_TTL_S):
+                        best_sup = (cand_days, cand_file)
+                        break
+                except OSError:
+                    continue
+            if best_sup is not None:
+                try:
+                    sup_bars = json.loads(best_sup[1].read_text(encoding="utf-8"))
+                    if isinstance(sup_bars, list) and sup_bars:
+                        return self._slice_bars_for_days(sup_bars, days, now_ist)
+                except Exception:
+                    pass
 
         kite = self._ensure_kite()
         if kite is None:
@@ -750,19 +790,38 @@ class LiveKiteFeed:
             self._save_baseline_oi()
 
         ohlcv = self._fetch_spot_5m_ohlcv(spot_sym, meta.get("spot_token"), days=5)
-        if raw_avg_px <= 0 and ohlcv["closes"] and ohlcv["timestamps"]:
+        closes_out = list(ohlcv.get("closes") or [])
+        highs_out = list(ohlcv.get("highs") or [])
+        lows_out = list(ohlcv.get("lows") or [])
+        vols_out = list(ohlcv.get("volumes") or [])
+        ts_out = list(ohlcv.get("timestamps") or [])
+        now_ist_dt = datetime.datetime.now(IST)
+        cur_5m_pfx = f"{now_ist_dt.strftime('%Y-%m-%d')}T{now_ist_dt.hour:02d}:{(now_ist_dt.minute // 5) * 5:02d}"
+        if (
+            spot_price > 0
+            and closes_out
+            and ts_out
+            and str(ts_out[-1]).replace(" ", "T")[:16] == cur_5m_pfx
+        ):
+            closes_out[-1] = spot_price
+            if len(highs_out) == len(closes_out):
+                highs_out[-1] = max(float(highs_out[-1]), spot_price)
+            if len(lows_out) == len(closes_out):
+                lows_out[-1] = min(float(lows_out[-1]), spot_price)
+
+        if raw_avg_px <= 0 and closes_out and ts_out:
             # Kite's average_price is missing (pre-open / illiquid spot token): rebuild session VWAP
             # as a true volume-weighted sum of today's 5m typical prices. A plain mean of bars is NOT
             # VWAP: it over-weights quiet 5m buckets and shifts z_vwap / VWAP-alignment decisions.
-            today_pfx = datetime.datetime.now(IST).strftime("%Y-%m-%d")
-            n_bars = min(len(ohlcv["closes"]), len(ohlcv["timestamps"]), len(ohlcv["volumes"]))
+            today_pfx = now_ist_dt.strftime("%Y-%m-%d")
+            n_bars = min(len(closes_out), len(ts_out), len(vols_out))
             tp_vol = [
                 (
-                    (ohlcv["highs"][i] + ohlcv["lows"][i] + ohlcv["closes"][i]) / 3.0,
-                    max(0, int(ohlcv["volumes"][i])),
+                    (highs_out[i] + lows_out[i] + closes_out[i]) / 3.0,
+                    max(0, int(vols_out[i])),
                 )
                 for i in range(n_bars)
-                if str(ohlcv["timestamps"][i]).startswith(today_pfx) and ohlcv["closes"][i] > 0
+                if str(ts_out[i]).startswith(today_pfx) and closes_out[i] > 0
             ]
             tot_vol = sum(v for _, v in tp_vol)
             if tp_vol and tot_vol > 0:
@@ -780,11 +839,11 @@ class LiveKiteFeed:
             expiry=expiry,
             chain=chain,
             contract_map=strike_contracts,
-            price_history=ohlcv["closes"],
-            volume_history=ohlcv["volumes"],
+            price_history=closes_out,
+            volume_history=vols_out,
             fetched_at=time.time(),
-            high_history=ohlcv["highs"],
-            low_history=ohlcv["lows"],
+            high_history=highs_out,
+            low_history=lows_out,
             spot_bid_depth=bid_d,
             spot_ask_depth=ask_d,
             prev_spot_bid_depth=prev_bid_d,
@@ -792,7 +851,7 @@ class LiveKiteFeed:
             spot_volume_today=spot_vol_today,
             spot_buy_qty=spot_buy_q,
             spot_sell_qty=spot_sell_q,
-            bar_timestamps=ohlcv["timestamps"],
+            bar_timestamps=ts_out,
             l1_source=l1_source,
         )
 

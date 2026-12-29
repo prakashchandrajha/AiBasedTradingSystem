@@ -1033,3 +1033,111 @@ def test_wave2_armed_exits_quote_outage_partial_fill_holiday_eod_and_daemon_lock
         finally:
             fcntl.flock(hold_fh.fileno(), fcntl.LOCK_UN)
     assert any("Duplicate Guardian daemon" in line for line in (tmp_path / "alerts.jsonl").read_text(encoding="utf-8").splitlines())
+
+
+def test_coiled_atr_excludes_overnight_gap_and_snapshot_preserves_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from execution.cockpit.trader_cockpit import _snapshot_to_bars
+    from execution.data.live_kite_feed import LiveMarketSnapshot
+    from modules.coiled_ema.engine import CandleBar, CoiledEmaEngine
+
+    bars: List[CandleBar] = []
+    # Previous session ending at 25000.0
+    for i in range(30):
+        bars.append(CandleBar(
+            timestamp=f"2026-12-28T{13 + i // 12:02d}:{(i % 12) * 5:02d}:00+05:30",
+            open=25000.0, high=25005.0, low=24995.0, close=25000.0, volume=1000,
+        ))
+    # +300pt overnight gap opening cleanly at 25300.0 with calm 10pt intraday ranges
+    for j in range(14):
+        bars.append(CandleBar(
+            timestamp=f"2026-12-29T{9 + (15 + j * 5) // 60:02d}:{(15 + j * 5) % 60:02d}:00+05:30",
+            open=25300.0, high=25305.0, low=25295.0, close=25300.0, volume=1000,
+        ))
+    atr_gap_safe = CoiledEmaEngine.calculate_atr(bars, period=14)
+    assert atr_gap_safe == pytest.approx(10.0, abs=0.5)
+
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=25300.0,
+        vwap_live=25300.0,
+        prev_close=25000.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2026-12-30",
+        chain=[],
+        contract_map={},
+        price_history=[b.close for b in bars],
+        volume_history=[b.volume for b in bars],
+        fetched_at=time.time(),
+        high_history=[b.high for b in bars],
+        low_history=[b.low for b in bars],
+        bar_timestamps=[b.timestamp for b in bars],
+    )
+    snap_bars = _snapshot_to_bars(snap)
+    assert snap_bars[30].timestamp.startswith("2026-12-29T09:15")
+    assert CoiledEmaEngine.calculate_atr(snap_bars, period=14) == pytest.approx(10.0, abs=0.5)
+
+
+def test_5m_cache_boundary_sibling_reuse_and_parallel_nse_sector_movers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as _dt
+    import json
+    import os
+    from execution.data import live_kite_feed as lkf_mod
+
+    # 1. Cross-5m candle boundary expires (>=5s old); within-bucket stays fresh
+    assert lkf_mod.LiveKiteFeed._is_bar_cache_fresh(cached_ts=295.0, now_ts=302.0, ttl_s=60.0) is False
+    assert lkf_mod.LiveKiteFeed._is_bar_cache_fresh(cached_ts=299.0, now_ts=302.0, ttl_s=60.0) is True
+    assert lkf_mod.LiveKiteFeed._is_bar_cache_fresh(cached_ts=305.0, now_ts=340.0, ttl_s=60.0) is True
+
+    # 2. fetch_historical_5m_bars(days=2) reuses fresh 15d sibling file without hitting Kite again
+    fake_ai = tmp_path / "exec_ai"
+    hist_dir = fake_ai / "runtime" / "history_cache"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(lkf_mod, "AI_DIR", fake_ai)
+    today_str = _dt.datetime.now(IST).strftime("%Y-%m-%d")
+    yesterday_str = (_dt.datetime.now(IST) - _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    old_str = (_dt.datetime.now(IST) - _dt.timedelta(days=10)).strftime("%Y-%m-%d")
+    sample_15d = [
+        {"date": f"{old_str}T10:00:00+05:30", "open": 1000.0, "high": 1005.0, "low": 995.0, "close": 1002.0, "volume": 100},
+        {"date": f"{yesterday_str}T15:20:00+05:30", "open": 1410.0, "high": 1415.0, "low": 1408.0, "close": 1412.0, "volume": 200},
+        {"date": f"{today_str}T09:20:00+05:30", "open": 1420.0, "high": 1426.0, "low": 1418.0, "close": 1425.0, "volume": 300},
+    ]
+    sup_file = hist_dir / f"MFSL_15d_{today_str}.json"
+    sup_file.write_text(json.dumps(sample_15d), encoding="utf-8")
+    now_bucket_mid = (int(time.time()) // 300) * 300 + 5
+    os.utime(sup_file, (now_bucket_mid, now_bucket_mid))
+    monkeypatch.setattr(lkf_mod.time, "time", lambda: float(now_bucket_mid + 2))
+
+    class _CountingKite:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def historical_data(self, *_a: Any, **_kw: Any) -> List[Dict[str, Any]]:
+            self.calls += 1
+            return []
+
+    feed = lkf_mod.LiveKiteFeed(bridge=object())
+    fake_kite = _CountingKite()
+    monkeypatch.setattr(feed, "_ensure_kite", lambda: fake_kite)
+    monkeypatch.setattr(feed, "get_symbol_meta", lambda _s: {"symbol": "MFSL", "spot_token": 12345})
+    sliced = feed.fetch_historical_5m_bars("MFSL", days=2, use_cache=True)
+    assert fake_kite.calls == 0
+    assert len(sliced) == 2 and all(b["date"][:10] >= yesterday_str for b in sliced)
+
+    # 3. _get_cached_nse_sector_movers dispatches all 3 calls concurrently
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    cp = _make_test_cockpit(tmp_path / "nse_conc", now_dt=datetime(2026, 12, 29, 10, 0, tzinfo=IST))
+    cp.nse_mcp.get_index_movers = lambda: (time.sleep(0.12) or {"gainers": []})  # type: ignore[method-assign]
+    cp.nse_mcp.get_live_indices = lambda **_k: (time.sleep(0.12) or {"indices": []})  # type: ignore[method-assign]
+    cp.nse_mcp.get_market_movers = lambda **_k: (time.sleep(0.12) or {"movers": []})  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    res = cp._get_cached_nse_sector_movers(ttl_seconds=0.0, force=True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.28, f"Expected concurrent NSE calls <0.28s, took {elapsed:.3f}s"
+    assert res["index_movers"] == {"gainers": []} and res["live_indices"] == {"indices": []}
+

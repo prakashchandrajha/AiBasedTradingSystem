@@ -233,3 +233,34 @@ def test_classify_positioning_proxy_second_order_gamma_theta(engine):
     )
     assert ce_s == "AMBIGUOUS_THETA_DECAY"
 
+
+def test_unwinding_wall_bypasses_tight_headroom_while_defending_stays_vetoed(engine):
+    def _bear_chain(spot: float, *, pwall_doi: int, pe_shift: float = 0.0, pe_oi_add: int = 0):
+        out = []
+        for s in _make_surface_chain(spot, pe_shift=pe_shift, pe_oi_add=pe_oi_add):
+            if s.strike == 25250.0:
+                s.put_oi = 60000 + pwall_doi
+            out.append(s)
+        return out
+
+    engine.reset_symbol("NIFTY")
+    # Build rolling bearish flow heading into tight PutWall at 25250 (spot 25262, ATR 20 => 0.60 ATR < 0.80)
+    engine.analyze("NIFTY", 25340.0, _bear_chain(25340.0, pwall_doi=0), lot_size=65, atr_5m=20.0, now_ts=1000.0)
+    engine.analyze("NIFTY", 25300.0, _bear_chain(25300.0, pwall_doi=800, pe_shift=2.0, pe_oi_add=600), lot_size=65, atr_5m=20.0, now_ts=1060.0)
+    res_defend = engine.analyze("NIFTY", 25262.0, _bear_chain(25262.0, pwall_doi=1500, pe_shift=3.5, pe_oi_add=1200), lot_size=65, atr_5m=20.0, now_ts=1120.0)
+    assert res_defend.put_wall_headroom_atr == 0.48
+    assert res_defend.wall_dynamics["put_wall"]["status"] == "DEFENDING"
+    assert res_defend.is_viable_pe is False
+
+    # Same tight 0.48 ATR headroom when PutWall actively UNWINDS with confirming bearish flow -> viable PE breakout
+    engine.reset_symbol("NIFTY")
+    engine.analyze("NIFTY", 25340.0, _bear_chain(25340.0, pwall_doi=0), lot_size=65, atr_5m=20.0, now_ts=2000.0)
+    engine.analyze("NIFTY", 25300.0, _bear_chain(25300.0, pwall_doi=-800, pe_shift=2.0, pe_oi_add=600), lot_size=65, atr_5m=20.0, now_ts=2060.0)
+    res_unwind = engine.analyze("NIFTY", 25262.0, _bear_chain(25262.0, pwall_doi=-1600, pe_shift=3.5, pe_oi_add=1200), lot_size=65, atr_5m=20.0, now_ts=2120.0)
+    assert res_unwind.put_wall_headroom_atr == 0.48
+    assert res_unwind.net_inferred_delta_flow < 0
+    assert res_unwind.wall_dynamics["put_wall"]["status"] == "UNWINDING"
+    assert res_unwind.is_viable_pe is True
+    assert res_unwind.wall_dynamics["put_wall"].get("breakout_bypass") is True
+    assert res_unwind.raw_observations.get("put_wall_unwinding_bypass") is True
+

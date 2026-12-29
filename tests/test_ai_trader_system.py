@@ -3098,6 +3098,30 @@ def test_ema_pullback_rescues_afternoon_trend_continuation_without_allowing_blow
         atr_5m=30.0,
     ) is False
 
+    # 3b. Clean ordered trend (ER >= 0.30) hugging EMA9 when EMA20 trails >1.25 ATR behind -> True,
+    #     while noisy ER < 0.30 or overstretched >3 ATR from EMA20 stays False
+    trend_e9_eval = SimpleNamespace(
+        ema_9=25338.0, ema_20=25382.0, ema_40=25430.0, slope_20=-6.5, is_overextended=True
+    )
+    assert cockpit._is_ema_pullback(
+        coiled_eval=trend_e9_eval,
+        spot_price=25328.0,
+        bias="PE",
+        vwap_aligned=True,
+        er=0.52,
+        chg_pct=-0.45,
+        atr_5m=20.0,
+    ) is True
+    assert cockpit._is_ema_pullback(
+        coiled_eval=trend_e9_eval,
+        spot_price=25328.0,
+        bias="PE",
+        vwap_aligned=True,
+        er=0.27,
+        chg_pct=-0.45,
+        atr_5m=20.0,
+    ) is False
+
     # 4. End-to-end analyze_symbol_setup on synthetic afternoon trend bars with a small pullback
     # Morning bars hover near 25920 (anchoring VWAP at 25895), then steady trend down,
     # followed by a gentle pullback into the 9/20 EMA.

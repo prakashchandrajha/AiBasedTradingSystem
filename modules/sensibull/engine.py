@@ -607,27 +607,74 @@ class SensibullEngine:
             pe_state = "UNKNOWN"
 
         veto_reasons: List[str] = []
-        is_viable_ce = True
-        if delta_shares <= 0:
-            is_viable_ce = False
-            veto_reasons.append(f"Bearish/Neutral Dealer Delta Flow ({delta_shares} shares)")
-        if call_headroom_atr < self.MIN_HEADROOM_ATR:
-            is_viable_ce = False
-            veto_reasons.append(f"Insufficient Call Wall Headroom ({call_headroom_atr:.2f} ATR < {self.MIN_HEADROOM_ATR} ATR)")
-        if not ce_liquid:
-            is_viable_ce = False
-            veto_reasons.append(f"Illiquid ATM Call (Spread {ce_spread_pct:.1f}%, OI Lots {atm_strike_obj.call_oi // max(1, lot_size)})")
+        raw_observations: Dict[str, Any] = {
+            "source_mode": source_mode,
+            "call_ltp": atm_strike_obj.call_ltp,
+            "put_ltp": atm_strike_obj.put_ltp,
+            "call_spread_pct": round(ce_spread_pct, 2),
+            "put_spread_pct": round(pe_spread_pct, 2),
+            "call_oi_lots": atm_strike_obj.call_oi // max(1, lot_size),
+            "put_oi_lots": atm_strike_obj.put_oi // max(1, lot_size),
+            "call_wall_present": call_wall_obj is not None,
+            "put_wall_present": put_wall_obj is not None,
+        }
 
-        is_viable_pe = True
-        if delta_shares >= 0:
-            is_viable_pe = False
-            veto_reasons.append(f"Bullish/Neutral Dealer Delta Flow ({delta_shares} shares)")
-        if put_headroom_atr < self.MIN_HEADROOM_ATR:
-            is_viable_pe = False
-            veto_reasons.append(f"Insufficient Put Wall Headroom ({put_headroom_atr:.2f} ATR < {self.MIN_HEADROOM_ATR} ATR)")
-        if not pe_liquid:
-            is_viable_pe = False
-            veto_reasons.append(f"Illiquid ATM Put (Spread {pe_spread_pct:.1f}%, OI Lots {atm_strike_obj.put_oi // max(1, lot_size)})")
+        def _evaluate_side_viability(
+            *,
+            opt_name: str,
+            flow_ok: bool,
+            flow_veto: str,
+            headroom_atr: float,
+            wall_key: str,
+            wall_label: str,
+            is_liquid: bool,
+            spread_pct: float,
+            oi_lots: int,
+        ) -> bool:
+            viable = True
+            if not flow_ok:
+                viable = False
+                veto_reasons.append(flow_veto)
+            w_dyn = wall_dynamics[wall_key]
+            # An actively UNWINDING wall with confirming flow fuels a breakout rather than pinning spot.
+            if headroom_atr < self.MIN_HEADROOM_ATR:
+                if flow_ok and w_dyn.get("status") == "UNWINDING":
+                    w_dyn["breakout_bypass"] = True
+                    raw_observations[f"{wall_key}_unwinding_bypass"] = True
+                else:
+                    viable = False
+                    veto_reasons.append(
+                        f"Insufficient {wall_label} Headroom ({headroom_atr:.2f} ATR < {self.MIN_HEADROOM_ATR} ATR)"
+                    )
+            if not is_liquid:
+                viable = False
+                veto_reasons.append(
+                    f"Illiquid ATM {opt_name} (Spread {spread_pct:.1f}%, OI Lots {oi_lots})"
+                )
+            return viable
+
+        is_viable_ce = _evaluate_side_viability(
+            opt_name="Call",
+            flow_ok=(delta_shares > 0),
+            flow_veto=f"Bearish/Neutral Dealer Delta Flow ({delta_shares} shares)",
+            headroom_atr=call_headroom_atr,
+            wall_key="call_wall",
+            wall_label="Call Wall",
+            is_liquid=ce_liquid,
+            spread_pct=ce_spread_pct,
+            oi_lots=atm_strike_obj.call_oi // max(1, lot_size),
+        )
+        is_viable_pe = _evaluate_side_viability(
+            opt_name="Put",
+            flow_ok=(delta_shares < 0),
+            flow_veto=f"Bullish/Neutral Dealer Delta Flow ({delta_shares} shares)",
+            headroom_atr=put_headroom_atr,
+            wall_key="put_wall",
+            wall_label="Put Wall",
+            is_liquid=pe_liquid,
+            spread_pct=pe_spread_pct,
+            oi_lots=atm_strike_obj.put_oi // max(1, lot_size),
+        )
 
         return SensibullAnalysisResult(
             symbol=sym,
@@ -655,15 +702,5 @@ class SensibullEngine:
             ewma_delta_flow=ewma_delta_flow,
             rolling_windows=rolling_windows,
             wall_dynamics=wall_dynamics,
-            raw_observations={
-                "source_mode": source_mode,
-                "call_ltp": atm_strike_obj.call_ltp,
-                "put_ltp": atm_strike_obj.put_ltp,
-                "call_spread_pct": round(ce_spread_pct, 2),
-                "put_spread_pct": round(pe_spread_pct, 2),
-                "call_oi_lots": atm_strike_obj.call_oi // max(1, lot_size),
-                "put_oi_lots": atm_strike_obj.put_oi // max(1, lot_size),
-                "call_wall_present": call_wall_obj is not None,
-                "put_wall_present": put_wall_obj is not None,
-            },
+            raw_observations=raw_observations,
         )

@@ -2103,7 +2103,10 @@ class TraderCockpit:
         e9 = float(coiled_eval.ema_9)
         e20 = float(coiled_eval.ema_20)
         e40 = float(coiled_eval.ema_40)
-        if abs(spot_price - e20) > 1.25 * norm_vol:
+        near_e20 = abs(spot_price - e20) <= 1.25 * norm_vol
+        # Clean ordered trends retest EMA9 without touching EMA20; cap stretch vs EMA20 at 3 ATR to reject blow-offs.
+        near_e9_trend = er >= 0.30 and abs(spot_price - e9) <= 0.85 * norm_vol and abs(spot_price - e20) <= 3.0 * norm_vol
+        if not (near_e20 or near_e9_trend):
             return False
         if bias == "CE":
             return (

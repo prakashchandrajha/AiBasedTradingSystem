@@ -58,7 +58,7 @@ Prefer `get_compact_radar(force_refresh=true)` (~20-line hot digest) over raw `g
 - **Generals (8 names, ~48.95% NIFTY weight):** `HDFCBANK, ICICIBANK, RELIANCE, BHARTIARTL, LT, SBIN, INFY, AXISBANK` (`11.09 / 9.99 / 7.65 / 5.40 / 4.07 / 3.98 / 3.46 / 3.31%`).
 
 - **Candidate Filter:**
-  - Pick `COILED_READY` (tight EMA ribbon + not overextended), `FLOW_BREAKOUT` (aligned with VWAP, fan slopes open or strong gamma squeeze, `ER >= 0.25` when `bars >= 12`), or `EMA_PULLBACK` (afternoon trend hugging `9/20` EMA with `|chg_pct| < 3.2%`, `ER >= 0.25`, `vwap_aligned == true`).
+  - Pick `COILED_READY` (tight EMA ribbon + not overextended), `FLOW_BREAKOUT` (aligned with VWAP, fan slopes open or strong gamma squeeze, `ER >= 0.25` when `bars >= 12`), `TRAP_REVERSAL` (sharp V-turn off a failed 10-bar swing breaking both `EMA9`/`EMA20` and VWAP with non-chop breadth/Sensibull confirmation even while lagging 14-bar `ER < 0.25`), or `EMA_PULLBACK` (afternoon trend hugging `9/20` EMA with `|chg_pct| < 3.2%`, `ER >= 0.25`, `vwap_aligned == true`).
   - **Do not mix the two `OVEREXTENDED` scales returned by `inspect_symbol`:**
     - `coiled_ema` `Z_VWAP > 1.20` (ATR units) = **hard overextension block** (bypassed only by `EMA_PULLBACK` or a pullback retest `arm_trigger`).
     - `|chg_pct| >= 3.2%` = **hard day-move block** in `authorize_entry`.
@@ -223,7 +223,7 @@ Passed with `stop_loss_option=34.0, spot_stop_loss=1292.0`.
 | Code | Mandatory next step |
 |---|---|
 | `THESIS_REQUIRED` / `THESIS_TOO_SHORT` / `THESIS_NO_INVALIDATION` | Rewrite the thesis per §5A, or `log_stand_aside`. |
-| `STOP_INSIDE_OPTION_NOISE` | Wider structural stop, cheaper strike, or a vertical — never a fake tight stop. |
+| `STOP_INSIDE_OPTION_NOISE` / `STOP_INSIDE_SPOT_NOISE` | Wider structural stop (`>= 0.65 × 15m` Spot ATR and `>= 0.5σ` option noise), cheaper strike, or a vertical — never a fake tight stop. |
 | `BOOK_RISK_CAP_EXCEEDED` | Reduce book risk first; see `03_trade_management.md` (Portfolio risk). |
 | `EXCEEDS_MAX_TRADE_RISK` / `EXCEEDS_DEMAT_BUDGET` | Smaller size or a debit spread; never raise the budget. |
 | `WIDE_BID_ASK_SPREAD` | Choose a liquid strike or wait; never chase a wide book. |
@@ -232,6 +232,7 @@ Passed with `stop_loss_option=34.0, spot_stop_loss=1292.0`.
 | `DUPLICATE_OPEN_UNDERLYING` / `MAX_CONCURRENT_POSITIONS` / `TELEMETRY_COLLISION` | Another underlying, or manage the open book. |
 | `T_MINUS_<n>_PHYSICAL_DELIVERY_BAN` | Front-month stock option too close to delivery: inspect rolled next-expiry chain or skip. |
 | `RANGEBOUND_STAND_ASIDE` | Regime D chop (`Generals` flat + neutral `AD` + pin/post-loss/`ER < 0.25`): do not force index entries. |
+| `BREADTH_EXHAUSTION_VETO` | Market-breadth climax (`AD <= 0.30` PE or `AD >= 3.30` CE): do not chase late breakouts; wait for `COILED_READY` / `EMA_PULLBACK` / `AT_EXTREME` or stand aside. |
 | `SEVERELY_NEGATIVE_MONTE_CARLO_EV` | Exact SL/target EV below `-max(mc_max_negative_ev_inr, mc_max_negative_ev_risk_frac * max_risk)`: pass tighter strike/wall-aligned `ScalpTgt` or `log_stand_aside`. |
 
 ## 9. Exit criteria

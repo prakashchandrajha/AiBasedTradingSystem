@@ -937,9 +937,9 @@ def run_radar(
     )
     all_setups = briefing.get("all_finalists") or []
 
-    # Prioritize actionable non-LATE COILED_READY / FLOW_BREAKOUT / EMA_PULLBACK + NIFTY / BANKNIFTY
+    # Prioritize actionable non-LATE COILED_READY / FLOW_BREAKOUT / TRAP_REVERSAL / EMA_PULLBACK + NIFTY / BANKNIFTY
     def _radar_priority_key(r: Dict[str, Any]) -> Tuple[int, int, float]:
-        actionable = r.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
+        actionable = r.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "TRAP_REVERSAL", "EMA_PULLBACK")
         late_or_over = (r.get("setup_type") == "OVEREXTENDED") or (str(r.get("placement_verdict") or "").upper() == "LATE")
         tier = 0 if (actionable and not late_or_over) else (1 if actionable else 2)
         boxed_pen = 1 if r.get("scalp_wall_boxed") else 0
@@ -949,7 +949,7 @@ def run_radar(
         [
             _compact_setup_row(s)
             for s in all_setups
-            if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "EMA_PULLBACK")
+            if s.get("setup_type") in ("COILED_READY", "FLOW_BREAKOUT", "TRAP_REVERSAL", "EMA_PULLBACK")
             or s.get("symbol") in ("NIFTY", "BANKNIFTY")
         ],
         key=_radar_priority_key,

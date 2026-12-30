@@ -2169,6 +2169,69 @@ class TraderCockpit:
         return False
 
     @staticmethod
+    def _is_trap_reversal(
+        *,
+        bars: List[CandleBar],
+        coiled_eval: Optional[Any],
+        spot_price: float,
+        bias: str,
+        vwap_aligned: bool,
+        chg_pct: float,
+        atr_5m: float,
+        sensi: Optional[Any] = None,
+        macro_flow_ctx: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """True on a sharp V-turn off a failed 10-bar swing breaking VWAP and EMA9/EMA20 together.
+
+        Standard 14-bar Efficiency Ratio drops near 0 on V/U turns (e.g. a morning rally
+        followed by a sharp breakdown sums both legs in the path denominator), hiding real
+        reversals as WATCH until Spot=LATE. Require strong 10-bar rejection, 3-bar momentum,
+        and non-chop breadth/Sensibull confirmation so sideways chop never triggers.
+        """
+        if not coiled_eval or not bars or len(bars) < 12 or spot_price <= 0 or not vwap_aligned:
+            return False
+        if abs(chg_pct) >= 3.2 or bool(coiled_eval.is_overextended):
+            return False
+        norm_vol = max(float(atr_5m or 0.0), 0.001 * float(spot_price))
+        if norm_vol <= 0:
+            return False
+
+        e9 = float(coiled_eval.ema_9)
+        e20 = float(coiled_eval.ema_20)
+        recent = bars[-10:]
+        hi10 = max(float(b.high) for b in recent)
+        lo10 = min(float(b.low) for b in recent)
+        ref_close = float(bars[-4].close)
+        disp3 = float(spot_price) - ref_close
+
+        if bias == "PE":
+            swing_ok = (hi10 - spot_price) >= 1.8 * norm_vol and disp3 <= -0.85 * norm_vol
+            ribbon_ok = bool(coiled_eval.is_fan_opening_bearish) and spot_price <= min(e9, e20)
+        elif bias == "CE":
+            swing_ok = (spot_price - lo10) >= 1.8 * norm_vol and disp3 >= 0.85 * norm_vol
+            ribbon_ok = bool(coiled_eval.is_fan_opening_bullish) and spot_price >= max(e9, e20)
+        else:
+            return False
+
+        if not (swing_ok and ribbon_ok):
+            return False
+
+        mfc = macro_flow_ctx if isinstance(macro_flow_ctx, dict) else {}
+        ad_raw = mfc.get("ad_ratio")
+        ad = float(ad_raw) if ad_raw is not None else None
+        sensi_ok = bool(sensi and ((bias == "CE" and sensi.is_viable_ce) or (bias == "PE" and sensi.is_viable_pe)))
+        if ad is not None:
+            if bias == "PE" and ad <= 0.30:
+                return False
+            if bias == "CE" and ad >= 3.30:
+                return False
+            if 0.85 <= ad <= 1.20:
+                return sensi_ok and abs(disp3) >= 1.2 * norm_vol
+            breadth_ok = (ad < 0.85) if bias == "PE" else (ad > 1.20)
+            return breadth_ok or sensi_ok
+        return sensi_ok or abs(disp3) >= 1.0 * norm_vol
+
+    @staticmethod
     def _callable_accepts_kwarg(fn: Any, kw: str) -> bool:
         try:
             sig = inspect.signature(fn)
@@ -2373,7 +2436,7 @@ class TraderCockpit:
             else False
         )
 
-        # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs EMA_PULLBACK vs OVEREXTENDED vs WATCH
+        # Setup classification: pre-move COILED_READY vs live FLOW_BREAKOUT vs TRAP_REVERSAL vs EMA_PULLBACK vs OVEREXTENDED vs WATCH
         is_coiled = bool(coiled_eval and coiled_eval.is_compressed and not coiled_eval.is_overextended)
         is_pullback = self._is_ema_pullback(
             coiled_eval=coiled_eval,
@@ -2383,6 +2446,17 @@ class TraderCockpit:
             er=er,
             chg_pct=chg_pct,
             atr_5m=atr_5m,
+        )
+        is_trap = self._is_trap_reversal(
+            bars=bars,
+            coiled_eval=coiled_eval,
+            spot_price=snap.spot_price,
+            bias=bias,
+            vwap_aligned=vwap_aligned,
+            chg_pct=chg_pct,
+            atr_5m=atr_5m,
+            sensi=sensi,
+            macro_flow_ctx=macro_flow_ctx,
         )
         is_overextended = bool(
             (coiled_eval and coiled_eval.is_overextended and not is_pullback)
@@ -2395,6 +2469,8 @@ class TraderCockpit:
             setup_type = "COILED_READY"
         elif abs(z_vwap_val) <= 1.8 and vwap_aligned and (fan_active or frontier.gamma_squeeze_score >= 55.0) and (len(bars) < 12 or er >= 0.25 or frontier.gamma_squeeze_score >= 60.0):
             setup_type = "FLOW_BREAKOUT"
+        elif is_trap:
+            setup_type = "TRAP_REVERSAL"
         elif is_pullback:
             setup_type = "EMA_PULLBACK"
         else:
@@ -2452,6 +2528,8 @@ class TraderCockpit:
             score += 20.0
         elif setup_type == "FLOW_BREAKOUT":
             score += 18.0
+        elif setup_type == "TRAP_REVERSAL":
+            score += 16.0
         elif setup_type == "EMA_PULLBACK":
             score += 15.0
         elif setup_type == "OVEREXTENDED":
@@ -2461,7 +2539,7 @@ class TraderCockpit:
         if frontier.gex_regime in ("SHORT_GAMMA_VOLATILITY", "SHORT_GAMMA_VOL"):
             score += 8.0
         score += min(10.0, frontier.gamma_squeeze_score * 0.1)
-        if not is_coiled and 0.0 < er < 0.25:
+        if not is_coiled and setup_type != "TRAP_REVERSAL" and 0.0 < er < 0.25:
             score -= 12.0  # Choppy low-efficiency tape penalty
         if not is_coiled and not vwap_aligned:
             score -= 10.0  # Counter-VWAP penalty
@@ -3382,6 +3460,7 @@ class TraderCockpit:
         setups.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
         coiled_ready = [s for s in setups if s["setup_type"] == "COILED_READY"]
         flow_breakouts = [s for s in setups if s["setup_type"] == "FLOW_BREAKOUT"]
+        trap_reversals = [s for s in setups if s["setup_type"] == "TRAP_REVERSAL"]
         ema_pullbacks = [s for s in setups if s["setup_type"] == "EMA_PULLBACK"]
 
         portfolio = self.get_portfolio_status()
@@ -3477,6 +3556,7 @@ class TraderCockpit:
             "nse_live_indices": nse_sectors.get("live_indices"),
             "coiled_ready": coiled_ready,
             "flow_breakouts": flow_breakouts,
+            "trap_reversals": trap_reversals,
             "ema_pullbacks": ema_pullbacks,
             "all_finalists": setups,
             "portfolio_summary": {
@@ -5091,6 +5171,7 @@ class TraderCockpit:
         for bucket_name, items in (
             ("COILED_READY", b.get("coiled_ready") or []),
             ("FLOW_BREAKOUT", b.get("flow_breakouts") or []),
+            ("TRAP_REVERSAL", b.get("trap_reversals") or []),
             ("EMA_PULLBACK", b.get("ema_pullbacks") or []),
         ):
             if items:

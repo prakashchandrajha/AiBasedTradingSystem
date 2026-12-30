@@ -498,4 +498,94 @@ def test_breadth_exhaustion_veto_blocks_climax_chasing_and_allows_pullback(
     assert ok["status"] == "OPENED_TRADE", ok
 
 
+def test_trap_reversal_catches_vturn_without_chop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from datetime import timedelta
+    from execution.data.live_kite_feed import LiveMarketSnapshot, OptionStrikeData
+    from tests.test_ai_trader_system import _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 29, 10, 15, tzinfo=IST)
+    cp = _make_test_cockpit(tmp_path / "trap", now_dt=market_dt)
+    cp._mc_engine = None
+    cp._mc_engine_attempted = True
+
+    # Build Dec 29 10:15 style V-turn: 35 steady warmup bars near 25348 -> 7-bar rally to 25429 -> 4-bar breakdown to 25344
+    start_dt = datetime(2026, 12, 28, 12, 15, tzinfo=IST)
+    bars: List[Dict[str, Any]] = []
+    px = 25348.0
+    for i in range(35):
+        ts = (start_dt + timedelta(minutes=5 * i)).isoformat()
+        c = px + (1.0 if i % 2 == 0 else -1.0)
+        bars.append({"date": ts, "open": px, "high": max(px, c) + 4.0, "low": min(px, c) - 4.0, "close": c, "volume": 10000})
+        px = c
+
+    morning_dt = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
+    closes = [25358.0, 25372.0, 25390.0, 25408.0, 25420.0, 25425.0, 25422.0, 25398.0, 25376.0, 25356.0, 25344.0]
+    highs = [25364.0, 25378.0, 25396.0, 25414.0, 25424.0, 25429.0, 25427.0, 25418.0, 25396.0, 25374.0, 25360.0]
+    lows = [25350.0, 25364.0, 25382.0, 25400.0, 25410.0, 25416.0, 25412.0, 25392.0, 25370.0, 25350.0, 25340.0]
+    for idx, (h, l, c) in enumerate(zip(highs, lows, closes)):
+        ts = (morning_dt + timedelta(minutes=5 * idx)).isoformat()
+        bars.append({"date": ts, "open": px, "high": h, "low": l, "close": c, "volume": 25000})
+        px = c
+
+    spot_now = 25344.0
+    snap = LiveMarketSnapshot(
+        symbol="NIFTY",
+        spot_symbol="NSE:NIFTY 50",
+        spot_price=spot_now,
+        vwap_live=25372.0,
+        prev_close=25390.0,
+        lot_size=65,
+        strike_step=50.0,
+        expiry="2027-01-05",
+        chain=[
+            OptionStrikeData(
+                strike=25350.0, call_oi=1000000, put_oi=1000000,
+                call_ltp=110.0, put_ltp=125.0, call_change_oi=50000, put_change_oi=50000,
+                call_volume=80000, put_volume=95000,
+                call_bid=109.5, call_ask=110.0, put_bid=124.5, put_ask=125.0,
+            ),
+            OptionStrikeData(
+                strike=25400.0, call_oi=1000000, put_oi=1000000,
+                call_ltp=82.0, put_ltp=155.0, call_change_oi=50000, put_change_oi=50000,
+                call_volume=90000, put_volume=85000,
+                call_bid=81.5, call_ask=82.0, put_bid=154.5, put_ask=155.0,
+            ),
+        ],
+        contract_map={(25350.0, "PE"): "NIFTY27JAN25350PE", (25400.0, "PE"): "NIFTY27JAN25400PE"},
+        price_history=[float(b["close"]) for b in bars],
+        volume_history=[int(b["volume"]) for b in bars],
+        fetched_at=time.time(),
+    )
+
+    # 1. Bearish breadth (AD=0.65) + V-turn across VWAP & EMA9/EMA20 -> catches TRAP_REVERSAL even while ER < 0.25
+    res_trap = cp.analyze_symbol_setup(
+        "NIFTY", snapshot=snap, hist_bars=bars, macro_flow_ctx={"ad_ratio": 0.65},
+    )
+    assert res_trap is not None
+    assert res_trap["bias"] == "PE"
+    assert float(res_trap["technicals"]["efficiency_ratio"]) < 0.25
+    assert res_trap["setup_type"] == "TRAP_REVERSAL"
+    assert float(res_trap["score"]) >= 60.0
+
+    # 2. Neutral midday chop (AD=1.16, Dec 28 style) must NOT falsely trigger TRAP_REVERSAL
+    res_chop = cp.analyze_symbol_setup(
+        "NIFTY", snapshot=snap, hist_bars=bars, macro_flow_ctx={"ad_ratio": 1.16},
+    )
+    assert res_chop is not None
+    assert res_chop["setup_type"] == "WATCH"
+    assert float(res_trap["score"]) >= float(res_chop["score"]) + 20.0
+
+    # 3. Panic climax breadth (AD=0.22) must NOT promote TRAP_REVERSAL to chase the bottom
+    res_climax = cp.analyze_symbol_setup(
+        "NIFTY", snapshot=snap, hist_bars=bars, macro_flow_ctx={"ad_ratio": 0.22},
+    )
+    assert res_climax is not None
+    assert res_climax["setup_type"] == "WATCH"
+
+
+
 

@@ -40,6 +40,7 @@ Every entry/trigger/management call. This doc is consulted, never called.
 | `BARRIER_ON_WRONG_SIDE` | The barrier is already behind the market. | Re-derive the level; never chase it. |
 | `BARRIER_THROUGH_MARK` | The barrier already sits through the mark. | Re-audit; a trigger there fires instantly. |
 | `BOOK_RISK_CAP_EXCEEDED` | Open risk at the stops would exceed the daily limit. | No entry; trim or close before adding risk. |
+| `BREADTH_EXHAUSTION_VETO` | Chasing non-pullback/non-coiled entry during extreme market breadth exhaustion (`AD <= 0.30` on `PE` or `AD >= 3.30` on `CE`, e.g. `#15`/`#17` bottom-ticking). | Stand aside or wait for an `EMA_PULLBACK`/`COILED_READY`/`AT_EXTREME` bounce retest via `arm_trigger`. |
 | `BRIEFING_REFRESH_ERROR` | The briefing rebuild failed. | Keep the cached briefing, note the age, retry once. |
 | `BROKER_BOOK_UNAVAILABLE` | The broker position book cannot be read. | Not a clean reconcile; no live entries until it is readable. |
 | `BULLISH_EXPANSION` | Regime label: bullish expansion. | Read `02`/`03` per the router; not an instruction by itself. |

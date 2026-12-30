@@ -441,3 +441,61 @@ def test_stop_inside_spot_noise_and_low_premium_strike_deprioritization(
     assert low_row["low_premium_flag"] is True
 
 
+def test_breadth_exhaustion_veto_blocks_climax_chasing_and_allows_pullback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    import time
+    from tests.test_ai_trader_system import _authorize, _make_test_cockpit, _patch_runtime_paths
+
+    _patch_runtime_paths(monkeypatch, tmp_path)
+    market_dt = datetime(2026, 12, 17, 10, 18, tzinfo=IST)
+    cp = _make_test_cockpit(tmp_path / "climax", now_dt=market_dt)
+    cp._mc_engine = None
+    cp._mc_engine_attempted = True
+    cp.feed.spot_ltps["INFY"] = 1600.0
+    cp.feed.contract_quotes["INFY26DEC1600PE"] = {"bid": 35.8, "ask": 36.2, "ltp": 36.0, "mark": 36.0}
+
+    # 1. #15/#17 scenario: PE chased during AD=0.20 extreme sell-off while FLOW_BREAKOUT / LATE
+    (tmp_path / "cockpit_briefing.json").write_text(
+        _json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": -0.79},
+            "market_breadth": {"ad_ratio": 0.20, "advances": 35, "declines": 175},
+            "all_finalists": [{
+                "symbol": "INFY",
+                "setup_type": "FLOW_BREAKOUT",
+                "entry_placement": {"verdict": "LATE"},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    rej = _authorize(
+        cp, "INFY", "PE", "INFY26DEC1600PE",
+        lots=1, stop_loss_option=30.0, spot_stop_loss=1615.0, now_ist=market_dt,
+    )
+    assert rej["status"] == "REJECTED"
+    assert "BREADTH_EXHAUSTION_VETO" in rej["reason"]
+
+    # 2. Genuine bounce pullback (EMA_PULLBACK + AT_EXTREME) is allowed cleanly
+    (tmp_path / "cockpit_briefing.json").write_text(
+        _json.dumps({
+            "generated_ts": time.time(),
+            "six_generals": {"weighted_avg_chg_pct": -0.79},
+            "market_breadth": {"ad_ratio": 0.20, "advances": 35, "declines": 175},
+            "all_finalists": [{
+                "symbol": "INFY",
+                "setup_type": "EMA_PULLBACK",
+                "entry_placement": {"verdict": "AT_EXTREME"},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    ok = _authorize(
+        cp, "INFY", "PE", "INFY26DEC1600PE",
+        lots=1, stop_loss_option=30.0, spot_stop_loss=1615.0, now_ist=market_dt,
+    )
+    assert ok["status"] == "OPENED_TRADE", ok
+
+
+

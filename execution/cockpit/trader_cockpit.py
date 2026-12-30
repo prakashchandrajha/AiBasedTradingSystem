@@ -3053,6 +3053,61 @@ class TraderCockpit:
             ),
         }
 
+    @staticmethod
+    def _assess_breadth_exhaustion(
+        symbol: str,
+        direction: str,
+        briefing: Optional[Dict[str, Any]],
+        *,
+        setup: Optional[Dict[str, Any]] = None,
+        max_age_s: float = 180.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Blocks climax chasing when >77% of F&O breadth has already dumped/squeezed without a value pullback."""
+        sym = str(symbol or "").upper().strip()
+        d_upper = str(direction or "").upper().strip()
+        if d_upper not in ("CE", "PE"):
+            return None
+
+        macro = TraderCockpit._extract_fresh_macro_briefing(briefing, max_age_s=max_age_s)
+        if not macro:
+            return None
+
+        b_mb = briefing.get("market_breadth") if isinstance(briefing, dict) and isinstance(briefing.get("market_breadth"), dict) else {}
+        adv = int(b_mb.get("advances") or 0)
+        dec = int(b_mb.get("declines") or 0)
+        ad_ratio = float(macro["ad_ratio"])
+        has_counts = (adv + dec) > 0
+        pe_climax = d_upper == "PE" and ad_ratio <= 0.30 and (ad_ratio > 0.0 or has_counts)
+        ce_climax = d_upper == "CE" and ad_ratio >= 3.30
+        if not (pe_climax or ce_climax):
+            return None
+
+        setup_box = setup if isinstance(setup, dict) else {}
+        setup_type = str(setup_box.get("setup_type") or "").upper()
+        place_box = setup_box.get("entry_placement") if isinstance(setup_box.get("entry_placement"), dict) else {}
+        place_verdict = str(place_box.get("verdict") or "").upper()
+
+        is_pullback_or_coil = setup_type in ("COILED_READY", "EMA_PULLBACK", "TRAP_REVERSAL")
+        is_value_retest = place_verdict == "AT_EXTREME"
+        if (is_pullback_or_coil or is_value_retest) and place_verdict != "LATE":
+            return None
+
+        return {
+            "stand_aside": True,
+            "reason_code": "BREADTH_EXHAUSTION_VETO",
+            "symbol": sym,
+            "direction": d_upper,
+            "ad_ratio": round(ad_ratio, 2),
+            "advances": adv,
+            "declines": dec,
+            "setup_type": setup_type or None,
+            "placement_verdict": place_verdict or None,
+            "detail": (
+                f"{sym} {d_upper} chasing climax breadth AD={ad_ratio:.2f} ({adv}/{dec}) "
+                f"[setup={setup_type or 'NONE'}, place={place_verdict or 'UNKNOWN'}]"
+            ),
+        }
+
     def build_briefing(
         self,
         top_n: int = 8,
@@ -4455,6 +4510,37 @@ class TraderCockpit:
             if mc_eval is not None:
                 rej_out["monte_carlo"] = mc_eval
             return rej_out
+
+        exh_veto = self._assess_breadth_exhaustion(
+            sym,
+            d_upper,
+            cached_b_pre,
+            setup=cached_setup_pre,
+            max_age_s=180.0,
+        )
+        if exh_veto and exh_veto.get("stand_aside"):
+            exh_detail = str(exh_veto.get("detail") or f"Breadth climax {sym} {d_upper} vetoed")
+            try:
+                self.ledger.log_cio_decision(
+                    action="STAND_ASIDE",
+                    underlying=sym,
+                    contract=long_tsym,
+                    regime=clock.get("expiry_regime"),
+                    reasoning=f"BREADTH_EXHAUSTION_VETO:{exh_detail}",
+                    context={
+                        "reason_code": "BREADTH_EXHAUSTION_VETO",
+                        "breadth_exhaustion_veto": exh_veto,
+                    },
+                )
+            except Exception:
+                pass
+            append_alert("WARN", "BREADTH_EXHAUSTION_VETO", f"Entry rejected for {long_tsym}: {exh_detail}")
+            return {
+                "status": "REJECTED",
+                "reason": f"BREADTH_EXHAUSTION_VETO:{exh_detail}",
+                "reason_code": "BREADTH_EXHAUSTION_VETO",
+                "breadth_exhaustion_veto": exh_veto,
+            }
 
         broker_kw: Dict[str, Any] = dict(
             symbol=sym,
